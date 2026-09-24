@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+topics.py —— 专题（Topic）的 CRUD + 端口分配
+==================================================================
+v3.0 通用化的核心数据对象。一个专题 = 一个独立的知识图谱领域，包含了：
+  - 1 个 master 实例（g00）+ N 个 sub 实例（g01..g0N）
+  - 自己的端口段（basePort 起始的 N+1 个连续端口）
+  - 自己专属的 Neo4j label 前缀 + FileRecord 集合
+
+本文件职责：
+  1) create_topic(appTitle, dimCount)  -> 生成 topicId + 端口段 + 写 Neo4j
+  2) get_topic(topicId)               -> TopicMeta + 所有 DimMeta 列表
+  3) list_topics(include_deleted)     -> 列出专题
+  4) soft_delete_topic(topicId)       -> 标记 status='deleted' + 记录 deletedAt
+  5) restore_topic(topicId)           -> 撤销软删除
+  6) purge_topic(topicId)             -> 彻底删除（暂未实现容器清理，留给 P4）
+
+topicId 命名规则：
+  t_<unix_ts>_<slug>  例如 t_1727123456_tea
+  - 人类可读（含主题 slug）
+  - 时间序排序友好（按字典序就是按创建时间）
+  - 与工作区 id（gXX_<slug>）前缀不同，避免混淆
+
+端口分配策略：
+  - 第一个专题从 9621 开始（与 v2.0 兼容，方便老实例继续用）
+  - 后续专题往后顺延：第二个从 9621 + 第一个的端口数 + 1
+  - 这样老容器（g01..g06 占 9622..9627）继续可用，不会被覆盖
+==================================================================
+"""
+from __future__ import annotations
+
+import re
+import time
+
+from ..db import get_driver, _sanitize
+
+
+# 第一个专题的基准端口（与 v2.0 实例兼容：g00=9621, g01=9622...g06=9627）
+DEFAULT_BASE_PORT = 9621
+
+
+# ============================================================
+# 工具函数
+# ============================================================
+def _slugify(text: str) -> str:
+    """把任意字符串变成 ASCII slug。
+
+    - 去标点 / 转小写
+    - 中文 / 非 ASCII 字符 → 直接去掉（保留 unicode 字母数字）
+    - 多余下划线合并 + 去首尾
+    - 空结果回退到 'topic'
+    """
+    s = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "_", (text or "").strip())
+    s = re.sub(r"_+", "_", s).strip("_").lower()
+    return s or "topic"
+
+
+def _allocate_ports(dim_count: int, exclude: set[int] | None = None) -> tuple[int, list[int]]:
+    """为新专题分配 N+1 个连续端口（master + N 个 sub）。
+
+    参数：
+        dim_count: 维度数 N（专题内维度数）
+        exclude:   不允许占用的端口集合（v2.0 老实例的端口）
+
+    返回：
+        (base_port, [master_port, sub1_port, ..., subN_port])
+        其中 master_port = base_port, sub_i_port = base_port + i
+
+    实现：从 DEFAULT_BASE_PORT 开始往上找，连续 N+1 个都未被占用的段。
+    """
+    used = exclude or set()
+    total = dim_count + 1  # master + N sub
+    base = DEFAULT_BASE_PORT
+    while True:
+        candidate = list(range(base, base + total))
+        if all(p not in used for p in candidate):
+            return base, candidate
+        base += total  # 跳到下一段
+
+
+def _used_ports() -> set[int]:
+    """从 Neo4j 拉所有活跃专题的端口集合（status != 'deleted'）。"""
+    driver = get_driver()
+    with driver.session() as session:
+        recs = session.run(
+            """
+            MATCH (n:TopicMeta)
+            WHERE n.status IS NULL OR n.status <> 'deleted'
+            RETURN n.wsPorts AS ports
+            """
+        )
+        used: set[int] = set()
+        for rec in recs:
+            for p in rec.get("ports") or []:
+                try:
+                    used.add(int(p))
+                except (TypeError, ValueError):
+                    pass
+        return used
+
+
+# ============================================================
+# CRUD 主体
+# ============================================================
+def create_topic(app_title: str, dim_count: int) -> dict:
+    """创建新专题。
+
+    参数：
+        app_title: 专题名（教师填的，如"茶文化"）
+        dim_count: 维度数（4/6/8/自定义 N）
+
+    返回：
+        dict：完整 TopicMeta 节点内容（含生成的 topicId + wsIds + ports）
+    """
+    if not (1 <= dim_count <= 64):
+        raise ValueError(f"dim_count 必须在 1..64 之间，得到 {dim_count}")
+
+    base_port, ports = _allocate_ports(dim_count, exclude=_used_ports())
+
+    ts = int(time.time())
+    topic_id = f"t_{ts}_{_slugify(app_title)}"
+
+    # wsIds 列表：第 0 个是 master，后 N 个是 sub
+    ws_ids = [f"{topic_id}_g{idx:02d}_master" if idx == 0 else f"{topic_id}_g{idx:02d}" for idx in range(dim_count + 1)]
+
+    driver = get_driver()
+    with driver.session() as session:
+        rec = session.run(
+            """
+            CREATE (n:TopicMeta {
+                id: $id,
+                appTitle: $title,
+                status: 'draft',
+                dimCount: $dc,
+                wsIds: $ws_ids,
+                wsPorts: $ports,
+                basePort: $bp,
+                createdAt: datetime(),
+                updatedAt: datetime(),
+                deletedAt: null,
+                fileCount: 0,
+                entityCount: 0,
+                edgeCount: 0
+            })
+            RETURN n.id AS id, n.appTitle AS appTitle, n.status AS status,
+                   n.dimCount AS dimCount, n.wsIds AS wsIds, n.wsPorts AS wsPorts,
+                   n.basePort AS basePort, n.createdAt AS createdAt
+            """,
+            id=topic_id,
+            title=app_title,
+            dc=dim_count,
+            ws_ids=ws_ids,
+            ports=ports,
+            bp=base_port,
+        ).single()
+
+    return _sanitize(rec.data())
+
+
+def get_topic(topic_id: str) -> dict | None:
+    """查单个专题的元数据（含所有 DimMeta）。"""
+    driver = get_driver()
+    with driver.session() as session:
+        rec = session.run(
+            """
+            MATCH (t:TopicMeta {id: $id})
+            OPTIONAL MATCH (d:DimMeta {topicId: $id})
+            WITH t, collect(d) AS dims
+            RETURN t.id AS id, t.appTitle AS appTitle, t.status AS status,
+                   t.dimCount AS dimCount, t.wsIds AS wsIds, t.wsPorts AS wsPorts,
+                   t.basePort AS basePort, t.createdAt AS createdAt,
+                   t.updatedAt AS updatedAt, t.deletedAt AS deletedAt,
+                   t.fileCount AS fileCount, t.entityCount AS entityCount,
+                   t.edgeCount AS edgeCount,
+                   [d IN dims | d.id] AS dimIds
+            """,
+            id=topic_id,
+        ).single()
+        if not rec:
+            return None
+        data = _sanitize(rec.data())
+        # 把每个 DimMeta 的具体内容也带回去（前端要 name/badge/color/desc）
+        dims_rec = session.run(
+            """
+            MATCH (d:DimMeta {topicId: $id})
+            RETURN d.id AS id, d.wsId AS wsId, d.index AS index,
+                   d.name AS name, d.badge AS badge, d.color AS color, d.desc AS desc,
+                   d.fileCount AS fileCount, d.entityCount AS entityCount,
+                   d.inferredBy AS inferredBy, d.manuallyEdited AS manuallyEdited
+            ORDER BY d.index
+            """,
+            id=topic_id,
+        )
+        data["dims"] = [_sanitize(r.data()) for r in dims_rec]
+        return data
+
+
+def list_topics(include_deleted: bool = False) -> list[dict]:
+    """列专题（默认只看活跃，include_deleted=True 时包含软删除的）。"""
+    driver = get_driver()
+    cypher = "MATCH (n:TopicMeta)"
+    if not include_deleted:
+        cypher += " WHERE n.status IS NULL OR n.status <> 'deleted'"
+    cypher += " RETURN n.id AS id, n.appTitle AS appTitle, n.status AS status, n.dimCount AS dimCount, n.createdAt AS createdAt ORDER BY n.createdAt DESC"
+    with driver.session() as session:
+        recs = session.run(cypher)
+        return [_sanitize(r.data()) for r in recs]
+
+
+def soft_delete_topic(topic_id: str) -> dict:
+    """软删除：标记 status='deleted' + 记录 deletedAt。
+
+    实际容器 / 文件清理留给 P4（build/启动时再处理）。
+    """
+    driver = get_driver()
+    with driver.session() as session:
+        rec = session.run(
+            """
+            MATCH (n:TopicMeta {id: $id})
+            SET n.status = 'deleted',
+                n.deletedAt = datetime(),
+                n.updatedAt = datetime()
+            RETURN n.id AS id, n.status AS status, n.deletedAt AS deletedAt
+            """,
+            id=topic_id,
+        ).single()
+        if not rec:
+            return {"ok": False, "error": "专题不存在"}
+        return {"ok": True, **_sanitize(rec.data())}
+
+
+def restore_topic(topic_id: str) -> dict:
+    """从软删除恢复（仅 30 天内可恢复，由前端判断；后端不做时间校验）。"""
+    driver = get_driver()
+    with driver.session() as session:
+        rec = session.run(
+            """
+            MATCH (n:TopicMeta {id: $id})
+            WHERE n.status = 'deleted'
+            SET n.status = 'ready',
+                n.deletedAt = null,
+                n.updatedAt = datetime()
+            RETURN n.id AS id, n.status AS status
+            """,
+            id=topic_id,
+        ).single()
+        if not rec:
+            return {"ok": False, "error": "专题不存在或未被删除"}
+        return {"ok": True, **_sanitize(rec.data())}

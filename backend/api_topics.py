@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+api_topics.py —— v3.0 专题管理的 FastAPI 路由
+==================================================================
+本文件挂载到 main.py：app.include_router(api_topics.router)
+
+端点清单（v3.0 P1 范围）：
+    GET    /api/topics                       列出活跃专题
+    GET    /api/topics?include_deleted=true  列出含软删除的（回收站用）
+    POST   /api/topics                       创建专题 {appTitle, dimCount}
+    GET    /api/topics/{id}                  查单个专题（含所有 DimMeta）
+    DELETE /api/topics/{id}                  软删除
+    POST   /api/topics/{id}/restore          恢复（仅 30 天内）
+
+P1 暂不实现（留给后续阶段）：
+    POST   /api/topics/{id}/build            P4 实现
+    POST   /api/topics/{id}/dims/.../files   P8 实现
+    POST   /api/topics/{id}/purge            P9 实现
+==================================================================
+"""
+from __future__ import annotations
+
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from .services import topics as topics_svc
+from .services import neo4j_schema as schema_svc
+
+
+router = APIRouter(prefix="/api/topics", tags=["topics"])
+
+
+# ============================================================
+# 请求 / 响应模型（Pydantic 用于自动校验 + Swagger 文档）
+# ============================================================
+class CreateTopicBody(BaseModel):
+    """POST /api/topics 的请求体"""
+    appTitle: str = Field(..., min_length=1, max_length=64, description="专题名（教师填的）")
+    dimCount: int = Field(..., ge=1, le=64, description="维度数（4/6/8/自定义 N）")
+
+
+# ============================================================
+# 路由
+# ============================================================
+@router.get("")
+def list_topics_endpoint(include_deleted: bool = Query(False, description="是否含软删除的专题")):
+    """列出专题。默认只看活跃；include_deleted=true 时含回收站。"""
+    return {"topics": topics_svc.list_topics(include_deleted=include_deleted)}
+
+
+@router.post("")
+def create_topic_endpoint(body: CreateTopicBody):
+    """创建专题空壳：分配 topicId + 端口段 + 写 TopicMeta 节点。"""
+    try:
+        meta = topics_svc.create_topic(body.appTitle, body.dimCount)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return meta
+
+
+@router.get("/{topic_id}")
+def get_topic_endpoint(topic_id: str):
+    """查单个专题详情（含 TopicMeta + 所有 DimMeta）。"""
+    meta = topics_svc.get_topic(topic_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="专题不存在")
+    return meta
+
+
+@router.delete("/{topic_id}")
+def soft_delete_topic_endpoint(topic_id: str):
+    """软删除专题（status='deleted'，30 天内可恢复）。"""
+    result = topics_svc.soft_delete_topic(topic_id)
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail=result.get("error", "删除失败"))
+    return result
+
+
+@router.post("/{topic_id}/restore")
+def restore_topic_endpoint(topic_id: str):
+    """从软删除恢复（仅 30 天内可恢复，由前端判断）。"""
+    result = topics_svc.restore_topic(topic_id)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error", "恢复失败"))
+    return result
+
+
+@router.get("/_schema/init")
+def init_schema_endpoint():
+    """手动触发 Neo4j 索引创建（通常在应用启动时自动跑一次）。"""
+    return schema_svc.init_schema()

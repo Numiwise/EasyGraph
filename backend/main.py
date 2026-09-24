@@ -44,9 +44,27 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from . import queries, qdrant
+from .api_topics import router as topics_router
 from .config import BRIDGE_TOKEN
 
-app = FastAPI(title="lightrag-db-bridge", version="1.0")
+app = FastAPI(title="lightrag-db-bridge", version="3.0-generalize")
+
+# v3.0 通用化：挂载专题管理路由（CRUD + 端口分配 + 软删除等）
+app.include_router(topics_router)
+
+
+@app.on_event("startup")
+def _on_startup():
+    """应用启动时跑一次 Neo4j 索引/约束迁移（v3.0 新增 TopicMeta/DimMeta/FileRecord）。
+    幂等：IF NOT EXISTS，重启服务重复执行是安全的。
+    """
+    from .services import neo4j_schema
+    try:
+        result = neo4j_schema.init_schema()
+        print(f"[startup] neo4j schema init: {result}")
+    except Exception as e:  # noqa: BLE001
+        # 启动失败不能阻塞服务（教学页依然能读图）；仅日志告警
+        print(f"[startup] neo4j schema init failed: {e}")
 
 # 开发态 CORS：仅允许 Vite dev server（生产走 nginx 同源，不需要）。
 # 生产可收紧为同源或干脆去掉。
