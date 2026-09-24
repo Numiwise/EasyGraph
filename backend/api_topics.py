@@ -27,6 +27,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from .services import topics as topics_svc
+from .services import storage as storage_svc
 from .services import neo4j_schema as schema_svc
 
 
@@ -85,6 +86,45 @@ def restore_topic_endpoint(topic_id: str):
     result = topics_svc.restore_topic(topic_id)
     if not result.get("ok"):
         raise HTTPException(status_code=400, detail=result.get("error", "恢复失败"))
+    return result
+
+
+@router.get("/{topic_id}/storage")
+def get_topic_storage_endpoint(topic_id: str):
+    """查专题的文件系统布局 + 各 ws 文件清单（v3.0 P2）。
+
+    返回数据示例：
+        {
+          "exists": true,
+          "topicRoot": "/path/to/data/topics/t_xxx_tea",
+          "wsDirs": {
+            "t_xxx_g00_master": {"inputFiles": [...], "fileCount": 12, ...},
+            "t_xxx_g01":        {"inputFiles": [...], "fileCount": 5, ...},
+            ...
+          }
+        }
+    """
+    meta = topics_svc.get_topic(topic_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="专题不存在")
+    info = storage_svc.get_topic_storage_info(topic_id)
+    info["topicMeta"] = {"id": meta["id"], "status": meta.get("status"), "wsIds": meta.get("wsIds")}
+    return info
+
+
+@router.post("/{topic_id}/storage/link-master")
+def link_master_files_endpoint(topic_id: str):
+    """把专题所有 sub 维度的真实文件链接到 master 目录（v3.0 P2）。
+
+    触发时机：教师上传完所有维度的文件后，或追加文件后调用。
+    """
+    meta = topics_svc.get_topic(topic_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="专题不存在")
+    ws_ids = meta.get("wsIds") or []
+    if len(ws_ids) < 2:
+        raise HTTPException(status_code=400, detail="维度数 < 1，不需要构建 master 链接")
+    result = storage_svc.link_master_files(topic_id, ws_ids)
     return result
 
 

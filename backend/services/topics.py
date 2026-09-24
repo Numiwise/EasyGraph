@@ -33,6 +33,7 @@ from __future__ import annotations
 import re
 import time
 
+from . import storage as storage_svc
 from ..db import get_driver, _sanitize
 
 
@@ -154,8 +155,27 @@ def create_topic(app_title: str, dim_count: int) -> dict:
             ports=ports,
             bp=base_port,
         ).single()
+    meta = _sanitize(rec.data())
 
-    return _sanitize(rec.data())
+    # v3.0 P2：创建专题目录骨架 + 写配置文件（端口分配就立即落地）
+    try:
+        storage = storage_svc.create_topic_layout(topic_id, ws_ids)
+        storage_svc.write_topic_config(
+            topic_id,
+            meta={
+                "appTitle": app_title,
+                "dimCount": dim_count,
+                "basePort": base_port,
+                "wsPorts": ports,
+                "status": "draft",
+            },
+            storage=storage,
+        )
+    except Exception as e:  # noqa: BLE001
+        # 目录创建失败不阻塞专题创建（专题在 Neo4j 里已存在，可手动修复目录）
+        meta["storageError"] = str(e)
+
+    return meta
 
 
 def get_topic(topic_id: str) -> dict | None:
@@ -227,7 +247,13 @@ def soft_delete_topic(topic_id: str) -> dict:
         ).single()
         if not rec:
             return {"ok": False, "error": "专题不存在"}
-        return {"ok": True, **_sanitize(rec.data())}
+    # v3.0 P2：把目录 + 配置移到 .trash/（30 天保留）
+    try:
+        storage_svc.soft_move_to_trash(topic_id)
+    except Exception as e:  # noqa: BLE001
+        # 文件移动失败不阻塞软删除（Neo4j 标记已生效）
+        pass
+    return {"ok": True, **_sanitize(rec.data())}
 
 
 def restore_topic(topic_id: str) -> dict:
@@ -247,4 +273,9 @@ def restore_topic(topic_id: str) -> dict:
         ).single()
         if not rec:
             return {"ok": False, "error": "专题不存在或未被删除"}
-        return {"ok": True, **_sanitize(rec.data())}
+    # v3.0 P2：从 .trash/ 移回
+    try:
+        storage_svc.restore_from_trash(topic_id)
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True, **_sanitize(rec.data())}
