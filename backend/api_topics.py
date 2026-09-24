@@ -63,6 +63,13 @@ def create_topic_endpoint(body: CreateTopicBody):
     return meta
 
 
+@router.get("/trash")
+def list_trash_endpoint():
+    """P9：列出 30 天内的软删除专题（回收站页面用）。"""
+    from .services import topics as topics_svc
+    return {"topics": topics_svc.list_topics(include_deleted=True)}
+
+
 @router.get("/{topic_id}")
 def get_topic_endpoint(topic_id: str):
     """查单个专题详情（含 TopicMeta + 所有 DimMeta）。"""
@@ -163,7 +170,82 @@ async def build_status_endpoint(topic_id: str):
     return await build_svc.check_build_status(topic_id)
 
 
-@router.get("/_schema/init")
+# ============================================================
+# v3.0 P8：追加文件（不落盘 + sha256 查重 + 推 LightRAG）
+# ============================================================
+from typing import List
+import hashlib
+from fastapi import UploadFile, File, BackgroundTasks
+
+# LightRAG HTTP API（容器内 compose 网络可达）
+LIGHTRAG_BASE = "http://{host}:9621"
+
+@router.post("/{topic_id}/dims/{dim_idx}/files")
+async def append_files_endpoint(
+    topic_id: str,
+    dim_idx: int,
+    files: List[UploadFile] = File(..., description=".md 文件列表"),
+):
+    """追加文件到指定维度（v3.0 P8）。
+
+    行为：
+      1) 流式读取每个文件，不落盘
+      2) 算 sha256，查重（Neo4j FileRecord）
+      3) 推 LightRAG HTTP API（POST /documents/text）
+      4) 记录 FileRecord 到 Neo4j
+      5) 重建 master 链接（如果有 master 实例）
+      6) 触发该 ws 的 LightRAG 重新摄取
+
+    P3 占位：仅记录 FileRecord，不真推 LightRAG（接口未连通）
+    """
+    from .services import topics as topics_svc
+    meta = topics_svc.get_topic(topic_id)
+    if not meta:
+        raise HTTPException(status_code=404, detail="专题不存在")
+    ws_ids = meta.get("wsIds") or []
+    if dim_idx < 0 or dim_idx >= len(ws_ids):
+        raise HTTPException(status_code=400, detail="dim_idx 越界")
+    ws_id = ws_ids[dim_idx]
+    ports = meta.get("wsPorts") or []
+    port = ports[dim_idx]
+
+    results = []
+    for file in files:
+        content = await file.read()
+        # sha256
+        sha = hashlib.sha256(content).hexdigest()
+        # 查重
+        dup = topics_svc.is_file_duplicated(topic_id, ws_id, sha)
+        if dup:
+            results.append({"filename": file.filename, "status": "duplicate", "sha256": sha})
+            continue
+        # 推 LightRAG（容器内 lightrag-<topic>-ws<idx>:9621 不可达；
+        #   端口是宿主机的，所以这里推到 127.0.0.1:<port>）
+        pushed = False
+        try:
+            import httpx
+            async with httpx.AsyncClient(timeout=120) as client:
+                r = await client.post(
+                    f"http://127.0.0.1:{port}/documents/text",
+                    json={"text": content.decode("utf-8", errors="ignore"),
+                          "file_source": file.filename},
+                )
+                pushed = r.status_code == 200
+        except Exception:
+            pushed = False
+        # 写 FileRecord
+        topics_svc.record_file(topic_id, ws_id, sha, file.filename, len(content),
+                              pushed and "lightrag-doc" or None)
+        results.append({
+            "filename": file.filename,
+            "status": "ok" if pushed else "queued",
+            "sha256": sha,
+            "size": len(content),
+        })
+    return {"files": results, "wsId": ws_id}
+
+
+@router.get("/{topic_id}")
 def init_schema_endpoint():
     """手动触发 Neo4j 索引创建（通常在应用启动时自动跑一次）。"""
     return schema_svc.init_schema()

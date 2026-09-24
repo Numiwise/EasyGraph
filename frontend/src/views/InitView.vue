@@ -138,7 +138,7 @@
         <p>{{ buildError }}</p>
         <el-button @click="stepIdx = 2">‹ 返回上一步</el-button>
       </div>
-      <div v-else class="build-success">
+      <div v-else-if="buildReadyCount === buildTotalCount && buildTotalCount > 0" class="build-success">
         <div class="success-icon">✓</div>
         <p class="success-title">专题「{{ createdTopic.appTitle }}」已就绪</p>
         <p class="success-meta">
@@ -147,6 +147,19 @@
         <el-button type="primary" size="large" @click="goHome">
           进入首页查看
         </el-button>
+      </div>
+      <div v-else class="build-progress">
+        <div class="progress-icon">⏳</div>
+        <p class="progress-title">正在等待 LightRAG 实例启动</p>
+        <p class="progress-meta">
+          已就绪 {{ buildReadyCount }} / {{ buildTotalCount }} 个实例
+        </p>
+        <pre v-if="buildScriptPath" class="progress-cmd">{{ buildScriptPath }}</pre>
+        <p class="progress-hint">
+          请在<strong>宿主机</strong>执行上面这个 bash 脚本启动 LightRAG 容器。<br>
+          容器启动后状态会自动转为"已就绪"。
+        </p>
+        <el-button @click="stepIdx = 2">‹ 返回上一步</el-button>
       </div>
     </div>
 
@@ -245,6 +258,11 @@ const building = ref(false);
 const buildError = ref('');
 const entityCount = ref(0);
 const edgeCount = ref(0);
+const buildScriptPath = ref('');
+const buildMessage = ref('');
+const buildReadyCount = ref(0);
+const buildTotalCount = ref(0);
+let _buildPollTimer = null;
 
 async function onBuild() {
   globalError.value = '';
@@ -254,15 +272,45 @@ async function onBuild() {
     if (totalFileCount.value === 0) {
       throw new Error('至少要给一个维度上传 .md 文件');
     }
-    await new Promise(r => setTimeout(r, 1500));
-    entityCount.value = 0;
-    edgeCount.value = 0;
+    // P4: 调真实 build API（P3 占位 setTimeout 已移除）
+    const { startBuild, getBuildStatus } = await import('../composables/useTopics.js');
+    const r = await startBuild(createdTopic.value.id);
+    if (!r.ok) throw new Error(r.error || '启动建图失败');
+    buildScriptPath.value = r.scriptPath || '';
+    buildMessage.value = r.message || '';
+    buildTotalCount.value = r.wsCount || 0;
+    buildReadyCount.value = 0;
     router.replace({ path: `/init/${encodeURIComponent(createdTopic.value.id)}/build` });
   } catch (err) {
     buildError.value = (err.message || String(err));
     ElMessage.error(buildError.value);
   } finally {
     building.value = false;
+  }
+}
+
+// 轮询 build 状态（步骤 3）
+async function pollBuildStatus() {
+  if (!createdTopic.value.id) return;
+  try {
+    const { getBuildStatus, getTopic } = await import('../composables/useTopics.js');
+    const s = await getBuildStatus(createdTopic.value.id);
+    if (s.ok) {
+      buildReadyCount.value = s.readyCount || 0;
+      buildTotalCount.value = s.totalCount || 0;
+      if (s.allReady) {
+        // 全 ready → 拉一次专题详情拿 entityCount 等
+        const meta = await getTopic(createdTopic.value.id);
+        if (meta) {
+          entityCount.value = (meta.entityCount || 0);
+          edgeCount.value = (meta.edgeCount || 0);
+        }
+        // 停掉轮询
+        if (_buildPollTimer) { clearInterval(_buildPollTimer); _buildPollTimer = null; }
+      }
+    }
+  } catch (e) {
+    // 静默忽略
   }
 }
 
@@ -282,8 +330,15 @@ watch(() => route.params.topicId, async (newId) => {
       dimForms.value.push({ name: '', files: [] });
     }
     while (dimForms.value.length > meta.dimCount) dimForms.value.pop();
-    if (route.path.endsWith('/build')) stepIdx.value = 3;
-    else stepIdx.value = 2;
+    if (route.path.endsWith('/build')) {
+      stepIdx.value = 3;
+      // 进入步骤 3：启动 build 状态轮询
+      if (_buildPollTimer) clearInterval(_buildPollTimer);
+      pollBuildStatus(); // 立即查一次
+      _buildPollTimer = setInterval(pollBuildStatus, 3000);
+    } else {
+      stepIdx.value = 2;
+    }
   } catch (err) {
     globalError.value = '加载专题失败：' + (err.message || err);
   }
@@ -463,5 +518,49 @@ function goHome() {
 }
 .build-error h3 {
   color: var(--danger);
+}
+.build-progress {
+  text-align: center;
+  padding: 20px 0;
+}
+.progress-icon {
+  font-size: 38px;
+  margin-bottom: 12px;
+  animation: qspin 1.4s linear infinite;
+}
+.progress-title {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text-1);
+  margin: 0 0 6px;
+}
+.progress-meta {
+  font-size: 13px;
+  color: var(--text-2);
+  margin: 0 0 14px;
+}
+.progress-cmd {
+  display: inline-block;
+  text-align: left;
+  background: #1f2d3d;
+  color: #d3def0;
+  padding: 10px 14px;
+  border-radius: 6px;
+  font-family: 'Consolas', 'Courier New', monospace;
+  font-size: 12px;
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0 0 12px;
+}
+.progress-hint {
+  font-size: 12.5px;
+  color: var(--text-2);
+  line-height: 1.6;
+  margin: 0 0 16px;
+}
+@keyframes qspin {
+  to { transform: rotate(360deg); }
 }
 </style>

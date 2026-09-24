@@ -285,3 +285,37 @@ def restore_topic(topic_id: str) -> dict:
     except Exception:  # noqa: BLE001
         pass
     return {"ok": True, **_sanitize(rec.data())}
+
+
+# ============================================================
+# v3.0 P8：FileRecord 查重 + 记录
+# ============================================================
+def is_file_duplicated(topic_id: str, ws_id: str, sha256: str) -> bool:
+    """按 (topicId, wsId, sha256) 查 Neo4j FileRecord，存在即重复。"""
+    driver = get_driver()
+    with driver.session() as session:
+        rec = session.run(
+            """
+            MATCH (f:FileRecord {topicId: $t, wsId: $w, sha256: $s})
+            RETURN f.docId AS did
+            """,
+            t=topic_id, w=ws_id, s=sha256,
+        ).single()
+        return rec is not None
+
+
+def record_file(topic_id: str, ws_id: str, sha256: str, filename: str,
+                size: int, doc_id: str | None) -> None:
+    """记录 FileRecord 节点（v3.0 P8）。"""
+    driver = get_driver()
+    with driver.session() as session:
+        session.run(
+            """
+            MERGE (f:FileRecord {topicId: $t, wsId: $w, sha256: $s})
+            SET f.filename = $n,
+                f.size = $sz,
+                f.docId = $did,
+                f.uploadedAt = datetime()
+            """,
+            t=topic_id, w=ws_id, s=sha256, n=filename, sz=size, did=doc_id,
+        )

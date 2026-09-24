@@ -32,7 +32,29 @@ from pathlib import Path
 
 from . import lightrag_manager as lm
 from . import topics as topics_svc
+from . import prune as prune_svc
+from . import infer_labels as infer_svc
 from ..db import get_driver, _sanitize
+
+
+async def _post_build_pipeline(topic_id: str, ws_ids: list[str]) -> None:
+    """建图完成后的后台处理：剪裁 + LLM 反向归纳标签。
+
+    P5 + P6：跑完后 Neo4j 里的图谱更干净（删离散点），DimMeta 节点写好。
+    失败不抛异常（已用 fallback）。
+    """
+    try:
+        # 1) k-core 剪裁
+        prune_result = prune_svc.prune_topic(topic_id, ws_ids)
+        print(f"[post-build] prune: {prune_result.get('totalDeletedNodes', 0)} nodes deleted")
+    except Exception as e:  # noqa: BLE001
+        print(f"[post-build] prune failed: {e}")
+    try:
+        # 2) LLM 反向归纳标签
+        infer_result = infer_svc.infer_all_dims(topic_id, ws_ids)
+        print(f"[post-build] infer_labels: {len(infer_result.get('results', []))} dims")
+    except Exception as e:  # noqa: BLE001
+        print(f"[post-build] infer_labels failed: {e}")
 
 
 async def start_build(topic_id: str) -> dict:
@@ -114,9 +136,11 @@ async def check_build_status(topic_id: str) -> dict:
         }
     ready_count = sum(1 for s in ws_status.values() if s["ready"])
 
-    # 全部 ready → 自动转 status='ready'
+    # 全部 ready → 自动转 status='ready' + 触发剪裁 + LLM 反向归纳
     if ready_count == len(ws_ids) and len(ws_ids) > 0 and meta["status"] != "ready":
         _set_topic_status(topic_id, "ready")
+        # 后台异步执行：剪裁 + LLM 推断（不阻塞响应）
+        asyncio.create_task(_post_build_pipeline(topic_id, ws_ids))
 
     return {
         "ok": True,
