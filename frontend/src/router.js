@@ -31,6 +31,7 @@ import HomeView from './views/HomeView.vue';
 import GraphView from './views/GraphView.vue';
 import QueryView from './views/QueryView.vue';
 import DocView from './views/DocView.vue';
+import InitView from './views/InitView.vue';
 
 // 创建路由实例。
 // createRouter 接收一个配置对象：
@@ -58,7 +59,17 @@ const router = createRouter({
     { path: '/query', name: 'query', component: QueryView },
 
     // /doc：单文档查看页（用于"打开某一段原始资料"链接）。
-    { path: '/doc', name: 'doc', component: DocView }
+    { path: '/doc', name: 'doc', component: DocView },
+
+    /* ----------------------------------------------------------
+     * v3.0 通用化：新专题初始化向导（教师用）
+     *   - /init                     → 步骤 1：基本信息
+     *   - /init/:topicId/dims       → 步骤 2：维度配置
+     *   - /init/:topicId/build      → 步骤 3：建图完成
+     * ---------------------------------------------------------- */
+    { path: '/init',                       name: 'init',        component: InitView },
+    { path: '/init/:topicId/dims',         name: 'init-dims',   component: InitView },
+    { path: '/init/:topicId/build',        name: 'init-build',  component: InitView }
   ]
 });
 
