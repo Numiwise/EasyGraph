@@ -1,5 +1,67 @@
 # 更新日志
 
+## v3.0.0 — 2026-09-25（refactor/generalize 分支，WIP）
+
+**v3.0 通用化重构：让教师能创建任意主题的专题。**
+
+主要变更：
+
+### 架构
+- v2.0 是"妃子笑荔枝示例"，v3.0 是"通用教学工具"
+- 新增 TopicMeta / DimMeta / FileRecord 三个 Neo4j label
+- 端口自动分配（避让 v2.0 老实例 9621-9627）
+- 数据目录改为 `data/topics/<topic_id>/{inputs,rag_storage}/<ws_id>`
+- 总图用 hardlink/symlink 复用其他维度文件（零拷贝）
+
+### 后端
+- `backend/services/` 新增 4 个服务：
+  - `topics.py` —— 专题 CRUD + 端口分配
+  - `storage.py` —— 目录骨架 + 硬链接 + 配置 JSON + 软删除移文件
+  - `lightrag_manager.py` —— 生成 build.sh/stop.sh（宿主机一键启动）
+  - `build.py` —— 建图状态机（draft → building → ready）+ 后台异步触发剪裁 + LLM
+  - `prune.py` —— k-core 剪裁（默认 k=2）
+  - `infer_labels.py` —— LLM 反向归纳 DimMeta（基于 entity_type 统计）
+- `backend/api_topics.py` —— 12 个新端点：create/get/list/delete/restore/build/status/storage/link-master/dims/{idx}/files/trash
+- 修复 `python:3.11-slim` 默认 ASCII 编码导致中文乱码（加 LANG=PYTHONUTF8）
+
+### 前端
+- 新增 `composables/useTopics.js`（7 个 API 函数 + localStorage 持久化）
+- 新增 `views/InitView.vue`（三步向导：基本信息 → 维度配置 → 建图完成）
+- 新增 `/init` `/init/:id/dims` `/init/:id/build` 三个路由
+- InitView 步骤 3 真接入 build API + 3s 轮询
+
+### 文件上传（v3.0 P8）
+- 只接受 .md，不接受 .zip
+- 不落盘原始文件，只存 sha256 + 派生数据
+- LightRAG HTTP POST /documents/text 直推（去掉 inputs 目录挂载）
+- sha256 查重（重复上传自动跳过）
+
+### 待完成（已知）
+- v3.0 P7：现有 HomeView / GraphView 仍硬编码 WS_META，尚未改为从 Neo4j DimMeta 拉
+- v3.0：教师面板 UI（teacher-cli 替代品）
+- 端到端：完整跑一次"创建 → 上传 → 构建 → 提问"流程
+
+---
+
+## v2.0.0 — 2026-09-24
+
+**Vue3 重写 + 前后端数据库隔离 + 安全加固**
+
+主要变更：
+
+- 完整 Vue 3 重写（GraphView/QueryView/HomeView/DocView）+ Vite 构建
+- 前后端数据库隔离：浏览器只调同源 `/api/*`，由 nginx 反代到 api-bridge
+- 端口全本地绑定（5006/9630/7474/6333 都只绑 127.0.0.1）
+- 移除所有默认密码（从 .env 读取）
+- 前后端 Bridge Token 共享密钥鉴权（nginx 注入头，浏览器拿不到）
+- 修复 AI 回答后右子图白屏 bug（buildGraph 每次销毁重建 Network 实例）
+- 修复 GraphView 关系名称隐藏 bug + 联动运动问题
+- 取消图谱关键词搜索功能（前端 UI 简化）
+- 代码清理：删除无用变量/函数 + 补全 60+ 个函数注释
+- Tag v1.0.0（Vue2 初始版）+ v2.0.0（当前稳定版）
+
+---
+
 ## v1.0.0 — 2026-09-23
 
 **首次对外发布。**

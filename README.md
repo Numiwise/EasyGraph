@@ -195,7 +195,25 @@ lightrag-deploy/
 - 使用指南 → [`docs/03-usage.md`](docs/03-usage.md)
 - 定制 / 扩展 → [`docs/04-customization.md`](docs/04-customization.md)
 - 故障排查 → [`docs/05-troubleshooting.md`](docs/05-troubleshooting.md)
+- 教师使用指南 → [`docs/06-teacher-guide.md`](docs/06-teacher-guide.md)
 - 版本日志 → [`docs/CHANGELOG.md`](docs/CHANGELOG.md)
+
+## v3.0 通用化（WIP）
+
+v3.0 在 `refactor/generalize` 分支开发，目标：让教师能创建任意专题。
+当前进度：
+
+- ✅ 数据模型（TopicMeta/DimMeta/FileRecord）+ CRUD API
+- ✅ 端口自动分配 + 存储目录骨架 + hardlink/symlink
+- ✅ 动态 LightRAG 实例启动脚本（生成 build.sh）
+- ✅ k-core 剪裁 + LLM 反向归纳 DimMeta
+- ✅ 追加文件（sha256 查重 + 流式推 LightRAG）
+- ✅ 软删除 + 30 天回收站
+- ✅ InitView 三步向导 UI
+- ⏳ 现有 HomeView/GraphView/QueryView 接入动态专题（替换硬编码 WS_META）
+- ⏳ 完整端到端流程验证（建图 → 抽取 → 提问）
+
+详见 `docs/06-teacher-guide.md`。
 
 ---
 
