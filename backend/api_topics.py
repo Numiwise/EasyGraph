@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 
 from .services import topics as topics_svc
 from .services import storage as storage_svc
+from .services import build as build_svc
 from .services import neo4j_schema as schema_svc
 
 
@@ -126,6 +127,40 @@ def link_master_files_endpoint(topic_id: str):
         raise HTTPException(status_code=400, detail="维度数 < 1，不需要构建 master 链接")
     result = storage_svc.link_master_files(topic_id, ws_ids)
     return result
+
+
+@router.post("/{topic_id}/build")
+async def start_build_endpoint(topic_id: str):
+    """启动建图流程（v3.0 P4）。
+
+    行为：
+      - 生成 data/topics/<id>/build.sh（含 N+1 条 docker run 命令）
+      - 标记 TopicMeta.status='building'
+      - 返回脚本路径（教师需在宿主机手动执行）
+
+    生产态替换方案（P4 演进）：
+      - 宿主机跑 agent 服务，接收 HTTP 请求代调 docker
+      - 当前简化为"写脚本 + 等人工执行"
+    """
+    return await build_svc.start_build(topic_id)
+
+
+@router.get("/{topic_id}/build/status")
+async def build_status_endpoint(topic_id: str):
+    """查询建图进度（前端轮询用，v3.0 P4）。
+
+    返回：
+        {
+          "status": "draft"/"building"/"ready"/"failed",
+          "readyCount": 已就绪的 ws 数,
+          "totalCount": 总 ws 数,
+          "allReady": 是否全部就绪,
+          "wsStatus": {ws_id: {port, ready, info}, ...},
+        }
+
+    当 readyCount == totalCount 时自动把 status 切到 'ready'。
+    """
+    return await build_svc.check_build_status(topic_id)
 
 
 @router.get("/_schema/init")

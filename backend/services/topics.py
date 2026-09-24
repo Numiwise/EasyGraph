@@ -40,6 +40,11 @@ from ..db import get_driver, _sanitize
 # 第一个专题的基准端口（与 v2.0 实例兼容：g00=9621, g01=9622...g06=9627）
 DEFAULT_BASE_PORT = 9621
 
+# v2.0 老实例硬编码占用的端口（lightrag-server + lightrag-g01..g06）
+# 这些容器不在我们的 Neo4j TopicMeta 里，端口分配时必须主动避开
+# 如果你部署时改了 v2.0 的端口，这里也要同步改
+V2_LEGACY_PORTS = frozenset({9621, 9622, 9623, 9624, 9625, 9626, 9627})
+
 
 # ============================================================
 # 工具函数
@@ -70,7 +75,8 @@ def _allocate_ports(dim_count: int, exclude: set[int] | None = None) -> tuple[in
 
     实现：从 DEFAULT_BASE_PORT 开始往上找，连续 N+1 个都未被占用的段。
     """
-    used = exclude or set()
+    # 把 v2.0 老实例端口与用户传入的 exclude 合并
+    used = set(exclude or set()) | V2_LEGACY_PORTS
     total = dim_count + 1  # master + N sub
     base = DEFAULT_BASE_PORT
     while True:
