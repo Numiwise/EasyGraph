@@ -560,20 +560,31 @@ function validateOpt(opt) {
 }
 
 /* ============================================================
- * 会话存档（localStorage）
+ * 会话存档（v3.0 P11：ChatRecord 持久化到 Neo4j）
  * ------------------------------------------------------------
- * 三类 key：
- *   qchat_idx_<ws>           ：会话列表（meta）
- *   qchat_<ws>_<convId>      ：单个会话内容（payload）
- *   qchat_cur_<ws>           ：当前活跃会话 id
+ * 旧的 localStorage 用法保留作为离线缓存（断网时仍可读），主存储改用后端。
+ *   - 保存：先写 localStorage（同步）→ 再异步 PATCH 到 Neo4j
+ *   - 加载：先从 Neo4j 拉列表（权威），localStorage 兜底
+ *   - 删除：DELETE /api/topics/{tid}/chats/{cid}
+ *
+ * 行业做法（参考 Notion / Linear）：
+ *   - 单一权威源（这里是 Neo4j）
+ *   - 客户端缓存做"乐观更新"（用户保存立即可见）
  * ============================================================ */
-// 会话列表的 localStorage key（按 workspace 隔离）
+import {
+  listChats as apiListChats,
+  createChatRemote,
+  patchChatRemote,
+  deleteChatRemote,
+} from '../composables/useTopics.js';
+import { currentTopicId } from '../composables/useCurrentTopic.js';
+
+// 旧 key 保留（断网兜底）
 function listKey() { return 'qchat_idx_' + (ws.value || 'g00_master_all'); }
-// 当前活跃会话 id 的 localStorage key
 function curKey()  { return 'qchat_cur_' + (ws.value || 'g00_master_all'); }
-// 单个会话内容的 localStorage key
 function convKey(id) { return 'qchat_' + (ws.value || 'g00_master_all') + '_' + id; }
-// 生成会话 id：c + 时间戳 base36 + 随机 base36
+
+// 生成会话 id（保留旧逻辑，离线创建时仍能用）
 function genConvId() {
   return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
@@ -623,11 +634,13 @@ function saveConvList() {
     localStorage.setItem(listKey(), JSON.stringify(conversations.value || []));
   } catch (e) { /* 容量超限等 → 静默忽略 */ }
 }
-// 保存当前会话（含 messages / entities / 等）到 localStorage
-function saveCurrentConv() {
+// 保存当前会话（含 messages / entities / 等）
+// v3.0 P11：写 localStorage（离线兜底） + 异步写 Neo4j（权威存储）
+async function saveCurrentConv() {
   if (!messages.value.length && !entities.value.length) return;
   const msgs = messages.value.filter(m => m.role === 'user' || (m.role === 'ai' && m.html));
-  if (!currentConvId.value) currentConvId.value = genConvId();
+  const isNew = !currentConvId.value;
+  if (isNew) currentConvId.value = genConvId();
   const now = Date.now();
   const payload = {
     started: started.value,
@@ -642,18 +655,39 @@ function saveCurrentConv() {
     ws: ws.value,
     updatedAt: now
   };
+  // 1) localStorage（同步，离线兜底）
   try {
     localStorage.setItem(convKey(currentConvId.value), JSON.stringify(payload));
   } catch (e) { /* quota exceeded 等忽略 */ }
+  // 2) Neo4j（异步，权威）
+  const titleSeed = autoTitle(msgs);
+  const tid = currentTopicId.value;
+  if (tid) {
+    try {
+      if (isNew) {
+        await createChatRemote(tid, {
+          wsId: ws.value || 'g00_master_all',
+          title: titleSeed,
+          messages: msgs,
+          entities: entities.value || [],
+        });
+      } else {
+        await patchChatRemote(tid, currentConvId.value, {
+          messages: msgs,
+          entities: entities.value || [],
+        });
+      }
+    } catch (e) {
+      console.warn('保存对话到 Neo4j 失败（不影响本地）：', e.message || e);
+    }
+  }
+  // 3) 更新左侧列表（meta）
   const lastUser = (msgs.find(m => m.role === 'user') || {}).text || '';
   const ix = (conversations.value || []).findIndex(c => c.id === currentConvId.value);
-  // 关键：title 不再无脑覆盖为自动生成。
-  //   - 如果会话已存在且标题非空（被用户改过或已有），保留旧标题。
-  //   - 首次保存（无记录）或标题为空，才用 autoTitle(msgs) 自动生成。
   const existingTitle = (ix >= 0 ? conversations.value[ix].title : '') || '';
   const meta = {
     id: currentConvId.value,
-    title: existingTitle.trim() ? existingTitle : autoTitle(msgs),
+    title: existingTitle.trim() ? existingTitle : titleSeed,
     createdAt: now,
     updatedAt: now,
     msgCount: msgs.length,
@@ -671,9 +705,40 @@ function saveCurrentConv() {
 function saveChat() { saveCurrentConv(); }
 
 // 进入页面时恢复"列表 + 当前会话"
-function restoreChat() {
-  conversations.value = loadConvList();
+// v3.0 P11：优先从 Neo4j 拉；失败时 fallback 到 localStorage
+async function restoreChat() {
+  await loadChatsFromApi();
   restoreCurrent();
+}
+
+// 从 Neo4j 拉会话列表（替代 loadConvList 的 localStorage）
+async function loadChatsFromApi() {
+  const tid = currentTopicId.value;
+  if (!tid) {
+    // 无专题 → 用 localStorage（v2.0 兜底）
+    conversations.value = loadConvList();
+    return;
+  }
+  try {
+    const r = await apiListChats(tid, ws.value);
+    const arr = (r.chats || []).map(c => ({
+      id: c.id,
+      title: c.title || '新对话',
+      createdAt: c.createdAt ? new Date(c.createdAt).getTime() : Date.now(),
+      updatedAt: c.updatedAt ? new Date(c.updatedAt).getTime() : Date.now(),
+      msgCount: c.messageCount || 0,
+      lastUserText: '',
+    }));
+    if (arr.length > 0) {
+      conversations.value = arr;
+      return;
+    }
+    // Neo4j 无数据 → fallback 到 localStorage（迁移遗留数据用）
+    conversations.value = loadConvList();
+  } catch (e) {
+    console.warn('从 Neo4j 拉对话列表失败，fallback 到 localStorage:', e.message || e);
+    conversations.value = loadConvList();
+  }
 }
 
 // 单独恢复当前会话（也用于切换 workspace 后重新载入）
@@ -733,16 +798,39 @@ function newChat(skipArchive) {
   cancelRename();
 }
 
-// 加载某条历史对话
-function loadConv(id) {
+// 加载某条历史对话（v3.0 P11：优先从 Neo4j 拉，localStorage 兜底）
+async function loadConv(id) {
   if (!id) return;
   if (id === currentConvId.value) { closeHistory(); return; }
-  if (messages.value.length || entities.value.length) saveCurrentConv();
+  if (messages.value.length || entities.value.length) await saveCurrentConv();
+
+  // 1) 优先从 Neo4j 拉权威数据
   let d = null;
-  try {
-    const raw = localStorage.getItem(convKey(id));
-    if (raw) d = JSON.parse(raw);
-  } catch (e) { /* ignore */ }
+  const tid = currentTopicId.value;
+  if (tid) {
+    try {
+      const chat = await import('../composables/useTopics.js').then(m => m.getChatRemote(tid, id));
+      if (chat && chat.messages) {
+        // 从 Neo4j 拿到的只有 messages + entities（不存 UI 状态）
+        // 剩下的 UI 状态（mode/typeList 等）由前端 defaults 填充
+        d = {
+          messages: chat.messages || [],
+          entities: chat.entities || [],
+          relationships: chat.entities?.filter?.(e => e.type === 'rel') || [],
+          mode: 'mix',
+          ws: chat.wsId,
+          started: true,
+        };
+      }
+    } catch (e) { /* fallback */ }
+  }
+  // 2) localStorage 兜底（含完整 UI 状态）
+  if (!d) {
+    try {
+      const raw = localStorage.getItem(convKey(id));
+      if (raw) d = JSON.parse(raw);
+    } catch (e) { /* ignore */ }
+  }
   if (!d) {
     setStatus(false, '会话数据已损坏或被清除');
     return;
@@ -780,7 +868,8 @@ function loadConv(id) {
 }
 
 // 删除一条历史对话（带二次确认）
-function deleteConv(id) {
+// v3.0 P11：删 Neo4j + localStorage
+async function deleteConv(id) {
   if (!id) return;
   const meta = (conversations.value || []).find(c => c.id === id);
   const title = meta ? meta.title : '该对话';
@@ -789,6 +878,10 @@ function deleteConv(id) {
   conversations.value = (conversations.value || []).filter(c => c.id !== id);
   saveConvList();
   if (id === currentConvId.value) newChat(true);
+  const tid = currentTopicId.value;
+  if (tid) {
+    try { await deleteChatRemote(tid, id); } catch (e) { /* 离线时不强求 */ }
+  }
 }
 
 // 进入重命名态（把焦点放到 input）

@@ -210,18 +210,30 @@ async def append_files_endpoint(
     port = ports[dim_idx]
 
     results = []
+    pushed_doc_id = None
+    # v3.0 P11：文件去重 + 缓存失效
+    from .services import cache as _cache
+    from .services import file_dedup as _dedup
+
     for file in files:
         content = await file.read()
         # sha256
         sha = hashlib.sha256(content).hexdigest()
-        # 查重
+        # 1) 同专题同 ws 查重（精确）
         dup = topics_svc.is_file_duplicated(topic_id, ws_id, sha)
         if dup:
-            results.append({"filename": file.filename, "status": "duplicate", "sha256": sha})
+            results.append({"filename": file.filename, "status": "duplicate", "sha256": sha,
+                            "reason": "同专题内已抽取"})
             continue
+        # 2) 跨专题查重（IngestedFile）：如果其他专题已抽过这个文件，复用其 docId
+        #    注意：跨 LightRAG 实例复用 docId 暂时不安全（每个实例 docId 不通），
+        #    但可以让教师"跳过本次抽取"——本期仍走完整抽取，但记录复用次数用于统计。
+        prev = _dedup.lookup_by_sha(sha)
+        reused = False
         # 推 LightRAG（容器内 lightrag-<topic>-ws<idx>:9621 不可达；
         #   端口是宿主机的，所以这里推到 127.0.0.1:<port>）
         pushed = False
+        pushed_doc_id = None
         try:
             import httpx
             async with httpx.AsyncClient(timeout=120) as client:
@@ -231,21 +243,181 @@ async def append_files_endpoint(
                           "file_source": file.filename},
                 )
                 pushed = r.status_code == 200
+                # LightRAG 文档 ID 通常从响应里拿（不同版本字段名不一）
+                if pushed:
+                    try:
+                        j = r.json()
+                        pushed_doc_id = j.get('doc_id') or j.get('id') or None
+                    except Exception:
+                        pass
         except Exception:
             pushed = False
-        # 写 FileRecord
+        # 写 FileRecord（按专题）
         topics_svc.record_file(topic_id, ws_id, sha, file.filename, len(content),
-                              pushed and "lightrag-doc" or None)
+                              pushed_doc_id or (pushed and "lightrag-doc" or None))
+        # 写 IngestedFile（全局，跨专题复用）
+        try:
+            _dedup.upsert(sha, file.filename, len(content), topic_id, ws_id, pushed_doc_id)
+            if prev and prev.get('uploadedByTopicId') != topic_id:
+                reused = True
+        except Exception:
+            pass
         results.append({
             "filename": file.filename,
             "status": "ok" if pushed else "queued",
             "sha256": sha,
             "size": len(content),
+            "docId": pushed_doc_id,
+            "reusedFromOtherTopic": reused,
         })
+
+    # 上传完成 → 失效该 ws 的图谱缓存（图谱有新内容了）
+    try:
+        _cache.invalidate_ws(ws_id)
+    except Exception:
+        pass
     return {"files": results, "wsId": ws_id}
+
+
+@router.get("/{topic_id}/files")
+def list_topic_files_endpoint(topic_id: str, ws_id: str | None = None):
+    """列专题的所有文件（按 ws 分组，可选 ws_id 过滤）。
+    行业实践（参考 Notion 文件列表）：返回时同时带 sha256 + docId + 来源专题
+    （用户需求 #2：让用户看见自己上传了哪些文件 + 这些文件是否被其他专题复用）。
+    """
+    from .services import file_dedup as _dedup
+    meta = topics_svc.get_topic(topic_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="专题不存在")
+    ws_ids = meta.get("wsIds") or []
+    ws_filter = [ws_id] if ws_id else ws_ids
+    rows = []
+    with topics_svc.get_driver().session() as session:
+        for w in ws_filter:
+            recs = session.run(
+                """
+                MATCH (f:FileRecord {topicId: $t, wsId: $w})
+                OPTIONAL MATCH (i:IngestedFile {sha256: f.sha256})
+                RETURN f.sha256 AS sha256, f.filename AS filename, f.size AS size,
+                       f.docId AS docId, f.uploadedAt AS uploadedAt,
+                       i.uploadCount AS globalUploadCount,
+                       i.uploadedByTopicId AS firstUploadedBy
+                ORDER BY f.uploadedAt DESC
+                """,
+                t=topic_id, w=w,
+            )
+            for r in recs:
+                d = topics_svc._sanitize(r.data())
+                d['wsId'] = w
+                # 找出该 ws 对应的 dimIndex
+                d['dimIndex'] = ws_ids.index(w) if w in ws_ids else -1
+                rows.append(d)
+    return {"topicId": topic_id, "files": rows}
+
+
+@router.get("/{topic_id}/files/reuse-candidates")
+def list_reuse_candidates_endpoint(topic_id: str):
+    """列出"其它专题已抽取过、当前专题还没用"的 sha256 文件（供教师做"复用"决策）。"""
+    from .services import file_dedup as _dedup
+    candidates = _dedup.list_reuse_candidates(topic_id, limit=50)
+    return {"topicId": topic_id, "candidates": candidates}
 
 
 @router.get("/_schema/init")
 def init_schema_endpoint():
     """手动触发 Neo4j 索引创建（通常在应用启动时自动跑一次）。"""
     return schema_svc.init_schema()
+
+
+# ============================================================
+# v3.0 P11：ChatRecord 端点（AI 对话记录持久化）
+# ------------------------------------------------------------
+# 用户的 v2.0 对话记录在 localStorage 里，现在迁到 Neo4j。
+# 端点（设计参考 ChatGPT / Claude.ai 的历史对话 API）：
+#   GET    /api/topics/{tid}/chats?ws=<wsId>      列专题对话（按更新时间倒序）
+#   POST   /api/topics/{tid}/chats                 新建对话
+#   GET    /api/topics/{tid}/chats/{cid}          查单个对话（含 messages）
+#   PATCH  /api/topics/{tid}/chats/{cid}          更新对话（追加消息 / 重命名）
+#   DELETE /api/topics/{tid}/chats/{cid}          删除对话
+#   DELETE /api/topics/{tid}/chats                 清空专题所有对话（备用）
+# ============================================================
+from typing import Optional
+from pydantic import BaseModel
+
+
+class CreateChatBody(BaseModel):
+    wsId: str = Field(..., description="对话所在的 ws")
+    title: str = Field("新对话", min_length=0, max_length=200)
+    messages: list = Field(default_factory=list)
+    entities: list = Field(default_factory=list)
+
+
+class PatchChatBody(BaseModel):
+    title: Optional[str] = None
+    messages: Optional[list] = None
+    entities: Optional[list] = None
+
+
+@router.get("/{topic_id}/chats")
+def list_chats_endpoint(topic_id: str, ws_id: Optional[str] = Query(None, alias="ws")):
+    """列专题的所有对话（按更新时间倒序，可按 ws 过滤）。"""
+    from .services import chat_record as chat_svc
+    meta = topics_svc.get_topic(topic_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="专题不存在")
+    return {"chats": chat_svc.list_chats(topic_id, ws_id=ws_id)}
+
+
+@router.post("/{topic_id}/chats", status_code=201)
+def create_chat_endpoint(topic_id: str, body: CreateChatBody):
+    """新建对话。"""
+    from .services import chat_record as chat_svc
+    meta = topics_svc.get_topic(topic_id)
+    if meta is None:
+        raise HTTPException(status_code=404, detail="专题不存在")
+    if body.wsId not in (meta.get("wsIds") or []):
+        raise HTTPException(status_code=400, detail="wsId 不在该专题的维度列表里")
+    return chat_svc.create_chat(topic_id, body.wsId, body.title, body.messages, body.entities)
+
+
+@router.get("/{topic_id}/chats/{chat_id}")
+def get_chat_endpoint(topic_id: str, chat_id: str):
+    """查单个对话（含 messages + entities）。"""
+    from .services import chat_record as chat_svc
+    d = chat_svc.get_chat(topic_id, chat_id)
+    if d is None:
+        raise HTTPException(status_code=404, detail="对话不存在")
+    return d
+
+
+@router.patch("/{topic_id}/chats/{chat_id}")
+def patch_chat_endpoint(topic_id: str, chat_id: str, body: PatchChatBody):
+    """更新对话（标题 / 追加消息 / 合并实体）。"""
+    from .services import chat_record as chat_svc
+    d = chat_svc.update_chat(
+        topic_id, chat_id,
+        title=body.title,
+        messages=body.messages,
+        entities=body.entities,
+    )
+    if d is None:
+        raise HTTPException(status_code=404, detail="对话不存在")
+    return d
+
+
+@router.delete("/{topic_id}/chats/{chat_id}")
+def delete_chat_endpoint(topic_id: str, chat_id: str):
+    """删除单个对话。"""
+    from .services import chat_record as chat_svc
+    ok = chat_svc.delete_chat(topic_id, chat_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="对话不存在")
+    return {"ok": True}
+
+
+@router.delete("/{topic_id}/chats")
+def delete_all_chats_endpoint(topic_id: str):
+    """清空专题所有对话（备用）。"""
+    from .services import chat_record as chat_svc
+    n = chat_svc.delete_all_chats(topic_id)
+    return {"deleted": n}

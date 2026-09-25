@@ -16,6 +16,12 @@ queries.py —— 图谱「只读」查询逻辑（Neo4j Cypher）
     expand_graph(ws, id, hops, types)      → 以某节点为中心 k 跳展开
     node_props(ws, name)        → 单个节点属性
 
+缓存（v3.0 P11 用户需求 #7）：
+    list_types / full_graph / node_props 接入进程级 LRU 缓存
+    （见 services/cache.py），TTL 60-300 秒。业务代码在「追加文件 / 剪裁 /
+    build 完成」时调 cache.invalidate_ws(wsId) 让旧缓存失效。
+    命中缓存时直接返回，不查 Neo4j（毫秒级响应）。
+
 设计要点（给读者）：
     - 每个函数都「独立开一个 session、用完即关」（短生命周期，避免连接堆积）。
     - Cypher 里的 label（表名）用 f-string 拼，因为 Cypher 不允许参数化 label；
@@ -26,6 +32,7 @@ queries.py —— 图谱「只读」查询逻辑（Neo4j Cypher）
 from typing import List
 
 from .db import get_driver, node_record, _sanitize, _to_int
+from .services import cache as _cache
 
 
 def _is_ws_label(label: str) -> bool:
@@ -70,13 +77,20 @@ def counts_all():
 
 
 def list_types(ws: str) -> List[str]:
-    """返回某 workspace 去重后的实体类型列表（按字母升序，给图例用）。"""
+    """返回某 workspace 去重后的实体类型列表（按字母升序，给图例用）。
+    v3.0：走缓存，TTL 120s（用户需求 #7：图谱数据更新少，缓存更合理）。
+    """
+    cached = _cache.cached_types(ws)
+    if cached is not None:
+        return cached
     with get_driver().session() as s:
         res = s.run(
             f"MATCH (n:`{ws}`) RETURN DISTINCT coalesce(n.entity_type, '其他') AS t "
             "ORDER BY t"
         )
-        return [r["t"] for r in res]
+        types = [r["t"] for r in res]
+    _cache.store_types(ws, types)
+    return types
 
 
 def full_graph(ws: str, limit: int = 300, types: str = ""):
@@ -88,7 +102,13 @@ def full_graph(ws: str, limit: int = 300, types: str = ""):
       3) 在这些选中的节点之间查所有关系
 
     types：逗号分隔类型白名单（空 = 不过滤）。前端会用它做类型筛选。
+
+    v3.0：走缓存（key 包含 types/limit 避免不同查询互串）。
     """
+    cache_key = f'{ws}|limit={limit}|types={types}'
+    cached = _cache.cached_graph(cache_key)
+    if cached is not None:
+        return cached
     type_fs = _parse_types(types)
     with get_driver().session() as s:
         # 1) 度数降序取前 N
@@ -133,7 +153,9 @@ def full_graph(ws: str, limit: int = 300, types: str = ""):
                 }
                 for r in r2
             ]
-        return {"nodes": nodes, "edges": edges, "centerIds": []}
+        payload = {"nodes": nodes, "edges": edges, "centerIds": []}
+        _cache.store_graph(cache_key, payload)   # v3.0 缓存
+        return payload
 
 
 def search_graph(ws: str, kw: str = "", hops: int = 1, cap: int = 300,
@@ -321,7 +343,12 @@ def expand_graph(ws: str, node_id: int, hops: int = 1, types: str = ""):
 
 
 def node_props(ws: str, name: str):
-    """按 entity_id 精确匹配，返回单个节点的 properties（右侧详情用）。"""
+    """按 entity_id 精确匹配，返回单个节点的 properties（右侧详情用）。
+    v3.0：走缓存（用户需求 #7）。TTL 300s。
+    """
+    cached = _cache.cached_node(ws, name)
+    if cached is not None:
+        return cached
     with get_driver().session() as s:
         r = s.run(
             f"MATCH (n:`{ws}`) WHERE n.entity_id = $name "
@@ -330,5 +357,8 @@ def node_props(ws: str, name: str):
         )
         rec = r.single()
         if not rec:
-            return {"props": {}}
-        return {"props": _sanitize(rec["props"] or {})}
+            payload = {"props": {}}
+        else:
+            payload = {"props": _sanitize(rec["props"] or {})}
+    _cache.store_node(ws, name, payload)
+    return payload

@@ -1,63 +1,81 @@
 <!--
-  HomeView.vue —— 导航首页：七个图谱的跳转工具
+  HomeView.vue —— 导航首页（v3.0 重构）
   ------------------------------------------------------------
   路由：/  （HomeView，App.vue 默认入口）
-  行为：
-    - 顶部一个大 Banner + "向 AI 提问" 的跳转按钮
-    - 中部一个"总图谱"特色横卡（master featured）
-    - 底部"专题子图"网格（6 个子库，2-3 列自适应）
-    - 点击任意卡片 → 用 window.open 在新标签页打开对应的 /graph/:ws 子图
-    - 右上角"快速开始"三步骤说明
+
+  业务用途（v3.0）：
+    1) 空态：没有任何专题时显示"欢迎 + 引导新建"的大卡片（不显示 v2.0 lychee）
+    2) 存量态：有专题时显示当前专题的卡片矩阵（master 横卡 + sub 网格）
+    3) 卡片矩阵布局规则：
+       - ≤ 8 张卡片时，整张矩阵"两行内显示完整"（第一页可见）
+       - 单数时第二行少一张（视觉对齐更整齐）
+       - 总图谱永远占满一行（master 横向铺满）
+    4) 顶部不放任何切换器（已上移到 App.vue），留出空间给卡片
 
   与外部的接口：
-    - 数据来源：composables/useNeo4j.js 的 WS_META（7 个 workspace 元数据）
-                  和 listWorkspaceCounts()（每库节点/关系数）。
-    - 跳转目标：#/graph/<ws>（GraphView 在新页签打开，避免覆盖当前导航页）。
+    - 数据：composables/useCurrentTopic.js（专题列表 + 卡片布局）
+    - api.counts()：每个 ws 的节点/关系数（首页数字 + 卡片脚标）
+    - 跳转：#/graph/<ws>、#/query?ws=<ws>、#/topic/<id>（文件列表页）
 
-  Vue 3 涉及的概念（给初学者）：
-    - Composition API：用 ref/reactive/computed/onMounted 替代 Vue 2 的 data/computed/mounted。
-    - window.open：浏览器原生 API，在新页签打开 URL。
-    - requestAnimationFrame：按帧执行动画，比 setTimeout 更平滑。
+  涉及 Vue 3 概念：
+    - Composition API + computed（派生卡片数 + 列数）
+    - watch（监听专题切换时刷新 counts）
 -->
 <template>
-  <!-- 整页容器：height:100% 让 flex 撑满 #app 节点 -->
+  <!-- 整页容器 -->
   <div class="home">
-    <!-- 顶部"英雄区"（左侧标题 + CTA、右侧"快速开始"3 步骤） -->
-    <!-- （顶部专题切换器已上移到 App.vue，避免重复） -->
-    <div class="home-head">
-      <div class="home-hero-l">
-        <h1>{{ currentTopic?.appTitle || '知识图谱问答' }}</h1>
-        <p class="subtitle">浏览关系网络 · 向 AI 提问 · 答案溯源</p>
-        <div class="cta-row">
-          <!-- Element Plus 的按钮，type=primary 用品牌色，round 是圆角胶囊 -->
-          <el-button type="primary" round @click="goQuery">向 AI 提问<span class="cta-arrow">→</span></el-button>
-          <span class="ctahint">输入问题 → 基于图谱与原文回答 → 引用链接可点开</span>
+
+    <!-- ============ 空态：没有任何专题 ============ -->
+    <div v-if="isEmpty" class="empty-wrap">
+      <div class="empty-card">
+        <div class="empty-illu" aria-hidden="true">
+          <div class="empty-bubble big"></div>
+          <div class="empty-bubble med"></div>
+          <div class="empty-bubble sm"></div>
+          <div class="empty-line"></div>
         </div>
-        <!-- 三个数字（动数字滚动）：实体数 / 关系数 / 子图数 -->
-        <div class="stats">
-          <div class="stat"><div class="num">{{ displayNodes }}</div><div class="lbl">图谱实体</div></div>
-          <div class="stat"><div class="num">{{ displayRels }}</div><div class="lbl">语义关系</div></div>
-          <div class="stat"><div class="num">{{ displaySubs }}</div><div class="lbl">专题子图</div></div>
+        <h1 class="empty-title">欢迎使用教学知识图谱</h1>
+        <p class="empty-subtitle">
+          为任意学科创建专属专题（如：红楼梦 / 茶文化 / 三星堆），<br>
+          上传资料文件，几分钟即可生成可向老师提问的知识图谱。
+        </p>
+        <div class="empty-actions">
+          <el-button type="primary" round size="large" @click="goInit">
+            📚 新建第一个专题<span class="cta-arrow">→</span>
+          </el-button>
+          <el-button round size="large" @click="goTopicList">
+            查看所有专题
+          </el-button>
         </div>
-      </div>
-      <div class="home-hero-r">
-        <div class="hero-r-title">快速开始</div>
-        <div class="step-list">
-          <div class="step"><div class="n">1</div><div class="t"><b>选择子图</b>，浏览实体与关系</div></div>
-          <div class="step"><div class="n">2</div><div class="t"><b>问 AI</b>：输入问题，AI 基于图谱与原文回答</div></div>
-          <div class="step"><div class="n">3</div><div class="t">查看<b>引用</b>，点开即可查看原文出处</div></div>
+        <div class="empty-steps">
+          <div class="estep"><b>1</b> 创建专题（起名 + 选维度）</div>
+          <div class="estep"><b>2</b> 为每个维度上传 .md 资料</div>
+          <div class="estep"><b>3</b> 启动容器 · 开始问 AI</div>
         </div>
       </div>
     </div>
 
-    <!-- 卡片区：featured 卡片（总图谱） + 专题子图网格 -->
-    <div class="cards">
-      <div class="master-row">
-        <!--
-          总图谱的特色横卡：点击触发 enter(master.id)。
-          --accent 是 CSS 变量，让样式内部能用 var(--accent) 引用颜色。
-        -->
-        <div v-if="master" class="card featured" :style="{ '--accent': master.color }" @click="enter(master.id)">
+    <!-- ============ 存量态：有专题 → 显示当前专题卡片矩阵 ============ -->
+    <template v-else>
+      <!-- 极简标题条（不要英雄区，省空间给卡片矩阵） -->
+      <div class="home-bar">
+        <h1 class="bar-title">{{ currentTopic?.appTitle || '知识图谱' }}</h1>
+        <div class="bar-stats">
+          <span class="stat-pill"><b>{{ displayNodes }}</b> 实体</span>
+          <span class="stat-pill"><b>{{ displayRels }}</b> 关系</span>
+          <span class="stat-pill"><b>{{ totalCards }}</b> 张图</span>
+        </div>
+        <div class="bar-actions">
+          <el-button size="default" @click="goTopicList" plain>专题详情</el-button>
+          <el-button type="primary" round @click="goQuery">向 AI 提问<span class="cta-arrow">→</span></el-button>
+        </div>
+      </div>
+
+      <!-- 卡片矩阵 -->
+      <div class="cards">
+        <!-- 总图谱 featured 横卡（独占一行） -->
+        <div v-if="master" class="card featured"
+             :style="{ '--accent': master.color }" @click="enter(master.id)">
           <span class="bar" :style="{background: master.color}"></span>
           <div class="badge" :style="{background: master.color}">{{ master.badge }}</div>
           <div class="body">
@@ -72,208 +90,192 @@
             </div>
           </div>
         </div>
-      </div>
 
-      <!-- 6 个子库 grid（动态列数） -->
-      <div class="sub-title">专题子图<span>按主题分维度浏览</span></div>
-      <!--
-        :class="['c' + subCols]" 是动态 class 拼接。
-        比如 subCols=3 → 'c3' → CSS 选择器 .sub-grid.c3 → 3 列布局。
-        这样可以用纯 CSS 控制列数，避免在 style 里写动态 grid-template。
-      -->
-      <div class="sub-grid" :class="['c' + subCols]">
-        <div v-for="m in subs" :key="m.id" class="card"
-          :style="{ '--accent': m.color }" @click="enter(m.id)">
-          <span class="bar" :style="{background: m.color}"></span>
-          <div class="badge" :style="{background: m.color}">{{ m.badge }}</div>
-          <div class="body">
-            <h3>{{ m.name }}</h3>
-            <p>{{ m.desc }}</p>
-            <div class="foot">
-              <span v-if="counts[m.id] !== undefined" class="count">
-                <b>{{ counts[m.id] }}</b> 实体 · <b>{{ rels[m.id] || 0 }}</b> 关系
-              </span>
-              <span v-else class="count dim">暂无数据</span>
-              <span class="go">进入图谱 <span>→</span></span>
+        <!-- 专题子图：网格（v3.0 行业实践版）
+             字号档由 col-* 驱动（详见 .col-sm/.col-md/.col-lg/.col-xl） -->
+        <div v-if="subs.length > 0" class="sub-grid"
+             :class="['cols-' + subCols, 'font-' + cardFontSizeTier]">
+          <div v-for="m in subs" :key="m.id" class="card"
+               :style="{ '--accent': m.color }" @click="enter(m.id)">
+            <span class="bar" :style="{background: m.color}"></span>
+            <div class="badge" :style="{background: m.color}">{{ m.badge }}</div>
+            <div class="body">
+              <h3>{{ m.name }}</h3>
+              <p>{{ m.desc }}</p>
+              <div class="foot">
+                <span v-if="counts[m.id] !== undefined" class="count">
+                  <b>{{ counts[m.id] }}</b> 实体 · <b>{{ rels[m.id] || 0 }}</b> 关系
+                </span>
+                <span v-else class="count dim">暂无数据</span>
+                <span class="go">进入图谱 <span>→</span></span>
+              </div>
             </div>
           </div>
         </div>
       </div>
-    </div>
+    </template>
   </div>
 </template>
 
 <script setup>
 /* ============================================================
- * 导入区
+ * 导入
  * ============================================================ */
-// 从 vue 引入组合式 API
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, watch } from 'vue';
 
-// 从 composables/useNeo4j.js 引入：
-//   WS_META            —— 7 个 workspace 的展示元数据
-//   api                —— 后端 api-bridge 封装，不再直连 Neo4j
-import { WS_META, api } from '../composables/useNeo4j.js';
+import { api } from '../composables/useNeo4j.js';
 import {
   currentCardLayout,
   topics,
-  refresh as refreshTopics,
-  setCurrentTopic,
-  currentTopicId,
   currentTopic,
+  currentTopicId,
 } from '../composables/useCurrentTopic.js';
 
-/* ============================================================
- * 响应式状态（原 Vue 2 data()）
- * ============================================================ */
-// 每个 workspace 的节点数（来自 listWorkspaceCounts().nodes）
-const counts = ref({});
-// 每个 workspace 的关系数（rels）
-const rels = ref({});
+import { useRouter } from 'vue-router';
+const router = useRouter();
 
-// 显示用的"动画滚动"数字：
-//   - 容器始终渲染（数字 0~to），所以不会因为出现/隐藏元素造成页面抖动
-//   - 数据回来后用 animateCount 从 0 滚到目标值
+/* ============================================================
+ * 响应式状态
+ * ============================================================ */
+const counts = ref({});
+const rels = ref({});
 const displayNodes = ref(0);
 const displayRels = ref(0);
-// 子图数固定为 6，不需要动画
-const displaySubs = ref(6);
 
 /* ============================================================
- * 计算属性（原 computed）
+ * 计算属性
  * ============================================================ */
-// v3.0：master/subs 改为从 useCurrentTopic 拿（动态 DimMeta 列表）
-//   - 当前激活专题有 DimMeta → 显示新专题的卡片
-//   - 当前激活专题没有 DimMeta（draft 状态） → fallback 到 v2.0 WS_META
+// 空态判定：没有专题 OR 当前专题的 dims 为空（draft 未推 LLM 时）
+const isEmpty = computed(() => {
+  if (!topics.value || topics.value.length === 0) return true;
+  if (!currentCardLayout.value || !currentCardLayout.value.master) return true;
+  // 有 master 但 sub 为空：不算空（有总图），但提示明显"只有一个"
+  return false;
+});
+
 const master = computed(() => currentCardLayout.value.master);
 const subs = computed(() => currentCardLayout.value.subs);
+const totalCards = computed(() => (master.value ? 1 : 0) + subs.value.length);
 
-// 是否已拿到数据（counts 不是空对象）
-// 所有 workspace 的实体总数（reduce 累加）
 const total = computed(() => Object.values(counts.value).reduce((a, b) => a + (b || 0), 0));
 const totalRels = computed(() => Object.values(rels.value).reduce((a, b) => a + (b || 0), 0));
 
 /* ------------------------------------------------------------
- * 子图网格的列数（动态决定）
- * 目标：让行内卡片"尽量均匀"，避免出现"最后一行只有 1 张"的尴尬
- * 规则：
- *   n ∈ {1}            → 1 列
- *   n ∈ {2, 4}         → 2 列（行数 1 或 2）
- *   n ∈ {3, 6, 9}      → 3 列
- *   其它（5, 7, 8...） → 找 ≤ n 的最大因数 c，让最后一行至少 2 张
+ * 卡片网格列数（核心：行业实践版）
+ * ------------------------------------------------------------
+ * 规则（用户 2026-09-25 澄清）：
+ *   - n = subs.length（子图数量）
+ *   - n = 0 → 不渲染子图区（只有 master 横卡独占）
+ *   - n = 1 → 1 列单张（占满容器宽度，卡片大、字号大）
+ *   - n = 2 → 2 列两张（也接近单张尺寸，字号中等）
+ *   - n = 3 → 3 列三张（一行三张整齐）
+ *   - n ≥ 4 → 进入"两行矩阵"模式：4 列两行内显示完
+ *     · n = 4 → 4 列 1 行
+ *     · n = 5,6,7,8 → 4 列 2 行（第二行少几张让网格均匀对齐）
+ *     · n > 8 → 4 列多行（滚动查看）
+ *
+ * 关键设计原则：
+ *   1) 卡片越大 → 字号越大（卡片看起来"饱满"）
+ *   2) 4 列矩阵下 → 字号变小 + 内容紧凑（避免挤压）
+ *   3) 行内多张卡片始终上下左右对齐（CSS Grid 默认对齐）
+ *   4) 每张卡片的"字号档"由 .sub-grid 的 col-* 类驱动（见模板）
  * ------------------------------------------------------------ */
 const subCols = computed(() => {
   const n = subs.value.length;
-  if (n <= 1) return 1;
-  if (n === 2 || n === 4) return 2;
-  if (n === 3 || n === 6 || n === 9) return 3;
-  // 一般情况：找 ≤ n 的最大因数（避免出现最后一行只有 1 张卡的尴尬）
-  let best = 2;
-  for (let c = 4; c >= 2; c--) {
-    const rows = Math.ceil(n / c);
-    if (c * (rows - 1) >= n - 1) best = c;  // 最后一行至少 2 张
-  }
-  return best;
+  if (n <= 0) return 0;   // 不显示子图区
+  if (n === 1) return 1;
+  if (n === 2) return 2;
+  if (n === 3) return 3;
+  return 4;                // n >= 4 → 4 列两行矩阵
 });
 
-// v3.0：动态更新 subCols（subs 数量从 v2.0 硬编码 6 改为动态）
-//   监听 currentCardLayout.subs.length 变化即可
-import { watch as _watch } from 'vue';
+/* 字号档位：col-1/2/3 用大字号档；col-4 用紧凑档 */
+const cardFontSizeTier = computed(() => {
+  const c = subCols.value;
+  if (c === 1) return 'xl';   // 单张独占 → 字号最大
+  if (c === 2) return 'lg';   // 两张并排 → 大
+  if (c === 3) return 'md';   // 三张 → 中
+  return 'sm';                // 4 列矩阵 → 紧凑
+});
 
 /* ============================================================
- * v3.0 动作
+ * 动作
  * ============================================================ */
-// 切换专题（顶部下拉）
-async function onSwitchTopic(topicId) {
-  await setCurrentTopic(topicId);
-}
-// 跳到新建专题页
-function goInit() {
-  window.open('#/init', '_blank');
-}
-// 跳到回收站
-function goTrash() {
-  window.open('#/init/trash', '_blank');
+function goInit()    { window.open('#/init', '_blank'); }
+function goTrash()   { window.open('#/init/trash', '_blank'); }
+function goTopicList() {
+  // 跳到当前专题的文件列表管理页（专题详情页）
+  if (currentTopicId.value) {
+    router.push('/topic/' + encodeURIComponent(currentTopicId.value));
+  } else {
+    router.push('/topic');
+  }
 }
 
-/* ============================================================
- * 动作（原 Vue 2 methods）
- * ============================================================ */
-// "向 AI 提问"：跳转到 /query 路由（新标签页打开）
-// v3.0：默认跳当前专题的 master ws（动态专题可能没有 g00_master_all）
 function goQuery() {
   const ws = master.value ? master.value.id : 'g00_master_all';
-  const url = window.location.origin + window.location.pathname + '#/query?ws=' + encodeURIComponent(ws);
+  const url = window.location.origin + window.location.pathname
+            + '#/query?ws=' + encodeURIComponent(ws);
   window.open(url, '_blank');
 }
 
-// 点击子图卡片：新标签页打开对应子图
-//   注意用 hash 路由：原地址 + "#/graph/<ws>"
-//   这样可以让用户把"对话页"和"图谱"同时打开比对
 function enter(ws) {
-  const url = window.location.origin + window.location.pathname + '#/graph/' + encodeURIComponent(ws);
+  const url = window.location.origin + window.location.pathname
+            + '#/graph/' + encodeURIComponent(ws);
   window.open(url, '_blank');
 }
 
-/* ------------------------------------------------------------
- * animateCount(from, to, setter) —— 数字从 from 滚动到 to
- * 实现：requestAnimationFrame + easeOutCubic（开头快结尾缓）
- * 时间：约 600ms 完成
- *
- * 用法：
- *   animateCount(0, 1234, (v) => { displayNodes.value = v; });
- *   第一次的 from 可以是当前已有的数字（再次切换 ws 时也能平滑跳转）。
- * ------------------------------------------------------------ */
+/* ============================================================
+ * 数字滚动动画
+ * ============================================================ */
 function animateCount(from, to, setter) {
-  if (from === to || !to) { setter(to); return; }   // 同值或 0 直接结束
+  if (from === to || !to) { setter(to); return; }
   const dur = 600;
   const t0 = performance.now();
   const step = (now) => {
     const k = Math.min(1, (now - t0) / dur);
-    // easeOutCubic：1 - (1-k)^3，曲线开头快结尾缓
     const eased = 1 - Math.pow(1 - k, 3);
-    const val = Math.round(from + (to - from) * eased);
-    setter(val);
-    if (k < 1) requestAnimationFrame(step);          // 还没到 100%，继续下一帧
+    setter(Math.round(from + (to - from) * eased));
+    if (k < 1) requestAnimationFrame(step);
   };
   requestAnimationFrame(step);
 }
 
-/* ============================================================
- * 生命周期（原 mounted）
- * ------------------------------------------------------------
- * 流程：
- *   1) 设置 document.title
- *   2) api.counts() 拿所有 workspace 的节点/关系数（由后端查询 Neo4j）
- *   3) 把数字"动画滚"到目标值
- * ============================================================ */
-onMounted(async () => {
-  document.title = '知识图谱问答';
+async function loadCounts() {
   try {
-    const s = await api.counts();
-    // s 可能是 { nodes, rels }，做兼容
-    counts.value = s && s.nodes ? s.nodes : s;
-    rels.value = (s && s.rels) ? s.rels : {};
-
-    // 数据回来后用数字滚动动画"跳"到目标值（视觉上更生动）
-    animateCount(displayNodes.value, total.value, (val) => { displayNodes.value = val; });
-    animateCount(displayRels.value, totalRels.value, (val) => { displayRels.value = val; });
+    const r = await api.counts();
+    counts.value = r && r.nodes ? r.nodes : r;
+    rels.value = (r && r.rels) ? r.rels : {};
+    animateCount(displayNodes.value, total.value, v => { displayNodes.value = v; });
+    animateCount(displayRels.value, totalRels.value, v => { displayRels.value = v; });
   } catch (err) {
-    console.error('加载 counts 失败:', err.message || String(err));
+    console.warn('counts 加载失败:', err.message || err);
   }
+}
+
+/* ============================================================
+ * 生命周期：监听专题变化时刷新 counts
+ * ============================================================ */
+onMounted(() => {
+  document.title = '知识图谱问答';
+  loadCounts();
+});
+
+watch(currentTopicId, () => {
+  loadCounts();
 });
 </script>
 
 <style scoped>
 /* ============================================================
- * HomeView 专属样式（统一内联在 <style scoped>，与组件内聚）
+ * 容器：撑满 App.vue 给的 .app-main 高度
  * ============================================================ */
 .home {
   position: relative;
   width: 100%;
   height: 100%;
-  overflow: hidden;
-  /* 三层径向渐变 + 一层线性渐变叠成"晨曦中的山水"背景 */
+  overflow-y: auto;
+  overflow-x: hidden;
   background:
     radial-gradient(1200px 600px at 50% -6%, #c9dcf2 0%, rgba(201, 220, 242, 0) 68%),
     radial-gradient(900px 680px at 100% 104%, #c9e2d3 0%, rgba(201, 226, 211, 0) 62%),
@@ -281,138 +283,152 @@ onMounted(async () => {
     linear-gradient(135deg, #e6edf7 0%, #e4e2f3 48%, #ece5f0 100%);
 }
 
-/* v3.0 顶部专题切换栏 */
-.topic-bar {
-  max-width: 1280px;
-  margin: 0 auto;
-  padding: 10px 28px 0;
+/* ============================================================
+ * 空态（v3.0）：没有任何专题时显示欢迎卡
+ * ============================================================ */
+.empty-wrap {
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: center;
+  width: 100%;
+  min-height: 100%;
+  padding: 36px 24px;
+}
+.empty-card {
+  max-width: 620px;
+  background: rgba(255, 255, 255, .88);
+  border: 1px solid var(--border, #dbe6f5);
+  border-radius: 18px;
+  padding: 38px 44px 30px;
+  text-align: center;
+  box-shadow: 0 20px 50px rgba(28, 39, 66, .12);
+  backdrop-filter: blur(8px);
+}
+.empty-illu {
+  position: relative;
+  width: 160px;
+  height: 100px;
+  margin: 0 auto 18px;
+}
+.empty-bubble {
+  position: absolute;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #fbbf24, #f97316);
+  opacity: .85;
+}
+.empty-bubble.big { width: 70px; height: 70px; left: 50%; top: 0; transform: translateX(-50%); }
+.empty-bubble.med { width: 50px; height: 50px; left: 8px; bottom: 0; background: linear-gradient(135deg, #1f6feb, #9333ea); }
+.empty-bubble.sm  { width: 36px; height: 36px; right: 8px; bottom: 12px; background: linear-gradient(135deg, #3ecf6a, #4dd0c4); }
+.empty-line {
+  position: absolute;
+  left: 50px;
+  right: 50px;
+  top: 70px;
+  height: 3px;
+  background: linear-gradient(90deg, transparent, #fbbf24 20%, #f97316 50%, #ec4899 80%, transparent);
+  border-radius: 2px;
+}
+.empty-title {
+  font-size: 26px;
+  font-weight: 900;
+  background: linear-gradient(92deg, #b45309, #e67e22 40%, #db2777 80%, #6d28d9);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  margin: 6px 0 12px;
+}
+.empty-subtitle {
+  font-size: 14px;
+  color: var(--text-2, #4a5876);
+  line-height: 1.75;
+  margin: 0 0 22px;
+}
+.empty-actions {
+  display: flex;
+  gap: 12px;
+  justify-content: center;
   flex-wrap: wrap;
+  margin-bottom: 24px;
 }
-.topic-bar-label {
+.empty-actions .cta-arrow { display: inline-block; margin-left: 6px; transition: transform 0.2s; }
+.empty-actions :deep(.el-button:hover) .cta-arrow { transform: translateX(4px); }
+.empty-steps {
+  display: flex;
+  justify-content: center;
+  gap: 18px;
+  flex-wrap: wrap;
   font-size: 13px;
-  font-weight: 700;
-  color: var(--text-1);
+  color: var(--text-2, #4a5876);
 }
-.topic-bar-empty {
-  font-size: 13px;
-  color: var(--text-3);
-  font-style: italic;
+.estep { display: flex; align-items: center; gap: 6px; }
+.estep b {
+  display: inline-flex;
+  width: 22px; height: 22px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #1f6feb, #9333ea);
+  color: #fff;
+  font-size: 12px;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
 }
 
-/* 顶部"英雄区"：栅格两列（1.2 : 1），移动端会塌成 1 列 */
-.home-head {
-  display: grid;
-  grid-template-columns: 1.2fr 1fr;
-  gap: 24px;
-  align-items: center;
+/* ============================================================
+ * 存量态：极简标题条（占位紧凑，不抢卡片矩阵空间）
+ * ============================================================ */
+.home-bar {
   max-width: 1280px;
   margin: 0 auto;
-  padding: 28px 28px 18px;
+  padding: 14px 28px 6px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
 }
-.home-head .home-hero-l { display: flex; flex-direction: column; gap: 8px; }
-
-/* 大标题：渐变文字 + 文字剪裁技巧 */
-.home-head h1 {
-  font-size: 34px;
+.bar-title {
+  font-size: 22px;
   font-weight: 900;
-  letter-spacing: 2px;
-  line-height: 1.15;
+  margin: 0;
   background: linear-gradient(92deg, #b45309, #e67e22 40%, #db2777 80%, #6d28d9);
-  -webkit-background-clip: text;          /* 让背景只显示在文字位置 */
+  -webkit-background-clip: text;
   background-clip: text;
-  -webkit-text-fill-color: transparent;  /* 文字本身透明，露出背景 */
-  filter: drop-shadow(0 3px 10px rgba(180, 83, 9, .18));
+  -webkit-text-fill-color: transparent;
+}
+.bar-stats { display: flex; gap: 8px; }
+.stat-pill {
+  background: rgba(255, 255, 255, .85);
+  border: 1px solid var(--border, #dbe6f5);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12.5px;
+  color: var(--text-1, #1f2d3d);
+}
+.stat-pill b { font-weight: 900; color: var(--primary, #1f6feb); margin-right: 3px; }
+.bar-actions { margin-left: auto; display: flex; gap: 8px; }
+.bar-actions :deep(.el-button) { height: 36px; padding: 0 18px; font-weight: 700; border-radius: 999px; }
+.bar-actions .cta-arrow { display: inline-block; margin-left: 6px; transition: transform 0.2s; }
+.bar-actions :deep(.el-button:hover) .cta-arrow { transform: translateX(4px); }
+
+/* ============================================================
+ * 卡片矩阵（核心：紧凑布局，≤8 张两行内显示完）
+ * ============================================================ */
+.cards {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 6px 28px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
-/* 副标题、CTA 按钮、统计数字、小卡样式（……省略若干重复模式注释，仅留少量说明） */
-.home-head .subtitle {
-  color: var(--text-2); font-size: 14px; line-height: 1.7; letter-spacing: .3px; font-weight: 500; max-width: 520px;
-}
-.home-head .cta-row { display: flex; align-items: center; gap: 14px; margin-top: 6px; }
-.home-head .cta-row :deep(.el-button) {
-  height: 40px; padding: 0 22px; font-size: 14px; font-weight: 700; border-radius: 999px;
-  box-shadow: 0 8px 20px rgba(31, 111, 235, .28);
-}
-.home-head .cta-row .cta-arrow { display: inline-block; margin-left: 6px; transition: transform 0.2s; }
-.home-head .cta-row :deep(.el-button:hover) .cta-arrow { transform: translateX(4px); }
-.home-head .ctahint { font-size: 14px; color: var(--text-2); font-weight: 500; }
+/* 子图网格：列数由 subCols 决定 */
+.sub-grid { display: grid; gap: 10px; margin: 0; }
+.sub-grid.cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+.sub-grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.sub-grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.sub-grid.cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 
-/* 数字统计组：3 个半透明玻璃面板 */
-.home-head .stats { display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
-.home-head .stat {
-  min-width: 110px; text-align: center; background: rgba(255, 255, 255, .78);
-  border: 1px solid var(--border); border-radius: 12px; padding: 10px 16px;
-  box-shadow: 0 5px 14px rgba(31, 45, 61, .10); backdrop-filter: blur(6px);
-}
-.home-head .stat .num {
-  font-size: 22px; font-weight: 900; color: var(--primary);
-  background: linear-gradient(92deg, #1f6feb, #9333ea);
-  -webkit-background-clip: text; background-clip: text;
-  -webkit-text-fill-color: transparent; line-height: 1.1;
-}
-.home-head .stat .lbl {
-  font-size: 11.5px; color: var(--text-2); font-weight: 600;
-  margin-top: 2px; letter-spacing: .5px;
-}
-
-/* "快速开始"右栏：玻璃面板 + 3 步骤 */
-.home-head .home-hero-r {
-  background: rgba(255, 255, 255, .78); border: 1px solid var(--border);
-  border-radius: 14px; padding: 18px 20px;
-  box-shadow: 0 8px 22px rgba(31, 45, 61, .10); backdrop-filter: blur(8px);
-}
-.home-head .home-hero-r .hero-r-title {
-  font-size: 14px; font-weight: 800; color: var(--text-1); letter-spacing: .5px;
-  margin-bottom: 12px; display: flex; align-items: center; gap: 8px;
-}
-.home-head .home-hero-r .hero-r-title::before {
-  content: ''; width: 4px; height: 14px; border-radius: 2px;
-  background: linear-gradient(180deg, #1f6feb, #9333ea);
-}
-.home-head .home-hero-r .step-list { display: flex; flex-direction: column; gap: 8px; }
-.home-head .home-hero-r .step { display: flex; gap: 10px; align-items: flex-start; }
-.home-head .home-hero-r .step .n {
-  flex: 0 0 22px; width: 22px; height: 22px; border-radius: 50%;
-  background: linear-gradient(135deg, #1f6feb, #9333ea); color: #fff;
-  font-size: 12px; font-weight: 800; display: flex; align-items: center; justify-content: center;
-}
-.home-head .home-hero-r .step .t {
-  font-size: 12.5px; color: var(--text-1); line-height: 1.6; padding-top: 2px;
-}
-.home-head .home-hero-r .step .t b { color: var(--primary-strong); }
-
-/* ------- 卡片区 ------- */
-.cards { max-width: 1280px; margin: 0 auto; padding: 4px 28px 28px; display: flex; flex-direction: column; gap: 14px; }
-.master-row { display: block; }
-.master-row .card.featured { width: 100%; }
-
-/* 专题子图小标题前面的小色条 */
-.sub-title {
-  display: flex; align-items: baseline; gap: 10px; font-size: 14px;
-  font-weight: 800; color: var(--text-1); letter-spacing: .5px; padding-left: 6px; margin-top: 4px;
-}
-.sub-title span { font-size: 12px; font-weight: 500; color: var(--text-3); }
-.sub-title::before {
-  content: ''; display: inline-block; width: 4px; height: 14px; border-radius: 2px;
-  background: linear-gradient(180deg, #1f6feb, #9333ea); align-self: center;
-}
-
-/* 子图网格：通过 class c1/c2/c3/c4 切换列数 */
-.sub-grid { display: grid; gap: 12px; margin: 0; }
-.sub-grid.c1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
-.sub-grid.c2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.sub-grid.c3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.sub-grid.c4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-@media (max-width: 720px) {
-  /* 移动端塌成单列、间距缩小 */
-  .home-head { grid-template-columns: 1fr; padding: 18px; gap: 14px; }
-  .home-head h1 { font-size: 26px; }
-}
-
-/* ------- 卡片公共样式（featured 和普通 sub 卡片共用） ------- */
+/* 卡片公共样式 */
 .card {
   position: relative;
   color: #ffffff;
@@ -421,59 +437,82 @@ onMounted(async () => {
   background: linear-gradient(150deg, #3f568e 0%, #2c3e6b 55%, #4a3873 100%);
   border: 1px solid #1c2742;
   border-radius: 12px;
-  padding: 12px 14px 12px 16px;
+  padding: 10px 12px 10px 14px;
   display: flex;
   flex-direction: column;
   min-height: 0;
   transition: transform 0.2s, box-shadow 0.2s, border-color 0.2s;
-  box-shadow: 0 8px 18px rgba(28, 39, 66, .24);
+  box-shadow: 0 6px 14px rgba(28, 39, 66, .22);
 }
 .card::before {
-  /* 顶部"光晕"用 ::before 伪元素叠加；inset:0 让它覆盖整个卡片 */
   content: ''; position: absolute; inset: 0; border-radius: 12px; pointer-events: none;
-  /* 注意 radial-gradient 的位置参数不支持 var()，所以光晕中心用固定 50% -22% */
-  background: radial-gradient(300px 130px at 50% -22%, var(--accent, #4fa3ff) 0%, rgba(0, 0, 0, 0) 70%);
+  background: radial-gradient(280px 120px at 50% -22%, var(--accent, #4fa3ff) 0%, rgba(0, 0, 0, 0) 70%);
   opacity: 0.20; transition: opacity 0.2s;
 }
 .card:hover {
   border-color: var(--accent, #1f6feb);
-  transform: translateY(-3px);              /* 浮起 3 像素 */
-  box-shadow: 0 14px 30px rgba(28, 39, 66, .40);
+  transform: translateY(-3px);
+  box-shadow: 0 12px 26px rgba(28, 39, 66, .38);
 }
 .card:hover::before { opacity: 0.38; }
 
-/* 左侧"光条"（4px 宽），增强主题色感 */
 .card .bar {
   position: absolute; left: 0; top: 0; bottom: 0; width: 4px;
   background: var(--accent, #4fa3ff);
   box-shadow: 0 0 8px var(--accent, #4fa3ff);
 }
-/* 右上角徽标（显示"总/产/史..."的字符方块） */
 .card .badge {
-  position: absolute; top: 12px; right: 12px; width: 28px; height: 28px;
-  border-radius: 8px; display: flex; align-items: center; justify-content: center;
-  font-size: 13px; font-weight: 900; color: #fff; background: var(--accent, #4fa3ff);
-  box-shadow: 0 4px 10px rgba(31, 45, 61, .45);
+  position: absolute; top: 10px; right: 10px; width: 26px; height: 26px;
+  border-radius: 7px; display: flex; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: 900; color: #fff; background: var(--accent, #4fa3ff);
+  box-shadow: 0 3px 8px rgba(31, 45, 61, .45);
 }
+/* ============================================================
+ * 卡片自适应字号（v3.0 行业实践版）
+ * ------------------------------------------------------------
+ * 行业做法（参考 Material Design / Stripe Dashboard / Notion）：
+ *   1) 卡片越大 → 字号越大（视觉份量匹配）
+ *   2) 卡片越小 → 字号越小（避免挤压）
+ *   3) 用"档位 class"在父容器上驱动，比 CSS 容器查询兼容性好
+ *
+ * 我们的档位（按 col-* 子图列数驱动）：
+ *   .font-xl  → 1 列单张独占：字号最大（h3=20px, p=14px, badge=34px）
+ *   .font-lg  → 2 列两张并排：h3=17px, p=12.5px
+ *   .font-md  → 3 列三张：h3=15px, p=12px
+ *   .font-sm  → 4 列矩阵：h3=13px, p=11px（紧凑档）
+ *
+ * 总图谱 featured 横卡保持自己独立的样式（在下方 .card.featured）。
+ * ============================================================ */
 .card .body { padding-right: 36px; min-width: 0; }
 .card h3 {
-  font-size: 15px; color: #ffffff; margin-bottom: 4px;
-  font-weight: 800; letter-spacing: .3px; line-height: 1.3;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: #fff;
+  margin: 0 0 4px;
+  font-weight: 800;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .card p {
-  font-size: 12px; color: #d9e1f4; line-height: 1.55; min-height: 36px;
-  opacity: 0.95; margin-bottom: 8px;
-  display: -webkit-box; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  color: #d9e1f4;
+  line-height: 1.55;
+  opacity: 0.95;
+  margin: 0 0 8px;
+  display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden;
 }
 .card .foot {
   display: flex; justify-content: space-between; align-items: center;
-  margin-top: auto; font-size: 12px; gap: 6px;
+  margin-top: auto; gap: 6px;
 }
 .card .count {
-  color: #ffffff; background: rgba(255, 255, 255, .18);
-  border: 1px solid rgba(255, 255, 255, .32); border-radius: 999px;
-  padding: 3px 10px; font-weight: 600; backdrop-filter: blur(4px); white-space: nowrap;
+  color: #fff;
+  background: rgba(255, 255, 255, .18);
+  border: 1px solid rgba(255, 255, 255, .32);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-weight: 600;
+  backdrop-filter: blur(4px);
+  white-space: nowrap;
 }
 .card .count b { font-weight: 900; }
 .card .count.dim {
@@ -482,15 +521,65 @@ onMounted(async () => {
   border-color: rgba(255, 255, 255, .16);
 }
 .card .go {
-  color: #ffffff; opacity: 0.9; font-weight: 700;
-  font-size: 12px; letter-spacing: .3px; white-space: nowrap;
+  color: #fff; opacity: 0.9; font-weight: 700;
+  letter-spacing: .3px; white-space: nowrap;
 }
 .card .go span {
   display: inline-block; transition: transform 0.18s; margin-left: 4px;
 }
-.card:hover .go span { transform: translateX(3px); }     /* hover 时"→"轻轻向右滑 */
+.card:hover .go span { transform: translateX(3px); }
 
-/* ------- 总图谱 featured 横卡（横向布局、稍大徽标） ------- */
+/* ------- 字号档（font-sm）4 列矩阵：紧凑 ------- */
+.sub-grid.font-sm .card { padding: 9px 10px 9px 13px; border-radius: 10px; }
+.sub-grid.font-sm .card .badge { top: 8px; right: 8px; width: 22px; height: 22px; font-size: 11px; border-radius: 6px; }
+.sub-grid.font-sm .card .body { padding-right: 30px; }
+.sub-grid.font-sm .card h3 { font-size: 13px; }
+.sub-grid.font-sm .card p  { font-size: 11px; min-height: 30px; line-clamp: 2; margin-bottom: 6px; }
+.sub-grid.font-sm .card .foot { font-size: 11px; }
+.sub-grid.font-sm .card .count { padding: 1px 8px; font-size: 11px; }
+.sub-grid.font-sm .card .go { font-size: 11px; }
+
+/* ------- 字号档（font-md）3 列：中 ------- */
+.sub-grid.font-md .card { padding: 10px 12px 10px 14px; }
+.sub-grid.font-md .card .badge { top: 10px; right: 10px; width: 26px; height: 26px; font-size: 12px; }
+.sub-grid.font-md .card h3 { font-size: 15px; }
+.sub-grid.font-md .card p  { font-size: 12px; min-height: 36px; line-clamp: 2; }
+.sub-grid.font-md .card .foot { font-size: 12px; }
+.sub-grid.font-md .card .count { font-size: 11.5px; }
+.sub-grid.font-md .card .go { font-size: 12px; }
+
+/* ------- 字号档（font-lg）2 列：大 ------- */
+.sub-grid.font-lg .card { padding: 12px 14px 12px 16px; }
+.sub-grid.font-lg .card .badge { top: 12px; right: 12px; width: 30px; height: 30px; font-size: 13px; }
+.sub-grid.font-lg .card h3 { font-size: 17px; }
+.sub-grid.font-lg .card p  { font-size: 12.5px; min-height: 40px; line-clamp: 2; }
+.sub-grid.font-lg .card .foot { font-size: 12.5px; }
+.sub-grid.font-lg .card .count { font-size: 12.5px; }
+.sub-grid.font-lg .card .go { font-size: 12.5px; }
+
+/* ------- 字号档（font-xl）1 列单张独占：最大 ------- */
+.sub-grid.font-xl .card {
+  padding: 18px 22px;
+  min-height: 130px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+.sub-grid.font-xl .card .badge {
+  position: static;
+  flex: 0 0 44px; width: 44px; height: 44px;
+  font-size: 18px; border-radius: 10px;
+  margin-right: 16px;
+  box-shadow: 0 4px 12px rgba(31, 45, 61, .45);
+}
+.sub-grid.font-xl .card .body { flex: 1 1 auto; padding-right: 0; }
+.sub-grid.font-xl .card h3 { font-size: 20px; white-space: normal; }
+.sub-grid.font-xl .card p  { font-size: 14px; min-height: 0; line-height: 1.55; line-clamp: 2; margin-bottom: 8px; }
+.sub-grid.font-xl .card .foot { font-size: 13px; }
+.sub-grid.font-xl .card .count { font-size: 13px; padding: 3px 12px; }
+.sub-grid.font-xl .card .go { font-size: 13px; }
+
+/* 总图谱 featured 横卡（独占一行） */
 .card.featured {
   display: flex; flex-direction: row; align-items: center;
   padding: 14px 18px; min-height: 0;
@@ -499,21 +588,27 @@ onMounted(async () => {
   box-shadow: 0 10px 24px rgba(31, 111, 235, .28);
 }
 .card.featured .badge {
-  position: static;          /* 让徽标在 flex 文档流里（不再是绝对定位） */
-  flex: 0 0 38px; width: 38px; height: 38px;
-  font-size: 17px; border-radius: 10px; margin-right: 14px;
+  position: static;
+  flex: 0 0 36px; width: 36px; height: 36px;
+  font-size: 16px; border-radius: 9px; margin-right: 14px;
 }
 .card.featured .body { flex: 1 1 auto; padding-right: 0; min-width: 0; }
-.card.featured h3 { font-size: 17px; margin-bottom: 2px; white-space: normal; }
-.card.featured p {
-  font-size: 12.5px; line-height: 1.55; min-height: 0; margin-bottom: 4px;
-  /* 单行截断 */
-  line-clamp: 1;
+.card.featured h3 { font-size: 16px; margin-bottom: 1px; white-space: normal; }
+.card.featured p { font-size: 12px; line-height: 1.5; min-height: 0; margin-bottom: 4px; line-clamp: 1; }
+.card.featured .foot { margin-top: 2px; font-size: 11.5px; }
+.card.featured .count { background: rgba(255, 255, 255, .22); border-color: rgba(255, 255, 255, .4); padding: 2px 11px; }
+
+/* ============================================================
+ * 响应式：窄屏折叠
+ * ============================================================ */
+@media (max-width: 900px) {
+  .bar-title { font-size: 18px; }
+  .bar-stats { width: 100%; }
+  .bar-actions { margin-left: 0; }
 }
-.card.featured .foot { margin-top: 2px; font-size: 12px; }
-.card.featured .count {
-  background: rgba(255, 255, 255, .22);
-  border-color: rgba(255, 255, 255, .4);
-  padding: 3px 12px;
+@media (max-width: 720px) {
+  .sub-grid.cols-2,
+  .sub-grid.cols-3,
+  .sub-grid.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 </style>

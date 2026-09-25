@@ -183,6 +183,86 @@ export async function initSchema() {
 
 
 /* ============================================================
+ * v3.0 P11：专题文件列表 + 复用候选
+ * ------------------------------------------------------------
+ * 文件列表按 ws 分组，前端展示用 TopicView。
+ * 复用候选：列出"其它专题已抽取过"的 sha256 文件，可复用避免重复抽取。
+ * ============================================================ */
+
+/**
+ * 列专题的文件清单
+ * @param {string} topicId
+ * @param {string} [wsId] 可选：只取某个 ws 的文件
+ * @returns {Promise<{topicId, files: [{filename,size,sha256,docId,wsId,dimIndex,uploadedAt,globalUploadCount,firstUploadedBy}]}>}
+ */
+export async function listTopicFiles(topicId, wsId) {
+  const qs = wsId ? `?ws_id=${encodeURIComponent(wsId)}` : '';
+  return _fetchJson('GET', `/api/topics/${encodeURIComponent(topicId)}/files${qs}`);
+}
+
+
+/**
+ * 列"其它专题已抽取过、当前专题还没用"的 sha256 文件
+ * @returns {Promise<{topicId, candidates: [{filename,size,sha256,wsId,uploadCount,firstUploadedAt,uploadedByTopicId}]}>}
+ */
+export async function listReuseCandidates(topicId) {
+  return _fetchJson('GET', `/api/topics/${encodeURIComponent(topicId)}/files/reuse-candidates`);
+}
+
+
+/* ============================================================
+ * v3.0 P11：ChatRecord（AI 对话记录）CRUD
+ * ------------------------------------------------------------
+ * 这些端点替代 v2.0 的 localStorage 用法，让对话记录持久化到 Neo4j。
+ * QueryView.vue 会切换到这套 API。
+ * ============================================================ */
+
+/**
+ * 列专题的所有对话（按更新时间倒序）
+ * @param {string} topicId
+ * @param {string} [wsId] 按 ws 过滤
+ */
+export async function listChats(topicId, wsId) {
+  const qs = wsId ? `?ws=${encodeURIComponent(wsId)}` : '';
+  return _fetchJson('GET', `/api/topics/${encodeURIComponent(topicId)}/chats${qs}`);
+}
+
+
+/**
+ * 创建新对话
+ * @param {string} topicId
+ * @param {{wsId, title, messages, entities}} body
+ */
+export async function createChatRemote(topicId, body) {
+  return _fetchJson('POST', `/api/topics/${encodeURIComponent(topicId)}/chats`, body);
+}
+
+
+/**
+ * 查单个对话（含 messages + entities）
+ */
+export async function getChatRemote(topicId, chatId) {
+  return _fetchJson('GET', `/api/topics/${encodeURIComponent(topicId)}/chats/${encodeURIComponent(chatId)}`);
+}
+
+
+/**
+ * 更新对话（标题 / 追加消息 / 合并实体）—— PATCH 语义，未提供的字段不动
+ */
+export async function patchChatRemote(topicId, chatId, body) {
+  return _fetchJson('PATCH', `/api/topics/${encodeURIComponent(topicId)}/chats/${encodeURIComponent(chatId)}`, body);
+}
+
+
+/**
+ * 删除单个对话
+ */
+export async function deleteChatRemote(topicId, chatId) {
+  return _fetchJson('DELETE', `/api/topics/${encodeURIComponent(topicId)}/chats/${encodeURIComponent(chatId)}`);
+}
+
+
+/* ============================================================
  * 当前活跃专题的本地持久化（localStorage）
  * ------------------------------------------------------------
  * 设计要点：

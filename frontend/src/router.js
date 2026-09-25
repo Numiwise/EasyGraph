@@ -32,6 +32,7 @@ import GraphView from './views/GraphView.vue';
 import QueryView from './views/QueryView.vue';
 import DocView from './views/DocView.vue';
 import InitView from './views/InitView.vue';
+import TopicView from './views/TopicView.vue';
 
 // 创建路由实例。
 // createRouter 接收一个配置对象：
@@ -71,7 +72,15 @@ const router = createRouter({
     { path: '/init',                       name: 'init',        component: InitView },
     { path: '/init/trash',                 name: 'init-trash',  component: InitView, props: { mode: 'trash' } },
     { path: '/init/:topicId/dims',         name: 'init-dims',   component: InitView, props: (route) => ({ mode: 'normal', topicId: route.params.topicId }) },
-    { path: '/init/:topicId/build',        name: 'init-build',  component: InitView, props: (route) => ({ mode: 'normal', topicId: route.params.topicId }) }
+    { path: '/init/:topicId/build',        name: 'init-build',  component: InitView, props: (route) => ({ mode: 'normal', topicId: route.params.topicId }) },
+
+    /* ----------------------------------------------------------
+     * v3.0 P11：专题详情管理页
+     *   - /topic/:topicId  → 专题详情（文件列表 + 概览 + 复用候选）
+     *   - /topic           → 当前激活专题详情（兜底，由 beforeEach 重定向）
+     * ---------------------------------------------------------- */
+    { path: '/topic/:topicId', name: 'topic-detail', component: TopicView },
+    { path: '/topic',          name: 'topic-fallback', component: TopicView }
   ]
 });
 

@@ -139,6 +139,12 @@ async def check_build_status(topic_id: str) -> dict:
     # 全部 ready → 自动转 status='ready' + 触发剪裁 + LLM 反向归纳
     if ready_count == len(ws_ids) and len(ws_ids) > 0 and meta["status"] != "ready":
         _set_topic_status(topic_id, "ready")
+        # 失效缓存：建图完成意味着图谱数据可能变化（剪裁会删孤立点）
+        try:
+            from . import cache as _cache
+            _cache.invalidate_topic(topic_id, ws_ids)
+        except Exception:
+            pass
         # 后台异步执行：剪裁 + LLM 推断（不阻塞响应）
         asyncio.create_task(_post_build_pipeline(topic_id, ws_ids))
 

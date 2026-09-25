@@ -107,6 +107,12 @@ def prune_topic(topic_id: str, ws_ids: list[str], k: int = DEFAULT_K) -> dict:
             results.append({"wsId": ws_id, **r, "ok": True})
         except Exception as e:  # noqa: BLE001
             results.append({"wsId": ws_id, "ok": False, "error": str(e)})
+    # 剪裁完 → 缓存失效（图谱节点数变了）
+    try:
+        from . import cache as _cache
+        _cache.invalidate_topic(topic_id, ws_ids)
+    except Exception:
+        pass
     return {
         "topicId": topic_id,
         "k": k,

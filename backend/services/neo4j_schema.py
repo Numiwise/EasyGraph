@@ -36,13 +36,52 @@ _DIMMETA_STMTS = [
 ]
 
 # FileRecord：(topicId, wsId, sha256) 复合唯一约束 + docId 普通索引（按 docId 反查）
+#   v3.0 复用：在 (wsId, sha256) 维度上再加唯一索引 — 同一文件被不同专题复用时
+#   可以借这条索引快速查重（见 file_dedup.py）
 _FILERECORD_STMTS = [
     "CREATE CONSTRAINT filerecord_pk IF NOT EXISTS FOR (n:FileRecord) REQUIRE (n.topicId, n.wsId, n.sha256) IS UNIQUE",
     "CREATE INDEX filerecord_topic IF NOT EXISTS FOR (n:FileRecord) ON (n.topicId)",
     "CREATE INDEX filerecord_doc IF NOT EXISTS FOR (n:FileRecord) ON (n.docId)",
+    "CREATE INDEX filerecord_sha IF NOT EXISTS FOR (n:FileRecord) ON (n.sha256)",
 ]
 
-ALL_STMTS = _TOPICMETA_STMTS + _DIMMETA_STMTS + _FILERECORD_STMTS
+# ChatRecord：v3.0 P11 —— AI 对话记录从 localStorage 迁到 Neo4j
+#   标签设计：
+#     (t:TopicMeta)-[:HAS_CHAT]->(c:ChatRecord)
+#   一个 ChatRecord 代表一次完整对话（含 messages / entities / createdAt）
+#   字段：
+#     id          : 全局唯一 (c_<timestamp>_<rand>)
+#     topicId     : 所属专题（CHILD_OF 关系）
+#     wsId        : 当时对话所在的 ws（子图）
+#     title       : 自动取的对话标题（首条问题前 24 字）
+#     messages    : JSON 字符串 [{role,text,ts,srcIds,fps,entities}]
+#     entities    : JSON 字符串（涉及实体 + 关系，回顾用）
+#     createdAt / updatedAt
+_CHATRECORD_STMTS = [
+    "CREATE CONSTRAINT chatrecord_id IF NOT EXISTS FOR (n:ChatRecord) REQUIRE n.id IS UNIQUE",
+    "CREATE INDEX chatrecord_topic IF NOT EXISTS FOR (n:ChatRecord) ON (n.topicId)",
+    "CREATE INDEX chatrecord_ws IF NOT EXISTS FOR (n:ChatRecord) ON (n.wsId)",
+]
+
+# IngestedFile：v3.0 P11 —— 跨专题的"已抽取文件"全局索引（轻量）
+#   当教师 A 上传了某个 .md，其他专题可以直接复用（避免 LightRAG 重抽）。
+#   字段：
+#     sha256      : 文件指纹（唯一）
+#     filename    : 原文件名（方便复用时显示）
+#     size        : 字节数
+#     firstUploadedAt : 首次入库时间
+#     uploadedByTopicId : 首次上传的专题 id（追踪来源）
+#     wsId        : 首次上传的 ws（保留 LightRAG 实例的标识）
+#   跨专题复用：当某专题上传同 sha256 文件时，detected_by_siblings=true，
+#   可提示教师"这个文件在「专题X」已经抽取过，要不要复用？"
+_INGESTEDFILE_STMTS = [
+    "CREATE CONSTRAINT ingestedfile_sha IF NOT EXISTS FOR (n:IngestedFile) REQUIRE n.sha256 IS UNIQUE",
+]
+
+ALL_STMTS = (
+    _TOPICMETA_STMTS + _DIMMETA_STMTS + _FILERECORD_STMTS
+    + _CHATRECORD_STMTS + _INGESTEDFILE_STMTS
+)
 
 
 def init_schema() -> dict:
