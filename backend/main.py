@@ -45,12 +45,14 @@ from fastapi.responses import JSONResponse
 
 from . import queries, qdrant
 from .api_topics import router as topics_router
+from .api_settings import router as settings_router
 from .config import BRIDGE_TOKEN
 
 app = FastAPI(title="lightrag-db-bridge", version="3.0-generalize")
 
 # v3.0 通用化：挂载专题管理路由（CRUD + 端口分配 + 软删除等）
 app.include_router(topics_router)
+app.include_router(settings_router)
 
 
 @app.on_event("startup")
@@ -65,6 +67,17 @@ def _on_startup():
     except Exception as e:  # noqa: BLE001
         # 启动失败不能阻塞服务（教学页依然能读图）；仅日志告警
         print(f"[startup] neo4j schema init failed: {e}")
+    # v3.0 P12：启动时把 settings.enc.json 中的 LLM/Embedding 配置导出到 os.environ
+    # （这样 api-bridge 自己发起的 LLM 调用会立即用上用户填的设置）
+    try:
+        from .services import settings as _settings
+        envs = _settings.export_to_env()
+        if envs.get("LLM_BINDING_API_KEY"):
+            print(f"[startup] settings exported: llm={envs.get('LLM_MODEL','')}, embed={envs.get('EMBEDDING_MODEL','')}")
+        else:
+            print("[startup] no settings yet (frontend will prompt user to fill via SettingsView)")
+    except Exception as e:  # noqa: BLE001
+        print(f"[startup] settings export failed: {e}")
 
 # 开发态 CORS：仅允许 Vite dev server（生产走 nginx 同源，不需要）。
 # 生产可收紧为同源或干脆去掉。

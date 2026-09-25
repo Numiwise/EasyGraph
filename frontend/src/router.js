@@ -80,7 +80,12 @@ const router = createRouter({
      *   - /topic           → 当前激活专题详情（兜底，由 beforeEach 重定向）
      * ---------------------------------------------------------- */
     { path: '/topic/:topicId', name: 'topic-detail', component: TopicView },
-    { path: '/topic',          name: 'topic-fallback', component: TopicView }
+    { path: '/topic',          name: 'topic-fallback', component: TopicView },
+
+    /* ----------------------------------------------------------
+     * v3.0 P12：系统设置页（LLM / Embedding 配置）
+     * ---------------------------------------------------------- */
+    { path: '/settings', name: 'settings', component: () => import('./views/SettingsView.vue') }
   ]
 });
 

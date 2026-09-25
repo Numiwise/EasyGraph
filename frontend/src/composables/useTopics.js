@@ -263,8 +263,43 @@ export async function deleteChatRemote(topicId, chatId) {
 
 
 /* ============================================================
+ * v3.0 P12：LLM / Embedding 设置（SettingsView 用）
+ * ============================================================ */
+
+/** 读设置（key 返回掩码） */
+export async function getSettingsApi() {
+  return _fetchJson('GET', '/api/settings');
+}
+
+/** 写设置（apiKey 是明文；后端自动 Fernet 加密） */
+export async function updateSettingsApi(patch) {
+  return _fetchJson('PUT', '/api/settings', patch);
+}
+
+/** 读系统设置状态（FERNET_KEY / 是否已配置） */
+export async function getSettingsStatus() {
+  return _fetchJson('GET', '/api/settings/status');
+}
+
+/** 测试 LLM 连通 */
+export async function testLlmConn() {
+  return _fetchJson('POST', '/api/settings/test/llm');
+}
+
+/** 测试 Embedding 连通 */
+export async function testEmbedConn() {
+  return _fetchJson('POST', '/api/settings/test/embedding');
+}
+
+/** 一次性返回某 section 的明文 key（前端"显示完整"按钮用） */
+export async function revealKeyApi(section, reason = '') {
+  return _fetchJson('POST', '/api/settings/reveal-key', { section, reason });
+}
+
+
+/* ============================================================
  * 当前活跃专题的本地持久化（localStorage）
- * ------------------------------------------------------------
+ * ============================================================
  * 设计要点：
  *   - 教师切换专题时，本地记住"当前 topic"，下次打开直接定位
  *   - key 用 `currentTopicId` 单一字段，不存其它（避免数据不一致）

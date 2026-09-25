@@ -38,6 +38,7 @@
     <div class="app-topbar-r">
       <el-button size="small" @click="goInit">📚 新建专题</el-button>
       <el-button size="small" @click="goTrash">回收站</el-button>
+      <el-button size="small" @click="goSettings">⚙ 设置</el-button>
       <el-button size="small" @click="goHome">首页</el-button>
     </div>
   </header>
@@ -84,6 +85,9 @@ function goInit() {
 }
 function goTrash() {
   router.push('/init/trash');
+}
+function goSettings() {
+  router.push('/settings');
 }
 function goHome() {
   router.push('/');
