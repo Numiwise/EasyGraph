@@ -1,6 +1,6 @@
 # 更新日志
 
-## v3.0.0 — 2026-09-25（refactor/generalize 分支，WIP）
+## v3.0.0 — 2026-09-25（refactor/generalize 分支）
 
 **v3.0 通用化重构：让教师能创建任意主题的专题。**
 
@@ -14,32 +14,40 @@
 - 总图用 hardlink/symlink 复用其他维度文件（零拷贝）
 
 ### 后端
-- `backend/services/` 新增 4 个服务：
-  - `topics.py` —— 专题 CRUD + 端口分配
+- `backend/services/` 新增 6 个服务：
+  - `topics.py` —— 专题 CRUD + 端口分配 + sha256 查重 + 文件计数同步
   - `storage.py` —— 目录骨架 + 硬链接 + 配置 JSON + 软删除移文件
   - `lightrag_manager.py` —— 生成 build.sh/stop.sh（宿主机一键启动）
   - `build.py` —— 建图状态机（draft → building → ready）+ 后台异步触发剪裁 + LLM
   - `prune.py` —— k-core 剪裁（默认 k=2）
   - `infer_labels.py` —— LLM 反向归纳 DimMeta（基于 entity_type 统计）
-- `backend/api_topics.py` —— 12 个新端点：create/get/list/delete/restore/build/status/storage/link-master/dims/{idx}/files/trash
+  - `neo4j_schema.py` —— TopicMeta/DimMeta/FileRecord 索引/约束（启动时幂等创建）
+- `backend/api_topics.py` —— 12 个端点：list / create / get / delete / restore / storage / link-master / build / build/status / dims/{idx}/files / trash / _schema/init
 - 修复 `python:3.11-slim` 默认 ASCII 编码导致中文乱码（加 LANG=PYTHONUTF8）
 
 ### 前端
-- 新增 `composables/useTopics.js`（7 个 API 函数 + localStorage 持久化）
-- 新增 `views/InitView.vue`（三步向导：基本信息 → 维度配置 → 建图完成）
-- 新增 `/init` `/init/:id/dims` `/init/:id/build` 三个路由
-- InitView 步骤 3 真接入 build API + 3s 轮询
+- 新增 `composables/useTopics.js`（13 个 API 函数 + localStorage 持久化）
+- 新增 `composables/useCurrentTopic.js`（v3.0 单例：当前激活专题 + 动态 wsMeta）
+- 新增 `views/InitView.vue`（三步向导 + 回收站模式）
+- `App.vue` 顶部新增"专题切换器" + 新建 / 回收站 / 首页导航（全 SPA 可见）
+- 新增路由 `/init`、`/init/:id/dims`、`/init/:id/build`、`/init/trash`
+- HomeView / GraphView / QueryView 改为动态读 DimMeta，保留 v2.0 WS_META 作 fallback
+- 移除所有"妃子笑"硬编码（document.title 等）
+- InitView 步骤 3 真接入：逐维 uploadDimFiles（带进度条）→ startBuild → 3s 轮询
+- 端到端验证脚本 `scripts/test_e2e_flow.py`（curl 模拟教师完整操作）
 
 ### 文件上传（v3.0 P8）
 - 只接受 .md，不接受 .zip
 - 不落盘原始文件，只存 sha256 + 派生数据
 - LightRAG HTTP POST /documents/text 直推（去掉 inputs 目录挂载）
 - sha256 查重（重复上传自动跳过）
+- TopicMeta.fileCount / DimMeta.fileCount 上传后自动递增
 
-### 待完成（已知）
-- v3.0 P7：现有 HomeView / GraphView 仍硬编码 WS_META，尚未改为从 Neo4j DimMeta 拉
-- v3.0：教师面板 UI（teacher-cli 替代品）
-- 端到端：完整跑一次"创建 → 上传 → 构建 → 提问"流程
+### 交付状态
+- ✅ P1-P10 全部完成（除 LLM/embedding 容器启动须在宿主机执行 build.sh）
+- ✅ 端到端流程跑通：创建 → 上传 2 个 .md → startBuild → build.sh 自动生成
+- ✅ 软删除 → 回收站 → 恢复可逆
+- ⏳ v3.0 正式 tag 待发布（教师首次使用需执行 build.sh 拉容器）
 
 ---
 
