@@ -46,28 +46,27 @@
 
         <el-form label-width="120px" size="default">
           <el-form-item label="服务提供方">
-            <el-select v-model="form.llm.provider" style="width: 220px">
-              <el-option label="OpenAI 兼容（推荐）" value="openai" />
-              <el-option label="Anthropic (via gateway)" value="anthropic" />
-              <el-option label="Ollama 本地" value="ollama" />
+            <el-select v-model="providerPreset.llm" @change="applyPreset('llm')" style="width: 240px">
+              <el-option v-for="(p, key) in PRESETS" :key="key" :label="p.label" :value="key" />
             </el-select>
-            <span class="form-tip">支持 OpenAI /v1/chat/completions 协议</span>
+            <span class="form-tip">预设 11 家国内外供应商 + 自定义；选错可改右侧"协议"</span>
           </el-form-item>
 
-          <el-form-item label="服务地址">
-            <el-input v-model="form.llm.bindingHost" placeholder="https://api.openai.com/v1" clearable>
-              <template #prepend>
-                <el-select v-model="providerPreset.llm" @change="applyPreset('llm')" style="width: 140px">
-                  <el-option label="🔧 自定义" value="custom" />
-                  <el-option label="OpenAI" value="openai" />
-                  <el-option label="SiliconFlow" value="siliconflow" />
-                  <el-option label="DeepSeek" value="deepseek" />
-                  <el-option label="智谱 GLM" value="zhipu" />
-                  <el-option label="月之暗面" value="moonshot" />
-                  <el-option label="Ollama 本地" value="ollama" />
+          <el-form-item label="Base URL">
+            <el-input v-model="form.llm.bindingHost" placeholder="https://api.openai.com" clearable />
+          </el-form-item>
+
+          <el-form-item label="端点路径">
+            <el-input v-model="form.llm.endpoint" placeholder="/v1/chat/completions">
+              <template #append>
+                <el-select v-model="form.llm.protocol" style="width: 130px">
+                  <el-option label="OpenAI 协议" value="openai" />
+                  <el-option label="Anthropic 协议" value="anthropic" />
+                  <el-option label="Gemini 协议" value="gemini" />
                 </el-select>
               </template>
             </el-input>
+            <span class="form-tip">不同协议差异：OpenAI=Authorization / Anthropic=x-api-key / Gemini={model} in path</span>
           </el-form-item>
 
           <el-form-item label="模型名">
@@ -109,20 +108,21 @@
 
         <el-form label-width="120px" size="default">
           <el-form-item label="服务提供方">
-            <el-select v-model="form.embedding.provider" style="width: 220px">
-              <el-option label="OpenAI 兼容（推荐）" value="openai" />
-              <el-option label="Ollama 本地" value="ollama" />
+            <el-select v-model="providerPreset.embed" @change="applyPreset('embed')" style="width: 240px">
+              <el-option v-for="(p, key) in PRESETS" :key="key" :label="p.label" :value="key" />
             </el-select>
           </el-form-item>
 
-          <el-form-item label="服务地址">
-            <el-input v-model="form.embedding.bindingHost" placeholder="https://api.openai.com/v1" clearable>
-              <template #prepend>
-                <el-select v-model="providerPreset.embed" @change="applyPreset('embed')" style="width: 140px">
-                  <el-option label="🔧 自定义" value="custom" />
-                  <el-option label="OpenAI" value="openai" />
-                  <el-option label="SiliconFlow" value="siliconflow" />
-                  <el-option label="Ollama 本地" value="ollama" />
+          <el-form-item label="Base URL">
+            <el-input v-model="form.embedding.bindingHost" placeholder="https://api.openai.com" clearable />
+          </el-form-item>
+
+          <el-form-item label="端点路径">
+            <el-input v-model="form.embedding.endpoint" placeholder="/v1/embeddings">
+              <template #append>
+                <el-select v-model="form.embedding.protocol" style="width: 130px">
+                  <el-option label="OpenAI 协议" value="openai" />
+                  <el-option label="Gemini 协议" value="gemini" />
                 </el-select>
               </template>
             </el-input>
@@ -210,19 +210,97 @@ const form = reactive({
 });
 const providerPreset = reactive({ llm: 'custom', embed: 'custom' });
 
+// 预设字典（参考各供应商官方文档的端点路径）
+//   行业实践：不同供应商即使都"兼容 OpenAI"，端点路径差异：
+//     OpenAI / SiliconFlow / DeepSeek / Ollama / vLLM：/v1/chat/completions
+//     Anthropic Claude：/v1/messages（特殊 header x-api-key）
+//     Google Gemini：/v1beta/models/{model}:generateContent（不同 body）
+//     智谱 GLM：/api/paas/v4/chat/completions（专属 path）
+//   所以 PRESETS 同时记录 baseURL 和 端点路径+鉴权方式，方便后端正确调用。
 const PRESETS = {
-  openai:      { bindingHost: 'https://api.openai.com/v1',
-                 llmModel: 'gpt-4o-mini', embedModel: 'text-embedding-3-small', embedDim: 1536 },
-  siliconflow: { bindingHost: 'https://api.siliconflow.cn/v1',
-                 llmModel: 'deepseek-ai/DeepSeek-V3', embedModel: 'BAAI/bge-m3', embedDim: 1024 },
-  deepseek:    { bindingHost: 'https://api.deepseek.com/v1',
-                 llmModel: 'deepseek-chat', embedModel: '', embedDim: 1024 },
-  zhipu:       { bindingHost: 'https://open.bigmodel.cn/api/paas/v4',
-                 llmModel: 'glm-4-flash', embedModel: 'embedding-2', embedDim: 1024 },
-  moonshot:    { bindingHost: 'https://api.moonshot.cn/v1',
-                 llmModel: 'moonshot-v1-8k', embedModel: '', embedDim: 1024 },
-  ollama:      { bindingHost: 'http://127.0.0.1:11434/v1',
-                 llmModel: 'qwen2.5', embedModel: 'nomic-embed-text', embedDim: 768 },
+  openai: {
+    label: 'OpenAI',
+    llm: { bindingHost: 'https://api.openai.com', endpoint: '/v1/chat/completions',
+           llmModel: 'gpt-4o-mini', authHeader: 'Authorization' },
+    embed: { bindingHost: 'https://api.openai.com', endpoint: '/v1/embeddings',
+             embedModel: 'text-embedding-3-small', embedDim: 1536, authHeader: 'Authorization' },
+    protocol: 'openai',
+  },
+  siliconflow: {
+    label: 'SiliconFlow（硅基流动）',
+    llm: { bindingHost: 'https://api.siliconflow.cn', endpoint: '/v1/chat/completions',
+           llmModel: 'deepseek-ai/DeepSeek-V3', authHeader: 'Authorization' },
+    embed: { bindingHost: 'https://api.siliconflow.cn', endpoint: '/v1/embeddings',
+             embedModel: 'BAAI/bge-m3', embedDim: 1024, authHeader: 'Authorization' },
+    protocol: 'openai',
+  },
+  deepseek: {
+    label: 'DeepSeek',
+    llm: { bindingHost: 'https://api.deepseek.com', endpoint: '/v1/chat/completions',
+           llmModel: 'deepseek-chat', authHeader: 'Authorization' },
+    embed: { bindingHost: '', endpoint: '', embedModel: '', embedDim: 1024, authHeader: '' },
+    protocol: 'openai',
+  },
+  zhipu: {
+    label: '智谱 GLM',
+    llm: { bindingHost: 'https://open.bigmodel.cn', endpoint: '/api/paas/v4/chat/completions',
+           llmModel: 'glm-4-flash', authHeader: 'Authorization' },
+    embed: { bindingHost: 'https://open.bigmodel.cn', endpoint: '/api/paas/v4/embeddings',
+             embedModel: 'embedding-2', embedDim: 1024, authHeader: 'Authorization' },
+    protocol: 'openai',
+  },
+  moonshot: {
+    label: '月之暗面 Kimi',
+    llm: { bindingHost: 'https://api.moonshot.cn', endpoint: '/v1/chat/completions',
+           llmModel: 'moonshot-v1-8k', authHeader: 'Authorization' },
+    embed: { bindingHost: '', endpoint: '', embedModel: '', embedDim: 1024, authHeader: '' },
+    protocol: 'openai',
+  },
+  qwen_dashscope: {
+    label: '阿里云百炼 / 通义千问',
+    llm: { bindingHost: 'https://dashscope.aliyuncs.com', endpoint: '/compatible-mode/v1/chat/completions',
+           llmModel: 'qwen-plus', authHeader: 'Authorization' },
+    embed: { bindingHost: 'https://dashscope.aliyuncs.com', endpoint: '/compatible-mode/v1/embeddings',
+             embedModel: 'text-embedding-v3', embedDim: 1024, authHeader: 'Authorization' },
+    protocol: 'openai',
+  },
+  anthropic: {
+    label: 'Anthropic Claude',
+    llm: { bindingHost: 'https://api.anthropic.com', endpoint: '/v1/messages',
+           llmModel: 'claude-3-5-haiku-20241022', authHeader: 'x-api-key' },
+    embed: { bindingHost: '', endpoint: '', embedModel: '', embedDim: 1024, authHeader: '' },
+    protocol: 'anthropic',
+  },
+  gemini: {
+    label: 'Google Gemini',
+    llm: { bindingHost: 'https://generativelanguage.googleapis.com', endpoint: '/v1beta/models/{model}:generateContent',
+           llmModel: 'gemini-2.0-flash-exp', authHeader: 'x-goog-api-key' },
+    embed: { bindingHost: 'https://generativelanguage.googleapis.com', endpoint: '/v1beta/models/{model}:embedContent',
+             embedModel: 'text-embedding-004', embedDim: 768, authHeader: 'x-goog-api-key' },
+    protocol: 'gemini',
+  },
+  ollama: {
+    label: 'Ollama（本地）',
+    llm: { bindingHost: 'http://127.0.0.1:11434', endpoint: '/v1/chat/completions',
+           llmModel: 'qwen2.5', authHeader: 'Authorization' },
+    embed: { bindingHost: 'http://127.0.0.1:11434', endpoint: '/v1/embeddings',
+             embedModel: 'nomic-embed-text', embedDim: 768, authHeader: 'Authorization' },
+    protocol: 'openai',
+  },
+  vllm: {
+    label: 'vLLM（本地 / 自建）',
+    llm: { bindingHost: 'http://127.0.0.1:8000', endpoint: '/v1/chat/completions',
+           llmModel: 'meta-llama/Llama-3-8B-Instruct', authHeader: 'Authorization' },
+    embed: { bindingHost: 'http://127.0.0.1:8000', endpoint: '/v1/embeddings',
+             embedModel: 'BAAI/bge-m3', embedDim: 1024, authHeader: 'Authorization' },
+    protocol: 'openai',
+  },
+  custom: {
+    label: '🔧 自定义（任意 OpenAI 兼容 / 自建网关）',
+    llm: { bindingHost: '', endpoint: '/v1/chat/completions', llmModel: '', authHeader: 'Authorization' },
+    embed: { bindingHost: '', endpoint: '/v1/embeddings', embedModel: '', embedDim: 1024, authHeader: 'Authorization' },
+    protocol: 'openai',
+  },
 };
 
 function applyPreset(section) {
