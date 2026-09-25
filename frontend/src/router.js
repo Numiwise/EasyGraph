@@ -66,10 +66,12 @@ const router = createRouter({
      *   - /init                     → 步骤 1：基本信息
      *   - /init/:topicId/dims       → 步骤 2：维度配置
      *   - /init/:topicId/build      → 步骤 3：建图完成
+     *   - /init/trash               → 回收站（v3.0 已删除专题，30 天内可恢复）
      * ---------------------------------------------------------- */
     { path: '/init',                       name: 'init',        component: InitView },
-    { path: '/init/:topicId/dims',         name: 'init-dims',   component: InitView },
-    { path: '/init/:topicId/build',        name: 'init-build',  component: InitView }
+    { path: '/init/trash',                 name: 'init-trash',  component: InitView, props: { mode: 'trash' } },
+    { path: '/init/:topicId/dims',         name: 'init-dims',   component: InitView, props: (route) => ({ mode: 'normal', topicId: route.params.topicId }) },
+    { path: '/init/:topicId/build',        name: 'init-build',  component: InitView, props: (route) => ({ mode: 'normal', topicId: route.params.topicId }) }
   ]
 });
 

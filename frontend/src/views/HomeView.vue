@@ -23,9 +23,10 @@
   <!-- 整页容器：height:100% 让 flex 撑满 #app 节点 -->
   <div class="home">
     <!-- 顶部"英雄区"（左侧标题 + CTA、右侧"快速开始"3 步骤） -->
+    <!-- （顶部专题切换器已上移到 App.vue，避免重复） -->
     <div class="home-head">
       <div class="home-hero-l">
-        <h1>知 识 图 谱 问 答</h1>
+        <h1>{{ currentTopic?.appTitle || '知识图谱问答' }}</h1>
         <p class="subtitle">浏览关系网络 · 向 AI 提问 · 答案溯源</p>
         <div class="cta-row">
           <!-- Element Plus 的按钮，type=primary 用品牌色，round 是圆角胶囊 -->
@@ -113,6 +114,14 @@ import { ref, computed, onMounted } from 'vue';
 //   WS_META            —— 7 个 workspace 的展示元数据
 //   api                —— 后端 api-bridge 封装，不再直连 Neo4j
 import { WS_META, api } from '../composables/useNeo4j.js';
+import {
+  currentCardLayout,
+  topics,
+  refresh as refreshTopics,
+  setCurrentTopic,
+  currentTopicId,
+  currentTopic,
+} from '../composables/useCurrentTopic.js';
 
 /* ============================================================
  * 响应式状态（原 Vue 2 data()）
@@ -133,12 +142,11 @@ const displaySubs = ref(6);
 /* ============================================================
  * 计算属性（原 computed）
  * ============================================================ */
-// master: 找到 id 为 g00_master_all 的元数据（总图谱）
-// find 返回第一个匹配的元素，没找到时是 undefined
-const master = computed(() => WS_META.find(m => m.id === 'g00_master_all'));
-// subs: 其它 6 个子库
-// filter 返回"剩下"的所有元素的数组
-const subs = computed(() => WS_META.filter(m => m.id !== 'g00_master_all'));
+// v3.0：master/subs 改为从 useCurrentTopic 拿（动态 DimMeta 列表）
+//   - 当前激活专题有 DimMeta → 显示新专题的卡片
+//   - 当前激活专题没有 DimMeta（draft 状态） → fallback 到 v2.0 WS_META
+const master = computed(() => currentCardLayout.value.master);
+const subs = computed(() => currentCardLayout.value.subs);
 
 // 是否已拿到数据（counts 不是空对象）
 // 所有 workspace 的实体总数（reduce 累加）
@@ -168,12 +176,34 @@ const subCols = computed(() => {
   return best;
 });
 
+// v3.0：动态更新 subCols（subs 数量从 v2.0 硬编码 6 改为动态）
+//   监听 currentCardLayout.subs.length 变化即可
+import { watch as _watch } from 'vue';
+
+/* ============================================================
+ * v3.0 动作
+ * ============================================================ */
+// 切换专题（顶部下拉）
+async function onSwitchTopic(topicId) {
+  await setCurrentTopic(topicId);
+}
+// 跳到新建专题页
+function goInit() {
+  window.open('#/init', '_blank');
+}
+// 跳到回收站
+function goTrash() {
+  window.open('#/init/trash', '_blank');
+}
+
 /* ============================================================
  * 动作（原 Vue 2 methods）
  * ============================================================ */
 // "向 AI 提问"：跳转到 /query 路由（新标签页打开）
+// v3.0：默认跳当前专题的 master ws（动态专题可能没有 g00_master_all）
 function goQuery() {
-  const url = window.location.origin + window.location.pathname + '#/query?ws=g00_master_all';
+  const ws = master.value ? master.value.id : 'g00_master_all';
+  const url = window.location.origin + window.location.pathname + '#/query?ws=' + encodeURIComponent(ws);
   window.open(url, '_blank');
 }
 
@@ -181,7 +211,7 @@ function goQuery() {
 //   注意用 hash 路由：原地址 + "#/graph/<ws>"
 //   这样可以让用户把"对话页"和"图谱"同时打开比对
 function enter(ws) {
-  const url = window.location.origin + window.location.pathname + '#/graph/' + ws;
+  const url = window.location.origin + window.location.pathname + '#/graph/' + encodeURIComponent(ws);
   window.open(url, '_blank');
 }
 
@@ -249,6 +279,27 @@ onMounted(async () => {
     radial-gradient(900px 680px at 100% 104%, #c9e2d3 0%, rgba(201, 226, 211, 0) 62%),
     radial-gradient(840px 560px at 0% 102%, #dccdf0 0%, rgba(220, 205, 240, 0) 60%),
     linear-gradient(135deg, #e6edf7 0%, #e4e2f3 48%, #ece5f0 100%);
+}
+
+/* v3.0 顶部专题切换栏 */
+.topic-bar {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 10px 28px 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.topic-bar-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-1);
+}
+.topic-bar-empty {
+  font-size: 13px;
+  color: var(--text-3);
+  font-style: italic;
 }
 
 /* 顶部"英雄区"：栅格两列（1.2 : 1），移动端会塌成 1 列 */

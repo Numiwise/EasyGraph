@@ -42,12 +42,16 @@ export const WS_META = [
     desc: '今天荔枝怎么种、怎么保鲜、怎么卖到全世界',               color: '#4dd0c4' }
 ];
 
-/** wsMeta(id) —— 按 id 查上面的「展示元数据」，找不到时返回兜底对象 */
+/** wsMeta(id) —— v3.0 委托给 useCurrentTopic（动态 DimMeta），找不到时 fallback 到 v2.0 WS_META
+ * 关键：保持和 v2.0 完全相同的同步签名（参数 + 返回结构），
+ *        GraphView / QueryView 等 v2.0 老视图零改动自动接入动态专题。
+ */
+import { wsMeta as _dynWsMeta } from './useCurrentTopic.js';
 export function wsMeta(id) {
-  // Array.find 找到第一个匹配项；找不到走 || 右侧兜底
-  return WS_META.find(m => m.id === id)
-    || { id, name: id, badge: '图', desc: '', color: '#4fa3ff' };
+  return _dynWsMeta(id);
 }
+
+// v2.0 兼容：WS_META 已在上面 export const 导出，v3.0 老视图可直接 import 用作 fallback
 
 /* ============================================================
  * 统一 API 客户端

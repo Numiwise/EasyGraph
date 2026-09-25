@@ -106,6 +106,82 @@ export async function linkMasterFiles(topicId) {
 }
 
 
+/**
+ * 启动专题建图（POST /api/topics/{id}/build）
+ *
+ * 返回：
+ *   { ok: bool, status, scriptPath, message, wsCount, ports, stopScriptPath, error? }
+ */
+export async function startBuild(topicId) {
+  return _fetchJson(
+    'POST',
+    `/api/topics/${encodeURIComponent(topicId)}/build`
+  );
+}
+
+
+/**
+ * 查专题建图状态（GET /api/topics/{id}/build/status）—— 前端轮询用
+ * 返回：
+ *   { ok, status, wsStatus, readyCount, totalCount, allReady }
+ */
+export async function getBuildStatus(topicId) {
+  return _fetchJson(
+    'GET',
+    `/api/topics/${encodeURIComponent(topicId)}/build/status`
+  );
+}
+
+
+/**
+ * 上传文件到某个维度（POST /api/topics/{id}/dims/{idx}/files）
+ * @param {string} topicId
+ * @param {number} dimIdx
+ * @param {FileList|File[]} files
+ * @returns {Promise<{files: [{filename, status, sha256, size}], wsId}>}
+ */
+export async function uploadDimFiles(topicId, dimIdx, files) {
+  const fd = new FormData();
+  for (const f of files) fd.append('files', f, f.name);
+  const r = await fetch(
+    `/api/topics/${encodeURIComponent(topicId)}/dims/${dimIdx}/files`,
+    { method: 'POST', body: fd }
+  );
+  if (!r.ok) {
+    const txt = await r.text().catch(() => '');
+    throw new Error(`HTTP ${r.status} 上传失败: ${txt.slice(0, 200)}`);
+  }
+  return r.json();
+}
+
+
+/**
+ * 删除专题（DELETE /api/topics/{id}，软删除）
+ */
+export async function deleteTopic(topicId) {
+  return _fetchJson('DELETE', `/api/topics/${encodeURIComponent(topicId)}`);
+}
+
+
+/**
+ * 从回收站恢复（POST /api/topics/{id}/restore）
+ */
+export async function restoreTopicRemote(topicId) {
+  return _fetchJson(
+    'POST',
+    `/api/topics/${encodeURIComponent(topicId)}/restore`
+  );
+}
+
+
+/**
+ * 触发 Neo4j 索引创建（一般启动时自动跑，手动重置用）
+ */
+export async function initSchema() {
+  return _fetchJson('GET', '/api/topics/_schema/init');
+}
+
+
 /* ============================================================
  * 当前活跃专题的本地持久化（localStorage）
  * ------------------------------------------------------------

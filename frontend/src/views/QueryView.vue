@@ -1398,7 +1398,7 @@ onMounted(() => {
   net = null; nodesDS = null; edgesDS = null;
   const q = route.query;
   if (q.ws) ws.value = q.ws;
-  document.title = '智能问答 · 妃子笑荔枝文化图谱';
+  document.title = '智能问答 · 知识图谱';
   restoreChat();
   // 注册 beforeunload：刷新/关闭前自动存档
   _onUnload = () => { if (messages.value.length || entities.value.length) saveCurrentConv(); };

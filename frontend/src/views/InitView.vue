@@ -24,6 +24,40 @@
       <el-button size="small" @click="goHome">‹ 返回首页</el-button>
     </div>
 
+    <!-- ====== 回收站模式（v3.0）====== -->
+    <div v-if="isTrashMode" class="step-card">
+      <h2>回收站（30 天内的软删除专题）</h2>
+      <p class="hint">
+        软删除的专题会在这里保留 30 天，过期后将由清理任务彻底删除。
+        点击"恢复"可让专题重新出现在首页。
+      </p>
+      <el-button size="small" type="primary" :loading="trashLoading" @click="loadTrash">刷新</el-button>
+      <div v-if="trashList.length === 0 && !trashLoading" class="empty-trash">
+        🎉 回收站是空的
+      </div>
+      <el-table v-else :data="trashList" stripe style="margin-top: 16px;">
+        <el-table-column prop="appTitle" label="专题名" min-width="180" />
+        <el-table-column label="状态" width="100">
+          <template #default="{ row }">
+            <el-tag type="info" size="small">已删除</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="dimCount" label="维度" width="80" />
+        <el-table-column prop="createdAt" label="创建时间" width="220">
+          <template #default="{ row }">
+            <span style="font-family: monospace;">{{ formatDate(row.createdAt) }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="180" fixed="right">
+          <template #default="{ row }">
+            <el-button size="small" type="primary" @click="restoreTopic(row)">恢复</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </div>
+
+    <!-- ====== 向导模式（默认） ====== -->
+    <template v-else>
     <div class="steps-wrap">
       <el-steps :active="stepIdx - 1" finish-status="success" align-center>
         <el-step title="基本信息" />
@@ -149,19 +183,41 @@
         </el-button>
       </div>
       <div v-else class="build-progress">
-        <div class="progress-icon">⏳</div>
-        <p class="progress-title">正在等待 LightRAG 实例启动</p>
-        <p class="progress-meta">
-          已就绪 {{ buildReadyCount }} / {{ buildTotalCount }} 个实例
-        </p>
-        <pre v-if="buildScriptPath" class="progress-cmd">{{ buildScriptPath }}</pre>
-        <p class="progress-hint">
-          请在<strong>宿主机</strong>执行上面这个 bash 脚本启动 LightRAG 容器。<br>
-          容器启动后状态会自动转为"已就绪"。
-        </p>
-        <el-button @click="stepIdx = 2">‹ 返回上一步</el-button>
+        <!-- 上传阶段进度条（仅在尚未进入 build 阶段时显示） -->
+        <div v-if="uploadStage === 'uploading' || uploadStage === 'build'" class="upload-row">
+          <div class="upload-icon">{{ uploadStage === 'uploading' ? '📤' : '✅' }}</div>
+          <div class="upload-info">
+            <p class="upload-title">
+              {{ uploadStage === 'uploading'
+                  ? `正在上传文件到后端 (${uploadDone}/${uploadTotal} 维度)`
+                  : '文件上传完成' }}
+            </p>
+            <el-progress
+              v-if="uploadStage === 'uploading'"
+              :percentage="uploadTotal ? Math.round(uploadDone / uploadTotal * 100) : 0"
+              :stroke-width="8"
+              status="active" />
+            <p class="upload-msg">{{ buildMessage }}</p>
+          </div>
+        </div>
+
+        <!-- 等待容器启动（仅 build.sh 已生成时显示） -->
+        <template v-if="buildScriptPath">
+          <div class="progress-icon">⏳</div>
+          <p class="progress-title">正在等待 LightRAG 实例启动</p>
+          <p class="progress-meta">
+            已就绪 {{ buildReadyCount }} / {{ buildTotalCount }} 个实例
+          </p>
+          <pre class="progress-cmd">{{ buildScriptPath }}</pre>
+          <p class="progress-hint">
+            请在<strong>宿主机</strong>执行上面这个 bash 脚本启动 LightRAG 容器。<br>
+            容器启动后状态会自动转为"已就绪"。
+          </p>
+          <el-button @click="stepIdx = 2">‹ 返回上一步</el-button>
+        </template>
       </div>
     </div>
+    </template><!-- /向导模式 -->
 
     <el-alert
       v-if="globalError"
@@ -181,11 +237,62 @@ import { ElMessage } from 'element-plus';
 import {
   createTopic,
   getTopic,
-  setCurrentTopicId
+  setCurrentTopicId,
+  listTopics,
+  restoreTopicRemote,
 } from '../composables/useTopics.js';
 
 const route = useRoute();
 const router = useRouter();
+
+/* ============================================================
+ * v3.0 回收站模式：路由 /init/trash 时启用
+ * ============================================================ */
+const isTrashMode = computed(() => route.path === '/init/trash');
+const trashList = ref([]);
+const trashLoading = ref(false);
+
+async function loadTrash() {
+  trashLoading.value = true;
+  try {
+    trashList.value = await listTopics(true);
+  } catch (err) {
+    ElMessage.error('加载回收站失败：' + (err.message || err));
+  } finally {
+    trashLoading.value = false;
+  }
+}
+
+async function restoreTopic(row) {
+  if (!window.confirm(`确定恢复专题「${row.appTitle}」吗？`)) return;
+  try {
+    const r = await restoreTopicRemote(row.id);
+    if (r.ok) {
+      ElMessage.success('已恢复');
+      await loadTrash();
+    } else {
+      ElMessage.error(r.error || '恢复失败');
+    }
+  } catch (err) {
+    ElMessage.error('恢复失败：' + (err.message || err));
+  }
+}
+
+function formatDate(iso) {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch {
+    return iso;
+  }
+}
+
+// 进入回收站路由 → 自动加载一次
+watch(isTrashMode, async (yes) => {
+  if (yes) await loadTrash();
+}, { immediate: true });
 
 const stepIdx = ref(1);
 const globalError = ref('');
@@ -262,6 +369,10 @@ const buildScriptPath = ref('');
 const buildMessage = ref('');
 const buildReadyCount = ref(0);
 const buildTotalCount = ref(0);
+// 上传阶段状态
+const uploadStage = ref('');      // '' | 'uploading' | 'build'
+const uploadDone = ref(0);        // 已上传完成的（dim 序号 0 起）
+const uploadTotal = ref(0);       // 需要上传的总维度数（只算有文件的 dim）
 let _buildPollTimer = null;
 
 async function onBuild() {
@@ -272,12 +383,41 @@ async function onBuild() {
     if (totalFileCount.value === 0) {
       throw new Error('至少要给一个维度上传 .md 文件');
     }
-    // P4: 调真实 build API（P3 占位 setTimeout 已移除）
-    const { startBuild, getBuildStatus } = await import('../composables/useTopics.js');
+    // 1) P9：先把每个非空维度的文件上传到后端（stream 到 LightRAG + 落 sha256 FileRecord）
+    const { uploadDimFiles, startBuild, getBuildStatus, getTopic } =
+      await import('../composables/useTopics.js');
+
+    const nonEmpty = dimForms.value
+      .map((d, i) => ({ files: d.files, idx: i }))
+      .filter(x => x.files.length > 0);
+    uploadTotal.value = nonEmpty.length;
+    uploadDone.value = 0;
+    uploadStage.value = 'uploading';
+
+    for (const { files, idx } of nonEmpty) {
+      buildMessage.value = `正在上传第 ${idx + 1} 维度的 ${files.length} 个文件…`;
+      try {
+        const r = await uploadDimFiles(createdTopic.value.id, idx, files);
+        const okCt = (r.files || []).filter(f => f.status === 'ok').length;
+        const dupCt = (r.files || []).filter(f => f.status === 'duplicate').length;
+        ElMessage.success(
+          `维度 ${idx + 1}：${okCt} 上传成功${dupCt ? `，${dupCt} 重复跳过` : ''}`
+        );
+      } catch (err) {
+        buildError.value = `维度 ${idx + 1} 上传失败：${err.message || err}`;
+        ElMessage.error(buildError.value);
+        throw err;
+      }
+      uploadDone.value++;
+    }
+
+    // 2) 上传完后调 startBuild（生成 build.sh 脚本，等教师手动执行）
+    uploadStage.value = 'build';
+    buildMessage.value = '上传完成，正在生成启动脚本…';
     const r = await startBuild(createdTopic.value.id);
     if (!r.ok) throw new Error(r.error || '启动建图失败');
     buildScriptPath.value = r.scriptPath || '';
-    buildMessage.value = r.message || '';
+    buildMessage.value = r.message || '请在宿主机执行 build.sh';
     buildTotalCount.value = r.wsCount || 0;
     buildReadyCount.value = 0;
     router.replace({ path: `/init/${encodeURIComponent(createdTopic.value.id)}/build` });
@@ -539,6 +679,28 @@ function goHome() {
   color: var(--text-2);
   margin: 0 0 14px;
 }
+.upload-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 18px;
+  margin: 0 0 18px;
+  text-align: left;
+}
+.upload-icon { font-size: 32px; line-height: 1; }
+.upload-info { flex: 1 1 auto; min-width: 0; }
+.upload-title {
+  font-size: 14px; font-weight: 700; color: var(--text-1);
+  margin: 0 0 8px;
+}
+.upload-msg {
+  font-size: 12px; color: var(--text-2);
+  margin: 6px 0 0; line-height: 1.55;
+  word-break: break-all;
+}
 .progress-cmd {
   display: inline-block;
   text-align: left;
@@ -559,6 +721,13 @@ function goHome() {
   color: var(--text-2);
   line-height: 1.6;
   margin: 0 0 16px;
+}
+.empty-trash {
+  text-align: center;
+  padding: 60px 0;
+  font-size: 18px;
+  color: var(--text-3);
+  font-weight: 600;
 }
 @keyframes qspin {
   to { transform: rotate(360deg); }

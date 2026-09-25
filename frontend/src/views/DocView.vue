@@ -87,7 +87,7 @@ onMounted(async () => {
   const q = route.query;
   ws.value = q.ws || 'g00_master_all';
   file.value = q.file || '';
-  document.title = (file.value || '原文') + ' · 妃子笑荔枝文化图谱';
+  document.title = (file.value || '原文') + ' · 知识图谱';
   await load();
 });
 </script>

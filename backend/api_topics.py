@@ -245,7 +245,7 @@ async def append_files_endpoint(
     return {"files": results, "wsId": ws_id}
 
 
-@router.get("/{topic_id}")
+@router.get("/_schema/init")
 def init_schema_endpoint():
     """手动触发 Neo4j 索引创建（通常在应用启动时自动跑一次）。"""
     return schema_svc.init_schema()

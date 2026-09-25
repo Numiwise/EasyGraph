@@ -309,6 +309,7 @@ def record_file(topic_id: str, ws_id: str, sha256: str, filename: str,
     """记录 FileRecord 节点（v3.0 P8）。"""
     driver = get_driver()
     with driver.session() as session:
+        # 1) 写 / 更新 FileRecord
         session.run(
             """
             MERGE (f:FileRecord {topicId: $t, wsId: $w, sha256: $s})
@@ -318,4 +319,17 @@ def record_file(topic_id: str, ws_id: str, sha256: str, filename: str,
                 f.uploadedAt = datetime()
             """,
             t=topic_id, w=ws_id, s=sha256, n=filename, sz=size, did=doc_id,
+        )
+        # 2) 同步更新 TopicMeta.fileCount + ws 对应 dim 的 fileCount（如果有 DimMeta）
+        session.run(
+            """
+            MATCH (t:TopicMeta {id: $t})
+            SET t.fileCount = coalesce(t.fileCount, 0) + 1,
+                t.updatedAt = datetime()
+            WITH t
+            OPTIONAL MATCH (d:DimMeta {topicId: $t, wsId: $w})
+            SET d.fileCount = coalesce(d.fileCount, 0) + 1,
+                d.updatedAt = datetime()
+            """,
+            t=topic_id, w=ws_id,
         )

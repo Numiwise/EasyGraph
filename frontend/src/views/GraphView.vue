@@ -405,7 +405,7 @@ async function switchWorkspace() {
   if (_stabTimer) { clearTimeout(_stabTimer); _stabTimer = null; }
   if (net) { try { net.destroy(); } catch (e) {} net = null; nodesDS = null; edgesDS = null; }
   // 页签名称 + 顶部标题
-  document.title = currentMeta.value.name + ' · 妃子笑荔枝文化图谱';
+  document.title = currentMeta.value.name + ' · 知识图谱';
   try {
     await loadTypes(ws.value);    // 拿 entity_type 列表 + 颜色映射
     await loadGraph();          // 全图模式
