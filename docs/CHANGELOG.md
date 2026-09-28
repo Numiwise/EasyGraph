@@ -49,6 +49,18 @@
 - ✅ 软删除 → 回收站 → 恢复可逆
 - ⏳ v3.0 正式 tag 待发布（教师首次使用需执行 build.sh 拉容器）
 
+### v3.0.1 — 2026-09-28（增量）
+
+- **P14 纯 LLM 对话**：QueryView 顶部加 `🤖 纯 LLM` 开关，跳过 RAG 检索直接调 LLM。
+  - 后端 `POST /api/llm/chat/stream`（OpenAI / Anthropic / Gemini 三种协议）
+  - 多轮上下文维护在 `llmMessages`（不存 Neo4j ChatRecord，纯 LLM 不属于专题对话）
+- **PC-EXE 路线（P13）撤销**：原本想用 PyInstaller + pywebview 打包 ~60MB 的绿色版，但发现
+  PC-EXE 不含 Neo4j/Qdrant/Postgres，必须依赖 Docker，等于"换皮版 Docker"。决定删除该路线，
+  回归纯 Docker Compose 部署。
+  - 移除文件：`desktop.py` / `scripts/build/build_desktop.py` / `.github/workflows/build-pc-desktop.yml` / `docs/08-pc-exe-edition.md`
+  - 文档：删除 PC-README 里"形态 1：PC-EXE 绿色版"整节，保留"PC 单机版（Docker Desktop + 启动脚本）"
+  - Git 历史保留 P13 commit（不重写），后续如想恢复可 `git checkout ae1f16c`
+
 ---
 
 ## v2.0.0 — 2026-09-24

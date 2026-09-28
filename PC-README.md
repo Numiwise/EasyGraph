@@ -1,37 +1,9 @@
-# LightRAG 教学知识图谱 · PC 版（两种形态）
+# LightRAG 教学知识图谱 · PC 单机版（Docker Desktop + 启动脚本）
 
 > 让非程序员的教师在 Windows / macOS / Linux PC 上"双击即用"，免去服务器部署。
+> PC 路线 = Docker Compose + 一键启动脚本（Neo4j / Qdrant / Postgres / LightRAG 全部跑在 Docker Desktop 里）。
 
 ---
-
-## ⭐ 形态 1：PC-EXE 绿色版（推荐，**不依赖 Docker / 不依赖 Python**）
-
-> 行业对标 Stirling-PDF：双击 .exe 自动用系统 WebView 打开界面，~60MB。
-> GitHub Release 下载：`lightrag-desktop-windows-x64.zip` / `macos-x64.tar.gz` / `linux-x64.tar.gz`
-
-| 系统 | 下载 | 启动 | 数据位置 |
-|---|---|---|---|
-| Windows 10/11 | `lightrag-desktop-windows-x64.zip` | 双击 `lightrag-desktop.exe` | `C:\Users\<你>\.lightrag-deploy\` |
-| macOS 11+ | `lightrag-desktop-macos-x64.tar.gz` | 双击 `lightrag-desktop` | `~/.lightrag-deploy/` |
-| Linux x64 | `lightrag-desktop-linux-x64.tar.gz` | `./lightrag-desktop` | `~/.lightrag-deploy/` |
-
-**前置条件（PC-EXE 版）：**
-- Windows 10 1909+ / Windows 11（自带 Edge WebView2 Runtime）
-- macOS 11+（自带 WebKit）
-- Linux：`sudo apt install libwebkit2gtk-4.1 libgtk-3`
-
-**目前状态（v3.0 P13）：**
-- ✅ 打包管线就绪（PyInstaller + pywebview，体积 ~60MB）
-- ✅ GitHub Actions 3 平台打包就绪
-- ⚠️ **需要 Neo4j + Qdrant**（v3.0 后端依赖）
-
-详细：[docs/08-pc-exe-edition.md](docs/08-pc-exe-edition.md) — 现状 + 路线图。
-
----
-
-## ⭐ 形态 2：PC 单机版（Docker Desktop + 启动脚本）
-
-> 兼容性最好，但要求用户装 Docker Desktop。适合已经有 Docker 的教师。
 
 ## 一、PC 单机版 vs 服务器版
 
@@ -130,7 +102,7 @@ lightrag-deploy/
 ├── docker-compose.yml   ← 启动清单
 └── scripts/pc/
     ├── start.py         ← Python 启动逻辑（被 .bat 调用）
-    └── stop.py          ← Python 停止逻辑（被 .bat 调用）
+    └── stop.py         ← Python 停止逻辑（被 .bat 调用）
 ```
 
 ---
@@ -177,8 +149,6 @@ python3 scripts/pc/stop.py --purge      # 完全清理
 - ✅ **不需要重写后端**：v2.0 → v3.0 的 1823 行新代码全部继续工作
 - ⚠️ 启动慢一些（30-60s）：教师接受这个延迟
 - ⚠️ 需要装 Docker Desktop：一次性投入
-
-**后续**：v3.1+ 可考虑用 Tauri 2.0 做真正的绿色版（不依赖 Docker），但那需要把 Neo4j/Qdrant 换成嵌入式数据库（SQLite + LanceDB），工作量巨大。**P12 优先解决"教师能用"，Tauri 留作远期**。
 
 ---
 
