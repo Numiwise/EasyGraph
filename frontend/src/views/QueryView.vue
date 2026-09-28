@@ -41,10 +41,20 @@
         :title="showHistory ? '收起历史对话' : '展开历史对话'">
         {{ showHistory ? '收起' : '历史' }}{{ showHistory ? '' : ' (' + conversations.length + ')' }}
       </el-button>
+      <!-- v3.0 P14：纯 LLM / RAG 模式切换 -->
+      <el-switch
+        v-model="pureLlmMode"
+        active-text="🤖 纯 LLM"
+        inactive-text="📚 RAG（查图谱）"
+        inline-prompt
+        size="small"
+        @change="onModeToggle"
+        style="margin: 0 4px;"
+        :title="pureLlmMode ? '当前：不检索图谱，直接调 LLM 回答' : '当前：先检索图谱 + 原文，再让 LLM 整理'" />
       <label class="lbl">图谱</label>
-      <WorkspaceSelect v-model="ws" />
+      <WorkspaceSelect v-model="ws" :disabled="pureLlmMode" />
       <label class="lbl">模式</label>
-      <el-select v-model="mode" style="width:170px">
+      <el-select v-model="mode" style="width:170px" :disabled="pureLlmMode">
         <el-option v-for="m in modes" :key="m.v" :value="m.v" :label="m.t"></el-option>
       </el-select>
       <span id="qstatus">
@@ -331,7 +341,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { DataSet, Network } from 'vis-network/standalone/esm/vis-network';
 import { wsMeta, api } from '../composables/useNeo4j.js';
 import {
-  queryData, streamRag, fetchChunk, splitSep, openOriginal
+  queryData, streamRag, streamLlm, fetchChunk, splitSep, openOriginal
 } from '../composables/useLightragApi.js';
 import { mdToHtml, waitingHtml, streamCaretHtml } from '../utils/markdown.js';
 
@@ -360,6 +370,20 @@ const router = useRouter();
 const ws = ref('g00_master_all');
 // 当前查询模式
 const mode = ref('mix');
+// v3.0 P14：纯 LLM 模式开关（关闭时走 RAG，开启时直接调 streamLlm）
+const pureLlmMode = ref(false);
+
+// 维护纯 LLM 的消息历史（独立于 ChatRecord 的 RAG 历史；纯 LLM 不存数据库）
+const llmMessages = ref([]);   // [{role:'user'|'assistant'|'system', content: '...'}, ...]
+
+function onModeToggle(val) {
+  // 切换模式时给个明确提示
+  if (val) {
+    ElMessage.info('已切换到「纯 LLM」模式：直接调用 LLM，不检索图谱');
+  } else {
+    ElMessage.info('已切换回「RAG」模式：先检索图谱 + 原文再让 LLM 整理');
+  }
+}
 // 6 种查询模式 + 各自的简短说明（被 tooltip 使用）
 const modes = [
   { v: 'mix', t: '综合（推荐）',
@@ -1029,6 +1053,66 @@ async function runQuery(preset) {
   if (!q) return;
   if (!started.value) started.value = true;
   loading.value = true;
+
+  // v3.0 P14：纯 LLM 分支 —— 跳过 RAG 检索 + 图谱渲染，直接调 streamLlm
+  if (pureLlmMode.value) {
+    // 把用户消息入栈（messages 里用前端 UI 的 {role,text,html} 结构）
+    messages.value.push({ role: 'user', text: q, ts: Date.now() });
+    query.value = '';
+
+    // AI 占位消息
+    const aiMsg = reactive({
+      role: 'ai', text: '', html: '',
+      streaming: true, ts: Date.now(), refs: []
+    });
+    messages.value.push(aiMsg);
+    nextTick(() => scrollChatToBottom());
+
+    // llmMessages 是给后端用的 OpenAI 风格 [{role, content}, ...]
+    llmMessages.value.push({ role: 'user', content: q });
+
+    showProgress.value = false;
+    status.ok = false;
+    status.text = '正在调用 LLM（不走图谱）…';
+
+    const t0 = performance.now();
+    try {
+      const ans = await streamLlm(llmMessages.value, {}, (delta, full) => {
+        aiMsg.text = full;
+        aiMsg.html = mdToHtml(full);
+        nextTick(() => scrollChatToBottom());
+      });
+      aiMsg.streaming = false;
+      // 把 AI 回答也入栈（保持多轮上下文）
+      llmMessages.value.push({ role: 'assistant', content: ans.response || '' });
+
+      const elapsed = performance.now() - t0;
+      status.ok = true;
+      status.text = '纯 LLM 回答完成 · ' +
+        (ans.model || '-') + ' · ' +
+        (ans.protocol || '-') + ' · ' +
+        (ans.latency_ms ? (ans.latency_ms / 1000).toFixed(1) + 's' : (elapsed / 1000).toFixed(1) + 's');
+
+      // 纯 LLM 不画右子图，清掉上次 RAG 的图残留
+      entities.value = [];
+      relationships.value = [];
+      // 纯 LLM 不存 Neo4j ChatRecord；只在本会话 messages 数组里展示
+      saveChat();
+    } catch (err) {
+      console.error(err);
+      aiMsg.text += '\n\n（LLM 调用失败：' + (err.message || err) + '）';
+      aiMsg.html = mdToHtml(aiMsg.text);
+      aiMsg.streaming = false;
+      status.ok = false;
+      status.text = 'LLM 调用失败: ' + (err.message || err);
+      saveChat();
+    } finally {
+      loading.value = false;
+      nextTick(() => scrollChatToBottom());
+    }
+    return;
+  }
+
   const opt = { ws: ws.value, mode: mode.value, topK: 12, chunkTopK: 6 };
   const vErr = validateOpt(opt);
   if (vErr) {
@@ -1113,6 +1197,7 @@ async function runQuery(preset) {
     saveChat();
   } finally {
     nextTick(() => scrollChatToBottom());
+    loading.value = false;
   }
 }
 

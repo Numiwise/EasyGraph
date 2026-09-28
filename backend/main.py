@@ -46,6 +46,7 @@ from fastapi.responses import JSONResponse
 from . import queries, qdrant
 from .api_topics import router as topics_router
 from .api_settings import router as settings_router
+from .api_llm import router as llm_router
 from .config import BRIDGE_TOKEN
 
 app = FastAPI(title="lightrag-db-bridge", version="3.0-generalize")
@@ -53,6 +54,7 @@ app = FastAPI(title="lightrag-db-bridge", version="3.0-generalize")
 # v3.0 通用化：挂载专题管理路由（CRUD + 端口分配 + 软删除等）
 app.include_router(topics_router)
 app.include_router(settings_router)
+app.include_router(llm_router)
 
 
 @app.on_event("startup")

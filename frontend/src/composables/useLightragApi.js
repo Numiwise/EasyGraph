@@ -13,6 +13,7 @@
  *   【问答】
  *     - streamRag(ws, q, opt, onToken)   流式问答（按 token 一段一段回调）
  *     - queryData(ws, q, opt)           仅检索（拿到实体 / 关系 / chunks）
+ *     - streamLlm(messages, opt, onToken) 纯 LLM 对话（不走 RAG，v3.0 P14）
  *
  *   【原文回查】
  *     - fetchChunk(chunkId, ws)          从 Qdrant 取原文段落
@@ -144,6 +145,74 @@ export async function streamRag(ws, query, opts = {}, onToken) {
   }
   // 流关闭，把整理好的数据 return 给调用者
   return { response: full, references, responseTime };
+}
+
+
+/**
+ * 函数：streamLlm(messages, opts, onToken) → {response, latency_ms, model}
+ * ------------------------------------------------------------
+ * v3.0 P14 纯 LLM 流式对话（不走 RAG，不查图谱）。
+ *
+ * 用途：
+ *   - 教师出题 / 翻译 / 总结 / 通用问答（不需要资料检索）
+ *   - 普通对话（与图谱无关的常识性问题）
+ *
+ * 行为：
+ *   - POST /api/llm/chat/stream（api-bridge 代理，按 settings.enc.json 路由）
+ *   - 不暴露 API key 给前端（统一走 Bridge Token）
+ *   - NDJSON 流式（每行一个 JSON：{delta,done} 或 {error,done}）
+ *   - 不存 Neo4j ChatRecord（纯 LLM 不属于专题对话）
+ *
+ * 参数：
+ *   messages —— [{role, content}, ...]  完整对话历史（前端维护）
+ *   opts.temperature / opts.max_tokens —— 可选
+ *   onToken(delta, full) —— 流式回调
+ *
+ * 返回：{ response, latency_ms, model, protocol, done }
+ * ================================================================ */
+export async function streamLlm(messages, opts = {}, onToken) {
+  const body = {
+    messages,
+    temperature: opts.temperature,
+    max_tokens: opts.max_tokens,
+  };
+
+  const res = await fetch('/api/llm/chat/stream', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok || !res.body) throw new Error('HTTP ' + res.status + ' ' + res.statusText);
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buf = '';
+  let full = '';
+  let latencyMs = null;
+  let model = '';
+  let protocol = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      let obj;
+      try { obj = JSON.parse(line); } catch (e) { continue; }
+      if (obj.error) throw new Error(obj.error);
+      if (typeof obj.delta === 'string' && obj.delta) {
+        full += obj.delta;
+        if (onToken) onToken(obj.delta, full);
+      }
+      if (obj.latency_ms != null) latencyMs = obj.latency_ms;
+      if (obj.model) model = obj.model;
+      if (obj.protocol) protocol = obj.protocol;
+    }
+  }
+  return { response: full, latency_ms: latencyMs, model, protocol, done: true };
 }
 
 
