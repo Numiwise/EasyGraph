@@ -36,14 +36,18 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 # ============================================================
 class SettingsLLM(BaseModel):
     provider: Optional[str] = None
+    protocol: Optional[str] = None       # v3 新增：openai / anthropic / gemini
     bindingHost: Optional[str] = None
+    endpoint: Optional[str] = None       # v3 新增：路径（/v1/chat/completions 等）
     modelName: Optional[str] = None
     apiKey: Optional[str] = None  # 明文或 ENC: 前缀
 
 
 class SettingsEmbedding(BaseModel):
     provider: Optional[str] = None
+    protocol: Optional[str] = None
     bindingHost: Optional[str] = None
+    endpoint: Optional[str] = None
     modelName: Optional[str] = None
     apiKey: Optional[str] = None
     dim: Optional[int] = None
@@ -63,37 +67,41 @@ class RevealKeyBody(BaseModel):
 # 工具：测试 LLM / Embedding 连通性
 # ============================================================
 async def _test_endpoint(section: str, settings: dict) -> dict:
-    """通用连通测试：发一个最小请求到 base_url 看是否返回 200。
+    """通用连通测试：按协议构造最小请求看是否返回 200。
+
+    支持三种协议（参考各供应商官方文档）：
+      - openai    : POST {host}{endpoint},  Authorization: Bearer xxx
+      - anthropic : POST {host}{endpoint},  x-api-key: xxx, anthropic-version: 2023-06-01
+      - gemini    : POST {host}/v1beta/models/{model}:generateContent
+                                |:embedContent,  ?key=xxx 或 x-goog-api-key
 
     section: 'llm' 或 'embedding'
     settings: 已解密的 settings[section] 字典
     返回：{ok, message, latency_ms}
     """
     sec_cfg = settings.get(section, {})
-    base = (sec_cfg.get("bindingHost") or "").rstrip("/")
+    host = (sec_cfg.get("bindingHost") or "").rstrip("/")
+    endpoint = sec_cfg.get("endpoint") or ""
+    protocol = (sec_cfg.get("protocol") or sec_cfg.get("provider") or "openai").lower()
     api_key = sec_cfg.get("apiKey") or ""
     model = sec_cfg.get("modelName") or ""
 
-    if not base:
+    if not host:
         return {"ok": False, "message": "未配置 Base URL", "latency_ms": 0}
     if not api_key:
         return {"ok": False, "message": "未配置 API Key", "latency_ms": 0}
     if not model:
         return {"ok": False, "message": "未配置模型名", "latency_ms": 0}
 
-    # 试探端点（OpenAI 兼容）
-    #  - LLM: POST {base}/chat/completions，最小请求
-    #  - Embedding: POST {base}/embeddings，最小请求
-    url = f"{base}/chat/completions" if section == "llm" else f"{base}/embeddings"
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    if section == "llm":
-        payload = {
-            "model": model,
-            "messages": [{"role": "user", "content": "hi"}],
-            "max_tokens": 5,
-        }
-    else:
-        payload = {"model": model, "input": "test"}
+    # 按协议构造 URL + headers + body
+    url, headers, payload = _build_test_request(
+        protocol=protocol,
+        section=section,
+        host=host,
+        endpoint=endpoint,
+        api_key=api_key,
+        model=model,
+    )
 
     t0 = time.time()
     try:
@@ -113,6 +121,54 @@ async def _test_endpoint(section: str, settings: dict) -> dict:
         return {"ok": False, "message": "连接超时（20s）", "latency_ms": int((time.time() - t0) * 1000)}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "message": f"连接失败：{str(e)[:200]}", "latency_ms": int((time.time() - t0) * 1000)}
+
+
+def _build_test_request(protocol: str, section: str, host: str, endpoint: str,
+                        api_key: str, model: str):
+    """按协议构造测试连通用的 URL / headers / body。返回 (url, headers, payload)。"""
+    if protocol == "anthropic":
+        # Claude: POST {host}{endpoint}  body 含 messages / model / max_tokens
+        url = f"{host}{endpoint}"
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "max_tokens": 5,
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        return url, headers, payload
+
+    if protocol == "gemini":
+        # Gemini: POST {host}/v1beta/models/{model}:generateContent|:embedContent
+        #   - 用 query string ?key=xxx（也支持 header x-goog-api-key）
+        if section == "embedding":
+            path = f"/v1beta/models/{model}:embedContent"
+        else:
+            path = f"/v1beta/models/{model}:generateContent"
+        url = f"{host}{path}?key={api_key}"
+        headers = {"Content-Type": "application/json"}
+        if section == "embedding":
+            payload = {"content": {"parts": [{"text": "test"}]}}
+        else:
+            payload = {
+                "contents": [{"parts": [{"text": "hi"}]}],
+                "generationConfig": {"maxOutputTokens": 5},
+            }
+        return url, headers, payload
+
+    # 默认 OpenAI 兼容
+    if not endpoint:
+        endpoint = "/v1/chat/completions" if section == "llm" else "/v1/embeddings"
+    url = f"{host}{endpoint}"
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    if section == "llm":
+        payload = {"model": model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5}
+    else:
+        payload = {"model": model, "input": "test"}
+    return url, headers, payload
 
 
 # ============================================================

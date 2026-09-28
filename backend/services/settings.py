@@ -187,6 +187,56 @@ def mask_value(plaintext: str, keep: int = 4) -> str:
     return plaintext[:keep] + "*" * (len(plaintext) - keep * 2) + plaintext[-keep:]
 
 
+# ============================================================
+# URL 解析（兼容旧版 bindingHost 带版本段）
+# ============================================================
+def _split_host_endpoint(url: str, current_endpoint: str = "") -> tuple[str, str]:
+    """把 'https://api.openai.com/v1/chat/completions' 拆成
+    ('https://api.openai.com', '/v1/chat/completions')。
+
+    逻辑：
+      1) 若 current_endpoint 已是非空，则 bindingHost 当作纯 baseURL（剥掉末尾 '/'）
+      2) 否则按 "/" 切分路径：前 3 段（scheme://host）当 baseURL；其余当 endpoint
+      3) 自动剥离常见的版本前缀：/v1, /v1/, /v2, /v2/, /v3/, /compatible-mode/v1
+    """
+    if not url:
+        return "", current_endpoint
+    url = url.strip()
+    # 去末尾 /
+    while url.endswith("/"):
+        url = url[:-1]
+    if current_endpoint:
+        # 已有 endpoint，则 bindingHost 就是 baseURL
+        return url, current_endpoint
+    # 拆 scheme://host/path...
+    # 找第一个 "://" 之后的第一个 "/"
+    scheme_pos = url.find("://")
+    if scheme_pos < 0:
+        # 没有 scheme → 当成纯路径
+        return "", url
+    host_end = url.find("/", scheme_pos + 3)
+    if host_end < 0:
+        # 没有路径
+        return url, ""
+    host = url[:host_end]
+    path = url[host_end:]
+    # 把常见版本前缀识别出来
+    parts = path.strip("/").split("/")
+    if not parts or not parts[0]:
+        return host, ""
+    head = parts[0].lower()
+    if head in ("v1", "v2", "v3", "v4", "v5"):
+        # /v1/... → 第一个版本段划入 endpoint
+        return host, "/" + "/".join(parts[:])
+    if head == "compatible-mode" and len(parts) > 1 and parts[1].lower() in ("v1", "v2", "v3"):
+        return host, "/" + "/".join(parts[:])
+    if head == "api" and len(parts) > 1 and parts[1].lower() in ("paas", "v1", "v2"):
+        # 智谱 /api/paas/v4/... → 完整路径算 endpoint
+        return host, "/" + "/".join(parts[:])
+    # 其他（如 /v1beta、/models）算 endpoint
+    return host, "/" + "/".join(parts[:])
+
+
 def mask_cipher(ciphertext: str, keep: int = 4) -> str:
     """对密文做掩码：保留 ENC: 前缀 + 前 keep + 后 keep + 中间 ***。
 
@@ -208,14 +258,18 @@ def mask_cipher(ciphertext: str, keep: int = 4) -> str:
 # 默认结构（与前端表单字段一一对应）
 DEFAULT_SETTINGS = {
     "llm": {
-        "provider": "openai",       # openai / anthropic / ollama / ...
-        "bindingHost": "https://api.siliconflow.cn/v1",
+        "provider": "openai",         # openai / anthropic / gemini / ollama / ...
+        "protocol": "openai",         # 同 provider；实际发请求时按这个走
+        "bindingHost": "https://api.siliconflow.cn",
+        "endpoint": "/v1/chat/completions",  # 端点路径；不同供应商不同
         "modelName": "deepseek-ai/DeepSeek-V3",
-        "apiKey": "",                # ENC:...（加密）
+        "apiKey": "",                 # ENC:...（加密）
     },
     "embedding": {
         "provider": "openai",
-        "bindingHost": "https://api.siliconflow.cn/v1",
+        "protocol": "openai",
+        "bindingHost": "https://api.siliconflow.cn",
+        "endpoint": "/v1/embeddings",
         "modelName": "BAAI/bge-m3",
         "apiKey": "",
         "dim": 1024,
@@ -286,17 +340,26 @@ def update_settings(patch: dict) -> dict:
 
     patch 形如：
       {
-        "llm": {"provider": "...", "bindingHost": "...", "modelName": "...", "apiKey": "..."},
+        "llm": {"provider": "...", "protocol": "...", "bindingHost": "...", "endpoint": "...", "modelName": "...", "apiKey": "..."},
         "embedding": {...}
       }
     若 patch 中某字段为空字符串 → 保留原值（不覆盖）。
     若 patch 中 apiKey 以 'ENC:' 开头 → 视为已是密文，直接存（用于 reveal-key 回写）。
     否则视为明文 → 加密存储。
+
+    兼容性：旧版 bindingHost 可能含 "/v1" 后缀（如 https://api.openai.com/v1），
+    本函数会自动剥掉（拆成 baseHost + endpoint）。
     """
     data = _read_settings_file()
     for sec in ("llm", "embedding"):
         if sec not in patch:
             continue
+        # 兼容处理：把 bindingHost 中的 /v1 /v2/beta 等版本段剥离到 endpoint
+        if "bindingHost" in patch[sec] and patch[sec]["bindingHost"]:
+            host, ep = _split_host_endpoint(patch[sec]["bindingHost"], patch[sec].get("endpoint", ""))
+            patch[sec]["bindingHost"] = host
+            if ep and not patch[sec].get("endpoint"):
+                patch[sec]["endpoint"] = ep
         for k, v in patch[sec].items():
             if v is None:
                 continue
@@ -336,16 +399,15 @@ def record_test_result(section: str, ok: bool, message: str = "") -> None:
 def export_to_env() -> dict:
     """把解密后的设置导出到 os.environ（供 api-bridge 调 LLM 用）。
 
-    调用后：
-      os.environ['LLM_BINDING'] == 'openai'
-      os.environ['LLM_BINDING_HOST'] == '...'
-      os.environ['LLM_BINDING_API_KEY'] == 'sk-...'
-      os.environ['LLM_MODEL'] == '...'
-      os.environ['EMBEDDING_BINDING'] == 'openai'
-      os.environ['EMBEDDING_BINDING_HOST'] == '...'
-      os.environ['EMBEDDING_BINDING_API_KEY'] == '...'
-      os.environ['EMBEDDING_MODEL'] == '...'
-      os.environ['EMBEDDING_DIM'] == '1024'
+    字段映射：
+      LLM_BINDING       = provider   （兼容 V2 字段名）
+      LLM_BINDING_HOST  = bindingHost（仅 baseURL，不再带 /v1）
+      LLM_BINDING_API_KEY = apiKey
+      LLM_MODEL         = modelName
+      LLM_PROTOCOL      = protocol   （v3 新增：openai/anthropic/gemini）
+      LLM_ENDPOINT      = endpoint   （v3 新增：路径）
+
+      EMBEDDING_BINDING/BINDING_HOST/BINDING_API_KEY/MODEL/DIM 类似。
     """
     data = get_settings(plain_keys=True)
     mapping = {
@@ -354,6 +416,8 @@ def export_to_env() -> dict:
             'bindingHost': 'LLM_BINDING_HOST',
             'modelName': 'LLM_MODEL',
             'apiKey': 'LLM_BINDING_API_KEY',
+            'protocol': 'LLM_PROTOCOL',
+            'endpoint': 'LLM_ENDPOINT',
         },
         'embedding': {
             'provider': 'EMBEDDING_BINDING',
@@ -361,11 +425,15 @@ def export_to_env() -> dict:
             'modelName': 'EMBEDDING_MODEL',
             'apiKey': 'EMBEDDING_BINDING_API_KEY',
             'dim': 'EMBEDDING_DIM',
+            'protocol': 'EMBEDDING_PROTOCOL',
+            'endpoint': 'EMBEDDING_ENDPOINT',
         },
     }
+    envs = {}
     for sec, fields in mapping.items():
         for k, env_name in fields.items():
             v = data[sec].get(k) or ""
             if v:
                 os.environ[env_name] = str(v)
-    return {env: os.environ.get(env, "") for fields in mapping.values() for env in fields.values()}
+                envs[env_name] = str(v)
+    return envs

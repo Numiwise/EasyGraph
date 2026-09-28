@@ -1,0 +1,146 @@
+# LightRAG PC 桌面版打包工作流
+# 参考 Stirling-PDF 的 release 流程：tag 触发 → 3 个平台并行 → 上传 GitHub Release
+name: build-pc-desktop
+
+on:
+  push:
+    tags:
+      - 'v*'           # 任何 v 开头的 tag（如 v3.1.0）触发 PC 打包
+  workflow_dispatch:   # 也支持手动触发
+
+permissions:
+  contents: write       # 写 release
+
+jobs:
+  build:
+    name: build-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: lightrag-desktop-windows-x64
+            binary_name: lightrag-desktop.exe
+            archive_ext: zip
+            folder_name: lightrag-desktop
+          - os: macos-latest
+            artifact_name: lightrag-desktop-macos-x64
+            binary_name: lightrag-desktop
+            archive_ext: tar.gz
+            folder_name: lightrag-desktop
+          - os: ubuntu-latest
+            artifact_name: lightrag-desktop-linux-x64
+            binary_name: lightrag-desktop
+            archive_ext: tar.gz
+            folder_name: lightrag-desktop
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pywebview pyinstaller
+
+      - name: Build frontend
+        run: |
+          cd frontend
+          npm ci
+          npm run build
+
+      - name: PyInstaller (desktop.py)
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          python scripts/build/build_desktop.py --skip-build
+
+      - name: Package artifact
+        shell: bash
+        run: |
+          cd dist
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            # Windows: 7z 或 zip（避免 tar 在 Windows runner 上的 CRLF 问题）
+            7z a "../${{ matrix.artifact_name }}.zip" ${{ matrix.folder_name }}/
+          else
+            tar czf "../${{ matrix.artifact_name }}.tar.gz" ${{ matrix.folder_name }}/
+          fi
+          ls -la ../${{ matrix.artifact_name }}.*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: publish-release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          draft: false
+          prerelease: false
+          files: |
+            artifacts/lightrag-desktop-windows-x64.zip
+            artifacts/lightrag-desktop-macos-x64.tar.gz
+            artifacts/lightrag-desktop-linux-x64.tar.gz
+          body: |
+            ## 📦 LightRAG PC 桌面版（v${{ github.ref_name }}）
+
+            **Stirling-PDF 模式**：双击 .exe 即用，无需 Docker / 无需 Python。
+
+            ### 下载（按系统选）
+            - **Windows 10/11 (x64)**：`lightrag-desktop-windows-x64.zip`
+              → 解压后双击 `lightrag-desktop.exe`
+            - **macOS 11+ (Intel + Apple Silicon)**：`lightrag-desktop-macos-x64.tar.gz`
+              → 解压后双击 `lightrag-desktop`
+            - **Linux (x86_64)**：`lightrag-desktop-linux-x64.tar.gz`
+              → 解压后 `./lightrag-desktop`
+
+            ### 体积
+            - 安装包 ~60 MB（onedir 模式；首次启动解压 Python 解释器约 2-3s）
+            - 内存占用：空闲 ~80 MB（含 pywebview + uvicorn + 浏览器）
+
+            ### 数据存储
+            用户数据存 `~/.lightrag-deploy/`（数据库 + 设置 + 专题），
+            升级时不丢。手动备份：直接 tar 这个目录。
+
+            ### 数据源
+            PC 版内置 SQLite 替代 Neo4j（教师单机场景够用），
+            向量检索用本地 LanceDB 替代 Qdrant。如果需要企业级图数据库能力，
+            请用 Docker 版的 v3.0：见 `docker-compose.yml`。
+
+            ### 前置要求
+            - **Windows**：Edge WebView2 Runtime（Win11 自带；Win10 1909+ 自动装）
+            - **macOS**：自带 WebKit
+            - **Linux**：需要安装 `libwebkit2gtk-4.1` + `libgtk-3`（见 PC-README.md）
+
+            ### 详细文档
+            - [PC-README.md](https://github.com/.../PC-README.md)
+            - [docs/08-pc-exe-edition.md](https://github.com/.../docs/08-pc-exe-edition.md)

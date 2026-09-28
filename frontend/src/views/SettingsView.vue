@@ -205,8 +205,10 @@ const llmOriginalKey = ref('');
 const embedOriginalKey = ref('');
 
 const form = reactive({
-  llm: { provider: 'openai', bindingHost: '', modelName: '', apiKey: '' },
-  embedding: { provider: 'openai', bindingHost: '', modelName: '', apiKey: '', dim: 1024 },
+  llm: { provider: 'openai', bindingHost: '', endpoint: '/v1/chat/completions',
+         protocol: 'openai', modelName: '', apiKey: '' },
+  embedding: { provider: 'openai', bindingHost: '', endpoint: '/v1/embeddings',
+               protocol: 'openai', modelName: '', apiKey: '', dim: 1024 },
 });
 const providerPreset = reactive({ llm: 'custom', embed: 'custom' });
 
@@ -305,17 +307,42 @@ const PRESETS = {
 
 function applyPreset(section) {
   const presetName = section === 'llm' ? providerPreset.llm : providerPreset.embed;
-  if (presetName === 'custom') return;
+  if (presetName === 'custom') return;  // 自定义不覆盖现有值
   const p = PRESETS[presetName];
   if (!p) return;
   if (section === 'llm') {
-    form.llm.bindingHost = p.bindingHost;
-    if (p.llmModel) form.llm.modelName = p.llmModel;
+    form.llm.bindingHost = p.llm.bindingHost;
+    form.llm.endpoint = p.llm.endpoint;
+    form.llm.protocol = p.protocol;
+    form.llm.provider = p.protocol;       // provider 与协议同步（V2 兼容字段）
+    if (p.llm.llmModel) form.llm.modelName = p.llm.llmModel;
   } else {
-    form.embedding.bindingHost = p.bindingHost;
-    if (p.embedModel) form.embedding.modelName = p.embedModel;
-    if (p.embedDim) form.embedding.dim = p.embedDim;
+    form.embedding.bindingHost = p.embed.bindingHost;
+    form.embedding.endpoint = p.embed.endpoint;
+    form.embedding.protocol = p.protocol;
+    form.embedding.provider = p.protocol;
+    if (p.embed.embedModel) form.embedding.modelName = p.embed.embedModel;
+    if (p.embed.embedDim) form.embedding.dim = p.embed.embedDim;
   }
+}
+
+/**
+ * matchPreset —— 拿 settings 后端，按当前 form 内容自动识别预设
+ *   匹配规则：baseURL + endpoint 两者都相等 → 命中预设；否则 "custom"
+ */
+function matchPreset(section) {
+  const sec = section === 'llm' ? form.llm : form.embedding;
+  const base = (sec.bindingHost || '').replace(/\/$/, '');
+  const ep = sec.endpoint || '';
+  for (const [key, p] of Object.entries(PRESETS)) {
+    if (key === 'custom') continue;
+    const preset = section === 'llm' ? p.llm : p.embed;
+    if (!preset || !preset.bindingHost) continue;
+    if (preset.bindingHost.replace(/\/$/, '') === base && preset.endpoint === ep) {
+      return key;
+    }
+  }
+  return 'custom';
 }
 
 function togglePlain(section) {
@@ -372,6 +399,9 @@ async function loadSettings() {
     status.value = st;
     if (s.llm) form.llm = { ...form.llm, ...s.llm };
     if (s.embedding) form.embedding = { ...form.embedding, ...s.embedding };
+    // 智能匹配：拿 settings 后端 matchPreset（按 baseURL + endpoint + model 自动选预设）
+    if (s.llm?.bindingHost) providerPreset.llm = matchPreset('llm');
+    if (s.embedding?.bindingHost) providerPreset.embed = matchPreset('embed');
     if (st.meta && st.meta.llmLastTestOk !== null && st.meta.llmLastTestOk !== undefined) {
       llmTested.value = true;
       llmOk.value = !!st.meta.llmLastTestOk;
@@ -391,16 +421,28 @@ async function save() {
   saving.value = true;
   try {
     const patch = {
-      llm: { provider: form.llm.provider, bindingHost: form.llm.bindingHost, modelName: form.llm.modelName },
-      embedding: { provider: form.embedding.provider, bindingHost: form.embedding.bindingHost,
-                   modelName: form.embedding.modelName, dim: form.embedding.dim },
+      llm: {
+        provider: form.llm.provider,           // 兼容字段
+        protocol: form.llm.protocol,
+        bindingHost: form.llm.bindingHost,
+        endpoint: form.llm.endpoint,
+        modelName: form.llm.modelName,
+      },
+      embedding: {
+        provider: form.embedding.provider,
+        protocol: form.embedding.protocol,
+        bindingHost: form.embedding.bindingHost,
+        endpoint: form.embedding.endpoint,
+        modelName: form.embedding.modelName,
+        dim: form.embedding.dim,
+      },
     };
     // apiKey 不为空且不是 ENC: 密文 → 当作新明文提交
     if (form.llm.apiKey && !form.llm.apiKey.startsWith('ENC:')) patch.llm.apiKey = form.llm.apiKey;
     if (form.embedding.apiKey && !form.embedding.apiKey.startsWith('ENC:')) patch.embedding.apiKey = form.embedding.apiKey;
     const r = await updateSettingsApi(patch);
-    form.llm = r.llm;
-    form.embedding = r.embedding;
+    form.llm = { ...form.llm, ...r.llm };
+    form.embedding = { ...form.embedding, ...r.embedding };
     ElMessage.success('已保存');
     const st = await getSettingsStatus();
     status.value = st;
@@ -419,10 +461,11 @@ async function testConn(section) {
     const isLlm = section === 'llm';
     if (isLlm) {
       if (form.llm.apiKey && !form.llm.apiKey.startsWith('ENC:')) {
-        await updateSettingsApi({ llm: { provider: form.llm.provider,
-                                          bindingHost: form.llm.bindingHost,
-                                          modelName: form.llm.modelName,
-                                          apiKey: form.llm.apiKey } });
+        await updateSettingsApi({ llm: {
+          provider: form.llm.provider, protocol: form.llm.protocol,
+          bindingHost: form.llm.bindingHost, endpoint: form.llm.endpoint,
+          modelName: form.llm.modelName, apiKey: form.llm.apiKey,
+        } });
         form.llm = (await getSettingsApi()).llm;
       }
       const r = await testLlmConn();
@@ -431,11 +474,12 @@ async function testConn(section) {
       ElMessage[r.ok ? 'success' : 'error'](llmTestResult.value);
     } else {
       if (form.embedding.apiKey && !form.embedding.apiKey.startsWith('ENC:')) {
-        await updateSettingsApi({ embedding: { provider: form.embedding.provider,
-                                                bindingHost: form.embedding.bindingHost,
-                                                modelName: form.embedding.modelName,
-                                                dim: form.embedding.dim,
-                                                apiKey: form.embedding.apiKey } });
+        await updateSettingsApi({ embedding: {
+          provider: form.embedding.provider, protocol: form.embedding.protocol,
+          bindingHost: form.embedding.bindingHost, endpoint: form.embedding.endpoint,
+          modelName: form.embedding.modelName, dim: form.embedding.dim,
+          apiKey: form.embedding.apiKey,
+        } });
         form.embedding = (await getSettingsApi()).embedding;
       }
       const r = await testEmbedConn();

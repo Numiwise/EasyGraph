@@ -1,8 +1,37 @@
-# LightRAG 教学知识图谱 · PC 单机版（用户友好）
+# LightRAG 教学知识图谱 · PC 版（两种形态）
 
 > 让非程序员的教师在 Windows / macOS / Linux PC 上"双击即用"，免去服务器部署。
 
 ---
+
+## ⭐ 形态 1：PC-EXE 绿色版（推荐，**不依赖 Docker / 不依赖 Python**）
+
+> 行业对标 Stirling-PDF：双击 .exe 自动用系统 WebView 打开界面，~60MB。
+> GitHub Release 下载：`lightrag-desktop-windows-x64.zip` / `macos-x64.tar.gz` / `linux-x64.tar.gz`
+
+| 系统 | 下载 | 启动 | 数据位置 |
+|---|---|---|---|
+| Windows 10/11 | `lightrag-desktop-windows-x64.zip` | 双击 `lightrag-desktop.exe` | `C:\Users\<你>\.lightrag-deploy\` |
+| macOS 11+ | `lightrag-desktop-macos-x64.tar.gz` | 双击 `lightrag-desktop` | `~/.lightrag-deploy/` |
+| Linux x64 | `lightrag-desktop-linux-x64.tar.gz` | `./lightrag-desktop` | `~/.lightrag-deploy/` |
+
+**前置条件（PC-EXE 版）：**
+- Windows 10 1909+ / Windows 11（自带 Edge WebView2 Runtime）
+- macOS 11+（自带 WebKit）
+- Linux：`sudo apt install libwebkit2gtk-4.1 libgtk-3`
+
+**目前状态（v3.0 P13）：**
+- ✅ 打包管线就绪（PyInstaller + pywebview，体积 ~60MB）
+- ✅ GitHub Actions 3 平台打包就绪
+- ⚠️ **需要 Neo4j + Qdrant**（v3.0 后端依赖）
+
+详细：[docs/08-pc-exe-edition.md](docs/08-pc-exe-edition.md) — 现状 + 路线图。
+
+---
+
+## ⭐ 形态 2：PC 单机版（Docker Desktop + 启动脚本）
+
+> 兼容性最好，但要求用户装 Docker Desktop。适合已经有 Docker 的教师。
 
 ## 一、PC 单机版 vs 服务器版
 
