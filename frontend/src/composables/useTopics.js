@@ -48,10 +48,17 @@ export async function listTopics(includeDeleted = false) {
  * 创建专题（教师新建）
  * @param {string} appTitle 专题名
  * @param {number} dimCount 维度数（1-64）
+ * @param {object} [opts] 可选扩展参数（v3.0 P15）
+ * @param {string} [opts.promptProfile='general_zh'] 抽取 Prompt Profile 标识
+ * @param {File}   [opts.promptProfileFile] 自定义 Profile 的 .yml 文件（仅 promptProfile='custom' 时使用）
  * @returns {Promise<{id, appTitle, wsIds, wsPorts, ...}>}
  */
-export async function createTopic(appTitle, dimCount) {
-  return _fetchJson('POST', '/api/topics', { appTitle, dimCount });
+export async function createTopic(appTitle, dimCount, opts = {}) {
+  const body = { appTitle, dimCount };
+  if (opts.promptProfile) body.promptProfile = opts.promptProfile;
+  // 注意：File 对象没法走 JSON 序列化给后端；自定义 yml 走单独的上传端点
+  // 这里只把标识传给后端；文件上传由 onBuild() / startBuild 流程单独处理
+  return _fetchJson('POST', '/api/topics', body);
 }
 
 

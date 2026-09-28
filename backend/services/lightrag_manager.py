@@ -133,8 +133,14 @@ def generate_build_script(
     ws_ids: list[str],
     ports: list[int],
     workspace_dirs: dict[str, str],
+    prompt_profile: str = 'general_zh',
 ) -> str:
     """生成完整的 build.sh 脚本（教师一键启动全部 LightRAG 实例）。
+
+    参数：
+        prompt_profile: v3.0 P15 — 抽取 Prompt Profile 文件名（不含扩展名）。
+                        写入每个 docker run 的 ENTITY_TYPE_PROMPT_FILE 环境变量。
+                        例 'general_zh' → 'general_zh.yml'。
 
     返回：
         str: bash 脚本内容
@@ -152,6 +158,7 @@ def generate_build_script(
         "echo '== LightRAG 实例启动脚本 =='",
         f"echo '专题: {topic_id}'",
         f"echo '实例数: {len(ws_ids)}'",
+        f"echo '抽取 Profile: {prompt_profile}.yml'",
         "",
         "# 确保 docker 网络存在（compose 已创建，这里兜底）",
         "docker network inspect lightrag-deploy_default >/dev/null 2>&1 || docker network create lightrag-deploy_default",
@@ -175,6 +182,7 @@ def generate_build_script(
             workspace=ws_id,
             host_rag=host_rag,
             host_inputs=host_inputs,
+            prompt_profile=prompt_profile,
         ))
         lines.append("")
 
@@ -192,6 +200,7 @@ def _build_run_command_inline(
     workspace: str,
     host_rag: str,
     host_inputs: str,
+    prompt_profile: str = 'general_zh',
 ) -> str:
     """单条 docker run 命令（紧凑无换行）。"""
     return (
@@ -232,6 +241,7 @@ def _build_run_command_inline(
         f'-e LIGHTRAG_DOC_STATUS_STORAGE="PGDocStatusStorage" '
         f'-e SUMMARY_LANGUAGE="Chinese" '
         f'-e ENTITY_EXTRACTION_USE_JSON="true" '
+        f'-e ENTITY_TYPE_PROMPT_FILE="{prompt_profile}.yml" '
         f'-e MAX_EXTRACTION_RECORDS="60" '
         f'-e MAX_EXTRACTION_ENTITIES="30" '
         f'{LIGHTRAG_IMAGE}'
@@ -241,7 +251,15 @@ def _build_run_command_inline(
 def write_build_script(topic_id: str, ws_ids: list[str], ports: list[int]) -> Path:
     """生成 build.sh 并写到 data/topics/<id>/build.sh。"""
     workspace_dirs = {ws: f"data/topics/{topic_id}" for ws in ws_ids}
-    script = generate_build_script(topic_id, ws_ids, ports, workspace_dirs)
+    # v3.0 P15：从 config/topics/<id>.json 读 promptProfile（如失败 fallback 到 general_zh）
+    try:
+        import json as _json
+        cfg_path = _PROJECT_ROOT / "config" / "topics" / f"{topic_id}.json"
+        cfg_json = _json.loads(cfg_path.read_text(encoding="utf-8"))
+        prompt_profile = (cfg_json.get("meta") or {}).get("promptProfile") or "general_zh"
+    except Exception:
+        prompt_profile = "general_zh"
+    script = generate_build_script(topic_id, ws_ids, ports, workspace_dirs, prompt_profile=prompt_profile)
     out_path = _PROJECT_ROOT / "data" / "topics" / topic_id / "build.sh"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(script, encoding="utf-8")

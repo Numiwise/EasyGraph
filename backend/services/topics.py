@@ -110,18 +110,29 @@ def _used_ports() -> set[int]:
 # ============================================================
 # CRUD 主体
 # ============================================================
-def create_topic(app_title: str, dim_count: int) -> dict:
+def create_topic(app_title: str, dim_count: int, *, prompt_profile: str = 'general_zh') -> dict:
     """创建新专题。
 
     参数：
         app_title: 专题名（教师填的，如"茶文化"）
         dim_count: 维度数（4/6/8/自定义 N）
+        prompt_profile: v3.0 P15 — 抽取 Prompt Profile 文件名（不含扩展名）。
+                        默认 'general_zh'；也支持 'lychee_culture'、'custom' 等。
+                        写入 TopicMeta.promptProfile 字段，build.sh 据此设置
+                        LightRAG 容器的 ENTITY_TYPE_PROMPT_FILE 环境变量。
 
     返回：
         dict：完整 TopicMeta 节点内容（含生成的 topicId + wsIds + ports）
     """
     if not (1 <= dim_count <= 64):
         raise ValueError(f"dim_count 必须在 1..64 之间，得到 {dim_count}")
+
+    # v3.0 P15：白名单 prompt_profile（防止前端误传任意文件名）
+    _ALLOWED_PROFILES = {'general_zh', 'lychee_culture', 'custom'}
+    if prompt_profile not in _ALLOWED_PROFILES:
+        raise ValueError(
+            f"prompt_profile '{prompt_profile}' 不在白名单 {_ALLOWED_PROFILES} 中"
+        )
 
     base_port, ports = _allocate_ports(dim_count, exclude=_used_ports())
 
@@ -143,6 +154,7 @@ def create_topic(app_title: str, dim_count: int) -> dict:
                 wsIds: $ws_ids,
                 wsPorts: $ports,
                 basePort: $bp,
+                promptProfile: $pp,
                 createdAt: datetime(),
                 updatedAt: datetime(),
                 deletedAt: null,
@@ -152,7 +164,8 @@ def create_topic(app_title: str, dim_count: int) -> dict:
             })
             RETURN n.id AS id, n.appTitle AS appTitle, n.status AS status,
                    n.dimCount AS dimCount, n.wsIds AS wsIds, n.wsPorts AS wsPorts,
-                   n.basePort AS basePort, n.createdAt AS createdAt
+                   n.basePort AS basePort, n.promptProfile AS promptProfile,
+                   n.createdAt AS createdAt
             """,
             id=topic_id,
             title=app_title,
@@ -160,6 +173,7 @@ def create_topic(app_title: str, dim_count: int) -> dict:
             ws_ids=ws_ids,
             ports=ports,
             bp=base_port,
+            pp=prompt_profile,
         ).single()
     meta = _sanitize(rec.data())
 
@@ -174,6 +188,7 @@ def create_topic(app_title: str, dim_count: int) -> dict:
                 "basePort": base_port,
                 "wsPorts": ports,
                 "status": "draft",
+                "promptProfile": prompt_profile,
             },
             storage=storage,
         )

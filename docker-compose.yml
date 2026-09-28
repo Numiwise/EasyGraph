@@ -296,10 +296,10 @@ services:
       # 存储后端切换：KV / DocStatus → PostgreSQL（替换默认 JSON 文件存储）
       LIGHTRAG_KV_STORAGE: "PGKVStorage"
       LIGHTRAG_DOC_STATUS_STORAGE: "PGDocStatusStorage"
-      # 妃子笑荔枝文化课程定制实体关系抽取（注入环境变量，不依赖 .env 加载时机）
+      # v3.0 默认：通用中文 Profile（18 类）。专题创建时可在 InitView 选择其他 Profile
       SUMMARY_LANGUAGE: "Chinese"
       ENTITY_EXTRACTION_USE_JSON: "true"
-      ENTITY_TYPE_PROMPT_FILE: "lychee_culture.yml"
+      ENTITY_TYPE_PROMPT_FILE: "general_zh.yml"
       MAX_EXTRACTION_RECORDS: "60"
       MAX_EXTRACTION_ENTITIES: "30"
       MAX_GLEANING: "2"
@@ -319,7 +319,6 @@ services:
     environment:
       <<: *lightrag-env
       WORKSPACE: "g01_people_literature"
-      ENTITY_TYPE_PROMPT_FILE: "lychee_g01_people.yml"
     extra_hosts: *lightrag-hosts
 
   # ------ 分图 2：地点与交通 ------
@@ -331,7 +330,6 @@ services:
     environment:
       <<: *lightrag-env
       WORKSPACE: "g02_places_routes"
-      ENTITY_TYPE_PROMPT_FILE: "lychee_g02_places.yml"
 
   # ------ 分图 3：荔枝品种 ------
   lightrag-g03:
@@ -342,7 +340,6 @@ services:
     environment:
       <<: *lightrag-env
       WORKSPACE: "g03_varieties"
-      ENTITY_TYPE_PROMPT_FILE: "lychee_g03_varieties.yml"
 
   # ------ 分图 4：历史与制度 ------
   lightrag-g04:
@@ -353,7 +350,6 @@ services:
     environment:
       <<: *lightrag-env
       WORKSPACE: "g04_history_institutions"
-      ENTITY_TYPE_PROMPT_FILE: "lychee_g04_history.yml"
 
   # ------ 分图 5：岭南文化与荔湾 ------
   lightrag-g05:
@@ -364,7 +360,6 @@ services:
     environment:
       <<: *lightrag-env
       WORKSPACE: "g05_lingnan_liwan"
-      ENTITY_TYPE_PROMPT_FILE: "lychee_g05_lingnan.yml"
 
   # ------ 分图 6：现代产业与科技 ------
   lightrag-g06:
@@ -375,7 +370,6 @@ services:
     environment:
       <<: *lightrag-env
       WORKSPACE: "g06_industry_tech"
-      ENTITY_TYPE_PROMPT_FILE: "lychee_g06_industry.yml"
 
 volumes:
   neo4j_data:

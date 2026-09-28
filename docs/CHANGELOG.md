@@ -54,6 +54,17 @@
 - **P14 纯 LLM 对话**：QueryView 顶部加 `🤖 纯 LLM` 开关，跳过 RAG 检索直接调 LLM。
   - 后端 `POST /api/llm/chat/stream`（OpenAI / Anthropic / Gemini 三种协议）
   - 多轮上下文维护在 `llmMessages`（不存 Neo4j ChatRecord，纯 LLM 不属于专题对话）
+- **P15 通用化中文抽取 Prompt**：
+  - v2.0 的 `lychee_culture.yml`（15 类荔枝专用）→ 迁 `data/prompts/entity_type/_archive_lychee/`
+    （归档但保留，作为"如何写强领域定制"的范例）
+  - 新建 `data/prompts/entity_type/general_zh.yml`：18 类中文通用（人物/人物群体/地点/交通线路/
+    组织机构/制度/朝代年号/历史事件/概念/方法/作品文献/生物/物产作物/人造物/文化符号/品牌商标/数据指标）。
+    覆盖人文/历史/教育/科技/产业等多领域；不预设任何具体主题。
+  - `.env.example` 与 `docker-compose.yml` 默认值改 `general_zh.yml`
+  - InitView 步骤 1 加"抽取 Profile"下拉（中文通用 / 妃子笑教学示例 / 自定义上传 .yml）
+  - 后端 `POST /api/topics` 加可选 `promptProfile` 字段（白名单校验），
+    写入 `TopicMeta.promptProfile` + `config/topics/<id>.json`，
+    build.sh 自动据此设置每个 LightRAG 容器的 `ENTITY_TYPE_PROMPT_FILE` 环境变量
 - **PC-EXE 路线（P13）撤销**：原本想用 PyInstaller + pywebview 打包 ~60MB 的绿色版，但发现
   PC-EXE 不含 Neo4j/Qdrant/Postgres，必须依赖 Docker，等于"换皮版 Docker"。决定删除该路线，
   回归纯 Docker Compose 部署。

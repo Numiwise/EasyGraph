@@ -42,6 +42,11 @@ class CreateTopicBody(BaseModel):
     """POST /api/topics 的请求体"""
     appTitle: str = Field(..., min_length=1, max_length=64, description="专题名（教师填的）")
     dimCount: int = Field(..., ge=1, le=64, description="维度数（4/6/8/自定义 N）")
+    # v3.0 P15：抽取 Prompt Profile
+    promptProfile: Optional[str] = Field(
+        'general_zh',
+        description="抽取 Prompt Profile 文件名（不含扩展名），例如 'general_zh' / 'lychee_culture' / 'custom'"
+    )
 
 
 # ============================================================
@@ -57,7 +62,11 @@ def list_topics_endpoint(include_deleted: bool = Query(False, description="是�
 def create_topic_endpoint(body: CreateTopicBody):
     """创建专题空壳：分配 topicId + 端口段 + 写 TopicMeta 节点。"""
     try:
-        meta = topics_svc.create_topic(body.appTitle, body.dimCount)
+        meta = topics_svc.create_topic(
+            body.appTitle,
+            body.dimCount,
+            promptProfile=body.promptProfile,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return meta

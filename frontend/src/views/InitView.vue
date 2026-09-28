@@ -98,6 +98,42 @@
             <span class="form-tip">维</span>
           </div>
         </el-form-item>
+        <!-- v3.0 P15：抽取 Prompt Profile 选择 -->
+        <el-form-item label="抽取 Profile" required>
+          <el-select v-model="basicForm.promptProfile" style="width: 100%;">
+            <el-option
+              v-for="opt in profileOptions"
+              :key="opt.value"
+              :value="opt.value"
+              :label="opt.label">
+              <div style="display: flex; flex-direction: column; gap: 2px;">
+                <span>{{ opt.label }}</span>
+                <span style="font-size: 12px; color: #888;">{{ opt.hint }}</span>
+              </div>
+            </el-option>
+          </el-select>
+          <div class="form-tip">
+            决定 LightRAG 如何从你的资料里识别实体（人物/地点/事件...）和关系。
+            大多数教师选「中文通用」即可；如果你是历史/中医/法律等特定领域且有自己的 schema，可上传自定义 .yml。
+          </div>
+        </el-form-item>
+        <!-- 自定义 Profile 上传（仅当选「自定义」时展开） -->
+        <el-form-item v-if="basicForm.promptProfile === 'custom'" label="上传 .yml">
+          <el-upload
+            :auto-upload="false"
+            :limit="1"
+            accept=".yml,.yaml"
+            :on-change="onProfileFileSelected"
+            :on-remove="onProfileFileRemoved">
+            <el-button>选择 .yml 文件</el-button>
+            <template #tip>
+              <div class="form-tip">
+                文件名必须是 <code>[a-zA-Z0-9_-]+.yml</code>（不含路径分隔符）。
+                文件将拷到 <code>data/topics/&lt;id&gt;/prompts/</code>，并在 build.sh 里被设为 ENTITY_TYPE_PROMPT_FILE。
+              </div>
+            </template>
+          </el-upload>
+        </el-form-item>
         <el-form-item>
           <el-button type="primary" :loading="creating" @click="onCreate">
             下一步：配置维度
@@ -301,7 +337,30 @@ const basicForm = reactive({
   appTitle: '',
   dimChoice: 6,
   dimCount: 6,
+  promptProfile: 'general_zh',  // v3.0 P15：抽取 Profile
+  promptProfileFile: null,      // 上传的 .yml File 对象（custom 时才有）
 });
+
+// v3.0 P15：可选 Prompt Profile 列表
+const profileOptions = [
+  { value: 'general_zh',         label: '中文通用（推荐）',         hint: '18 类中文实体（人物/机构/地点/事件/作品...），覆盖人文/历史/教育/科技/产业' },
+  { value: 'lychee_culture',     label: '妃子笑专题（教学示例）',    hint: '15 类荔枝文化专用 Schema；适合 v2.0 教学场景，新专题不建议' },
+  { value: 'custom',             label: '自定义（上传自己的 .yml）', hint: '历史/中医/法律/某专门领域，按你上传的 Schema 抽取' },
+];
+
+function onProfileFileSelected(file) {
+  // 校验文件名（不含路径分隔符）
+  if (!file || !file.name) return false;
+  if (!/^[a-zA-Z0-9_-]+\.ya?ml$/.test(file.name)) {
+    ElMessage.error('文件名不合法：必须是 [a-zA-Z0-9_-]+.yml 或 .yaml');
+    return false;
+  }
+  basicForm.promptProfileFile = file;
+  return true;
+}
+function onProfileFileRemoved() {
+  basicForm.promptProfileFile = null;
+}
 
 function onDimChoiceChange(v) {
   if (v === 'custom') {
@@ -322,9 +381,16 @@ async function onCreate() {
     ElMessage.warning('维度数必须在 1-64 之间');
     return;
   }
+  if (basicForm.promptProfile === 'custom' && !basicForm.promptProfileFile) {
+    ElMessage.warning('已选「自定义 Profile」，请选择一个 .yml 文件');
+    return;
+  }
   creating.value = true;
   try {
-    const meta = await createTopic(title, dc);
+    const meta = await createTopic(title, dc, {
+      promptProfile: basicForm.promptProfile,
+      promptProfileFile: basicForm.promptProfileFile,  // 后端可选用
+    });
     setCurrentTopicId(meta.id);
     router.replace({ path: `/init/${encodeURIComponent(meta.id)}/dims` });
   } catch (err) {
