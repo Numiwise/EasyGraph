@@ -51,43 +51,15 @@
           ChunkPanel —— 节点的原文片段列表（支持展开/折叠）
           （还有原生的 .descr / .attrs / .rels 区段）
       -->
-      <div id="side" v-show="side.visible">
-        <h3>{{ side.name }}</h3>
-        <span class="tag">{{ side.type }}</span>
-        <span class="tag" v-if="side.isCenter">展开中心</span>
-        <div class="hint">提示：点击图中任一节点，即按当前跳数直接展开其子图</div>
-
-        <!-- 描述（来自 Neo4j properties.description） -->
-        <div v-if="side.descr" class="descr">
-          <SectionHead title="描述" :open="descrOpen" @toggle="descrOpen = !descrOpen" />
-          <div v-show="descrOpen" class="descr-body">{{ side.descr }}</div>
-        </div>
-
-        <!-- 自定义属性表（Neo4j properties 中除保留键外的字段） -->
-        <div v-if="side.extraProps && side.extraProps.length" class="attrs">
-          <AttrTable
-            :rows="side.extraProps"
-            :open="attrsOpen"
-            @toggle="attrsOpen = !attrsOpen" />
-        </div>
-
-        <!--
-          ChunkPanel：节点的原文片段列表。
-          用 v-if/v-else 让"有/无段落"分两个分支，保证 watch 能正确触发。
-        -->
-        <ChunkPanel
-          v-if="side.segs && side.segs.length"
-          :src-ids="side.srcIds"
-          :file-paths="side.fps"
-          :ws="ws"
-          @open-original="openOriginalFile" />
-        <ChunkPanel
-          v-else
-          :src-ids="[]"
-          :file-paths="[]"
-          :ws="ws"
-          @open-original="openOriginalFile" />
-      </div>
+      <!-- v3 重构：节点详情侧栏抽到独立组件 NodeDetailPanel.vue -->
+      <NodeDetailPanel
+        :side="side"
+        :descr-open="descrOpen"
+        :attrs-open="attrsOpen"
+        :ws="ws"
+        @toggle-descr="descrOpen = !descrOpen"
+        @toggle-attrs="attrsOpen = !attrsOpen"
+        @open-original="openOriginalFile" />
     </div>
 
     <!-- 左下"实体类型图例"：可勾选筛选多类型 -->
@@ -138,6 +110,7 @@ import TypeLegend from '../components/TypeLegend.vue';
 import ChunkPanel from '../components/ChunkPanel.vue';
 import AttrTable from '../components/AttrTable.vue';
 import SectionHead from '../components/SectionHead.vue';
+import NodeDetailPanel from '../components/NodeDetailPanel.vue';
 
 // 把 DataSet 和 Network 装到 vis 对象上，便于下方统一加前缀
 const vis = { DataSet, Network };
