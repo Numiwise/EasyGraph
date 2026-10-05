@@ -1,0 +1,214 @@
+# ============================================================
+# v3 重构分支专用 compose（开发态） — 端口 +10000 偏移 + 外部卷复用 V2.3
+# ------------------------------------------------------------
+# 与原 docker-compose.yml 的差异：
+#   1) 项目名：v3-generalize（容器名带前缀，避免与 V2.3 冲突）
+#   2) 端口全部 +10000：
+#        - 前端 webviz  : 5006  → 10086
+#        - api-bridge   : 9630  → 10630
+#        - neo4j browser: 7474/7475 → 17474/17475
+#        - neo4j bolt   : 7687/7688 → 17687/17688
+#        - qdrant       : 6333/6334 → 16333/16334
+#        - postgres     : 5432  → 15432
+#        - pgadmin      : 5050  → 15050
+#        - lightrag     : 9621–9627 → 10621–10627
+#   3) 存储：neo4j / qdrant / postgres / pgadmin 的数据卷全部用 external
+#        指向 V2.3 已有的 easygraph_* 与 lightrag-deploy_* 卷，零复制
+#   4) V3 抽取的实体仍写入同一份 Neo4j（因为共用卷），但 lightrag-server
+#        实例本身不启动（V3 走"按专题动态启停"模型；动态实例用
+#        backend/services/lightrag_manager.py 通过 docker run 启动）
+#
+# 用法：
+#     docker compose -p v3-generalize -f docker-compose.v3-dev.yml up -d
+#     docker compose -p v3-generalize -f docker-compose.v3-dev.yml down
+# ============================================================
+
+name: v3-generalize
+
+services:
+  # ========== Neo4j 图数据库（写入库，复用 V2.3 卷） ==========
+  neo4j:
+    image: neo4j:5.26
+    container_name: v3-generalize-neo4j
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:17687:7687"   # Bolt 协议（V3 lightrag 写入此实例）
+      # 不暴露 Browser 7474 端口（避免与 V2.3 抢占；如需 neo4j browser 用 V2.3 的 7474）
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-LightRAG2026neo4j}
+      NEO4J_server_bolt_listen__address: ":7687"
+      NEO4J_server_memory_heap_initial__size: 256m
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 256m
+    volumes:
+      # 关键：external 指向 V2.3 的 neo4j_data 卷（零复制，复用抽取好的图）
+      - v3_neo4j_data:/data
+      - v3_neo4j_logs:/logs
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/7687'"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 40s
+
+  # ========== Neo4j 展示版（复用 V2.3 卷） ==========
+  neo4j-display:
+    image: neo4j:5.26
+    container_name: v3-generalize-neo4j-display
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:17688:7687"   # Bolt（V3 api-bridge 通过此端口读图）
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-LightRAG2026neo4j}
+      NEO4J_server_bolt_listen__address: ":7687"
+      NEO4J_server_memory_heap_initial__size: 256m
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 256m
+    volumes:
+      - v3_neo4j_display_data:/data
+      - v3_neo4j_display_logs:/logs
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/7687'"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 40s
+
+  # ========== Qdrant 向量库（复用 V2.3 卷） ==========
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: v3-generalize-qdrant
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:16333:6333"
+      - "127.0.0.1:16334:6334"
+    volumes:
+      - v3_qdrant_data:/qdrant/storage
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'cat < /dev/null > /dev/tcp/127.0.0.1/6333'"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 15s
+
+  # ========== PostgreSQL（KV / DocStatus） ==========
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: v3-generalize-postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:15432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lightrag}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-LightRAG2026pg}
+      POSTGRES_DB: ${POSTGRES_DATABASE:-lightrag}
+    volumes:
+      - v3_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lightrag} -d ${POSTGRES_DATABASE:-lightrag}"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 15s
+
+  # ========== pgAdmin ==========
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: v3-generalize-pgadmin
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:15050:80"
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@lightrag.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:-LightRAG2026admin}
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+    volumes:
+      - v3_pgadmin_data:/var/lib/pgadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ========== 后端 api-bridge ==========
+  api-bridge:
+    image: python:3.11-slim
+    container_name: v3-generalize-api-bridge
+    restart: unless-stopped
+    working_dir: /app
+    command: ["bash", "-c", "pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt && exec uvicorn backend.main:app --host 0.0.0.0 --port 9630 --proxy-headers"]
+    volumes:
+      - ./.env:/app/.env:ro
+      - ./backend:/app/backend:ro
+      - ./requirements.txt:/app/requirements.txt:ro
+    environment:
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
+      # V3 通过 17688 端口读展示库（与 V2.3 共享数据）
+      NEO4J_URI: "bolt://neo4j-display:7687"
+      NEO4J_USER: "neo4j"
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD:-LightRAG2026neo4j}"
+      BRIDGE_TOKEN: "${BRIDGE_TOKEN:-8a3f2c1b9e7d4a5f6c8b2e1d3a9f7c4b8e2d5a1f9c6b3e7d2a4f8c1b9e5d6a3f}"
+      QDRANT_URL: "http://qdrant:6333"
+      QDRANT_CHUNK_COLLECTION: "lightrag_vdb_chunks_baai_bge_m3_1024d"
+    ports:
+      - "127.0.0.1:10630:9630"
+    depends_on:
+      neo4j-display:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+
+  # ========== 前端 webviz（nginx + Vue dist） ==========
+  webviz:
+    image: nginx:alpine
+    container_name: v3-generalize-webviz
+    restart: unless-stopped
+    depends_on:
+      neo4j-display:
+        condition: service_started
+    ports:
+      - "10086:80"   # 前端入口：http://localhost:10086
+    environment:
+      LLM_BINDING_API_KEY: "${LLM_BINDING_API_KEY:-}"
+      BRIDGE_TOKEN: "${BRIDGE_TOKEN:-8a3f2c1b9e7d4a5f6c8b2e1d3a9f7c4b8e2d5a1f9c6b3e7d2a4f8c1b9e5d6a3f}"
+    volumes:
+      # 注意：先用 npm run build 生成 ./dist
+      - ./dist:/usr/share/nginx/html:ro
+      - ./data/inputs:/kb:ro
+      - ./nginx/nginx-main.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/nginx-webviz.conf:/etc/nginx/templates/webviz.conf.template:ro
+
+  # V3 默认不启动固定 lightrag 实例；改为由 backend/services/lightrag_manager.py
+  # 按专题动态生成容器（项目名：v3-generalize，端口基准 10621+）。
+  # 如需临时启动某个 V2 风格的固定实例，把下面取消注释并补全 environment 即可。
+
+# ========================================================================
+# 外部卷：全部复用 V2.3 已有的卷（零复制）
+#   v3_neo4j_data           → V2.3 (easygraph_neo4j_data，用户从腾讯云 clone)
+#   v3_neo4j_display_data   → V2.3 (easygraph_neo4j_display_data，用户从云端 clone)
+#   v3_qdrant_data          → V2.3 (easygraph_qdrant_data，用户从云端 clone)
+#   v3_postgres_data        → V2.3 (lightrag-deploy_postgres_data，本地旧卷)
+#   v3_pgadmin_data         → V2.3 (lightrag-deploy_pgadmin_data，本地旧卷)
+#   v3_neo4j_logs / v3_neo4j_display_logs → 本卷独立的 logs 子卷
+volumes:
+  v3_neo4j_data:
+    external: true
+    name: easygraph_neo4j_data
+  v3_neo4j_logs:
+    name: v3-generalize_neo4j_logs
+  v3_neo4j_display_data:
+    external: true
+    name: easygraph_neo4j_display_data
+  v3_neo4j_display_logs:
+    name: v3-generalize_neo4j_display_logs
+  v3_qdrant_data:
+    external: true
+    name: easygraph_qdrant_data
+  v3_postgres_data:
+    external: true
+    name: lightrag-deploy_postgres_data
+  v3_pgadmin_data:
+    external: true
+    name: lightrag-deploy_pgadmin_data
