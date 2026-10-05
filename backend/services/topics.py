@@ -62,23 +62,25 @@ def _slugify(text: str) -> str:
     return s or "topic"
 
 
-def _allocate_ports(dim_count: int, exclude: set[int] | None = None) -> tuple[int, list[int]]:
+def _allocate_ports(dim_count: int, exclude: set[int] | None = None,
+                    start_at: int = DEFAULT_BASE_PORT) -> tuple[int, list[int]]:
     """为新专题分配 N+1 个连续端口（master + N 个 sub）。
 
     参数：
         dim_count: 维度数 N（专题内维度数）
         exclude:   不允许占用的端口集合（v2.0 老实例的端口）
+        start_at:  起点端口（默认 DEFAULT_BASE_PORT=9621；测试可改成其它值）
 
     返回：
         (base_port, [master_port, sub1_port, ..., subN_port])
         其中 master_port = base_port, sub_i_port = base_port + i
 
-    实现：从 DEFAULT_BASE_PORT 开始往上找，连续 N+1 个都未被占用的段。
+    实现：从 start_at 开始往上找，连续 N+1 个都未被占用的段。
     """
     # 把 v2.0 老实例端口与用户传入的 exclude 合并
     used = set(exclude or set()) | V2_LEGACY_PORTS
     total = dim_count + 1  # master + N sub
-    base = DEFAULT_BASE_PORT
+    base = start_at
     while True:
         candidate = list(range(base, base + total))
         if all(p not in used for p in candidate):
@@ -108,40 +110,13 @@ def _used_ports() -> set[int]:
 
 
 # ============================================================
-# CRUD 主体
+# 私有：把 TopicMeta 写入 Neo4j（与目录写入拆开便于测试/重用）
 # ============================================================
-def create_topic(app_title: str, dim_count: int, *, prompt_profile: str = 'general_zh') -> dict:
-    """创建新专题。
-
-    参数：
-        app_title: 专题名（教师填的，如"茶文化"）
-        dim_count: 维度数（4/6/8/自定义 N）
-        prompt_profile: v3.0 P15 — 抽取 Prompt Profile 文件名（不含扩展名）。
-                        默认 'general_zh'；也支持 'lychee_culture'、'custom' 等。
-                        写入 TopicMeta.promptProfile 字段，build.sh 据此设置
-                        LightRAG 容器的 ENTITY_TYPE_PROMPT_FILE 环境变量。
-
-    返回：
-        dict：完整 TopicMeta 节点内容（含生成的 topicId + wsIds + ports）
-    """
-    if not (1 <= dim_count <= 64):
-        raise ValueError(f"dim_count 必须在 1..64 之间，得到 {dim_count}")
-
-    # v3.0 P15：白名单 prompt_profile（防止前端误传任意文件名）
-    _ALLOWED_PROFILES = {'general_zh', 'lychee_culture', 'custom'}
-    if prompt_profile not in _ALLOWED_PROFILES:
-        raise ValueError(
-            f"prompt_profile '{prompt_profile}' 不在白名单 {_ALLOWED_PROFILES} 中"
-        )
-
-    base_port, ports = _allocate_ports(dim_count, exclude=_used_ports())
-
-    ts = int(time.time())
-    topic_id = f"t_{ts}_{_slugify(app_title)}"
-
-    # wsIds 列表：第 0 个是 master，后 N 个是 sub
-    ws_ids = [f"{topic_id}_g{idx:02d}_master" if idx == 0 else f"{topic_id}_g{idx:02d}" for idx in range(dim_count + 1)]
-
+def _persist_topic_node(
+    topic_id: str, app_title: str, dim_count: int, ws_ids: list[str],
+    ports: list[int], base_port: int, prompt_profile: str,
+) -> dict:
+    """在 Neo4j 创建 TopicMeta 节点并返回其元数据。"""
     driver = get_driver()
     with driver.session() as session:
         rec = session.run(
@@ -175,9 +150,14 @@ def create_topic(app_title: str, dim_count: int, *, prompt_profile: str = 'gener
             bp=base_port,
             pp=prompt_profile,
         ).single()
-    meta = _sanitize(rec.data())
+    return _sanitize(rec.data())
 
-    # v3.0 P2：创建专题目录骨架 + 写配置文件（端口分配就立即落地）
+
+def _persist_topic_storage(
+    topic_id: str, app_title: str, dim_count: int, ws_ids: list[str],
+    base_port: int, ports: list[int], prompt_profile: str, meta: dict,
+) -> None:
+    """写专题目录骨架 + 配置文件（storage 失败也不抛 — 由调用方决定如何处置）。"""
     try:
         storage = storage_svc.create_topic_layout(topic_id, ws_ids)
         storage_svc.write_topic_config(
@@ -196,25 +176,91 @@ def create_topic(app_title: str, dim_count: int, *, prompt_profile: str = 'gener
         # 目录创建失败不阻塞专题创建（专题在 Neo4j 里已存在，可手动修复目录）
         meta["storageError"] = str(e)
 
+
+# ============================================================
+# CRUD 主体
+# ============================================================
+def create_topic(app_title: str, dim_count: int, *, prompt_profile: str = 'general_zh') -> dict:
+    """创建新专题。
+
+    参数：
+        app_title: 专题名（教师填的，如"茶文化"）
+        dim_count: 维度数（4/6/8/自定义 N）
+        prompt_profile: v3.0 P15 — 抽取 Prompt Profile 文件名（不含扩展名）。
+                        默认 'general_zh'；也支持 'lychee_culture'、'custom' 等。
+                        写入 TopicMeta.promptProfile 字段，build.sh 据此设置
+                        LightRAG 容器的 ENTITY_TYPE_PROMPT_FILE 环境变量。
+
+    返回：
+        dict：完整 TopicMeta 节点内容（含生成的 topicId + wsIds + ports）
+
+    流程：
+        1) 参数校验（dim_count + prompt_profile 白名单）
+        2) 端口分配（避开 V2_LEGACY_PORTS + 现有活跃专题端口）
+        3) topic_id 生成（t_<ts>_<slug>）+ wsIds 列表（master + N sub）
+        4) 写 Neo4j（_persist_topic_node）
+        5) 写存储（_persist_topic_directory，失败不阻塞）
+    """
+    if not (1 <= dim_count <= 64):
+        raise ValueError(f"dim_count 必须在 1..64 之间，得到 {dim_count}")
+
+    # v3.0 P15：白名单 prompt_profile（防止前端误传任意文件名）
+    _ALLOWED_PROFILES = {'general_zh', 'lychee_culture', 'custom'}
+    if prompt_profile not in _ALLOWED_PROFILES:
+        raise ValueError(
+            f"prompt_profile '{prompt_profile}' 不在白名单 {_ALLOWED_PROFILES} 中"
+        )
+
+    base_port, ports = _allocate_ports(dim_count, exclude=_used_ports())
+
+    ts = int(time.time())
+    topic_id = f"t_{ts}_{_slugify(app_title)}"
+
+    # wsIds 列表：第 0 个是 master，后 N 个是 sub
+    ws_ids = [f"{topic_id}_g{idx:02d}_master" if idx == 0 else f"{topic_id}_g{idx:02d}" for idx in range(dim_count + 1)]
+
+    # 4) 写 Neo4j TopicMeta 节点
+    meta = _persist_topic_node(
+        topic_id=topic_id,
+        app_title=app_title,
+        dim_count=dim_count,
+        ws_ids=ws_ids,
+        ports=ports,
+        base_port=base_port,
+        prompt_profile=prompt_profile,
+    )
+    # 5) 写目录骨架 + 配置 JSON（失败仅记录到 meta.storageError，不阻塞）
+    _persist_topic_storage(
+        topic_id=topic_id,
+        app_title=app_title,
+        dim_count=dim_count,
+        ws_ids=ws_ids,
+        base_port=base_port,
+        ports=ports,
+        prompt_profile=prompt_profile,
+        meta=meta,
+    )
     return meta
 
 
 def get_topic(topic_id: str) -> dict | None:
-    """查单个专题的元数据（含所有 DimMeta）。"""
+    """查单个专题的元数据（含所有 DimMeta）。
+
+    内部一次 session 内两次 Cypher（拿 TopicMeta + 拿 DimMeta 列表）。
+    两次而非一次 union 因为 DimMeta 字段多，union 反而可读性差 + 返回
+    多行会触发 driver 警告。
+    """
     driver = get_driver()
     with driver.session() as session:
         rec = session.run(
             """
             MATCH (t:TopicMeta {id: $id})
-            OPTIONAL MATCH (d:DimMeta {topicId: $id})
-            WITH t, collect(d) AS dims
             RETURN t.id AS id, t.appTitle AS appTitle, t.status AS status,
                    t.dimCount AS dimCount, t.wsIds AS wsIds, t.wsPorts AS wsPorts,
                    t.basePort AS basePort, t.createdAt AS createdAt,
                    t.updatedAt AS updatedAt, t.deletedAt AS deletedAt,
                    t.fileCount AS fileCount, t.entityCount AS entityCount,
-                   t.edgeCount AS edgeCount,
-                   [d IN dims | d.id] AS dimIds
+                   t.edgeCount AS edgeCount
             """,
             id=topic_id,
         ).single()
