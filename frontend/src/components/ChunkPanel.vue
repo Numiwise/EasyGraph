@@ -94,8 +94,8 @@
 
 // 从 vue 引入 reactive（让数组对象本身是响应式的）和 watch（监听数据变化）
 import { reactive, watch } from 'vue';
-// 从 composables/useLightragApi.js 引入 fetchChunk：按 chunkId+ws 取 Qdrant payload
-import { fetchChunk } from '../composables/useLightragApi.js';
+// 从 api/chunks.js 引入 fetchChunk：按 chunkId+ws 取 Qdrant payload
+import { fetchChunk } from '../api/chunks.js';
 
 /* defineProps：声明对外 props
  *   srcIds    —— chunk id 列表（数组，元素是字符串）

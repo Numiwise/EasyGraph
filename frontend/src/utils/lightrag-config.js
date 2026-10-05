@@ -2,7 +2,7 @@
  * utils/lightrag-config.js —— LightRAG 工作区 / 端口 / 分隔符 配置
  * ------------------------------------------------------------
  * 文件作用：
- *   集中放"配置常量"，composables/useLightragApi.js 会从这里
+ *   集中放"配置常量"，api/chat.js 会从这里
  *   import 这些常量来拼请求 URL。
  *   这样以后端口变了只需要改这一处，不用满项目替换。
  *
@@ -36,7 +36,7 @@ export const PORT_BY_WS = {
  * @param {string} ws workspace id（如 'g01_people_literature'）
  * @returns {number} 端口号；找不到时兜底返回 9621（总图谱端口，便于排查）
  *
- * 用法示例（来自 composables/useLightragApi.js）：
+ * 用法示例（来自 api/chat.js）：
  *   fetch('http://127.0.0.1:' + portOf(ws) + '/query', ...)
  *
  * 语法点（初学者）：

@@ -28,7 +28,7 @@
 import { ref, reactive, computed, onMounted } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { wsMeta } from '../composables/useNeo4j.js';
-import { kbUrl } from '../composables/useLightragApi.js';
+import { kbUrl } from '../api/origin.js';
 import { renderMarkdown } from '../utils/markdown.js';
 // 通用工作区徽标组件（与 GraphView / QueryView 顶部一致），避免手搓 .bbadge
 import WorkspaceBadge from '../components/WorkspaceBadge.vue';

@@ -126,8 +126,10 @@ import { DataSet, Network } from 'vis-network/standalone/esm/vis-network';
 
 // 从 composables/useNeo4j.js 引入 wsMeta / api（统一数据库访问，后端代理）
 import { wsMeta, api } from '../composables/useNeo4j.js';
-// 从 composables/useLightragApi.js 引入 fetchChunk / splitSep / openOriginal
-import { fetchChunk, splitSep, openOriginal } from '../composables/useLightragApi.js';
+// 从 api/chunks.js / utils/text.js / api/origin.js 引入 fetchChunk / splitSep / openOriginal
+import { fetchChunk } from '../api/chunks.js';
+import { splitSep } from '../utils/text.js';
+import { openOriginal } from '../api/origin.js';
 
 // 引入几个组件
 import WorkspaceBadge from '../components/WorkspaceBadge.vue';

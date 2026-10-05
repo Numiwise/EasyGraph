@@ -16,7 +16,7 @@
   涉及的概念（给初学者）：
     - Composition API：所有逻辑都在 <script setup> 里通过函数组织。
     - localStorage：浏览器原生的小型持久化存储（key/value 字符串）。
-    - 流式 NDJSON：composables/useLightragApi.js 的 streamRag() 已经处理了。
+    - 流式 NDJSON：api/chat.js 的 streamRag() 已经处理了。
     - AbortController / EventTarget：暂未使用，未来可以加"取消生成"。
     - 键盘事件修饰符：@keydown.enter.exact.prevent 这种是 Vue 3 的修饰符连写。
 -->
@@ -340,9 +340,10 @@ import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } 
 import { useRoute, useRouter } from 'vue-router';
 import { DataSet, Network } from 'vis-network/standalone/esm/vis-network';
 import { wsMeta, api } from '../composables/useNeo4j.js';
-import {
-  queryData, streamRag, streamLlm, fetchChunk, splitSep, openOriginal
-} from '../composables/useLightragApi.js';
+import { streamRag, queryData, streamLlm } from '../api/chat.js';
+import { fetchChunk } from '../api/chunks.js';
+import { splitSep } from '../utils/text.js';
+import { openOriginal } from '../api/origin.js';
 import { mdToHtml, waitingHtml, streamCaretHtml } from '../utils/markdown.js';
 
 // 引入子组件
