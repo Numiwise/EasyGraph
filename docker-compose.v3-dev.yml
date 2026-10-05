@@ -185,30 +185,35 @@ services:
   # 如需临时启动某个 V2 风格的固定实例，把下面取消注释并补全 environment 即可。
 
 # ========================================================================
-# 外部卷：全部复用 V2.3 已有的卷（零复制）
-#   v3_neo4j_data           → V2.3 (easygraph_neo4j_data，用户从腾讯云 clone)
-#   v3_neo4j_display_data   → V2.3 (easygraph_neo4j_display_data，用户从云端 clone)
-#   v3_qdrant_data          → V2.3 (easygraph_qdrant_data，用户从云端 clone)
-#   v3_postgres_data        → V2.3 (lightrag-deploy_postgres_data，本地旧卷)
-#   v3_pgadmin_data         → V2.3 (lightrag-deploy_pgadmin_data，本地旧卷)
-#   v3_neo4j_logs / v3_neo4j_display_logs → 本卷独立的 logs 子卷
+# V3 独立卷：从 V2.3 卷一次性复制的副本（约 3.3 GB 磁盘）
+#   v3_neo4j_data           ← easygraph_neo4j_data          (V2.3 写入库，云端 clone)
+#   v3_neo4j_display_data   ← easygraph_neo4j_display_data  (V2.3 展示库，云端 clone)
+#   v3_qdrant_data          ← lightrag-deploy_qdrant_data   (V2.3 qdrant，2 GB)
+#   v3_postgres_data        ← lightrag-deploy_postgres_data (V2.3 postgres)
+#   v3_pgadmin_data         ← lightrag-deploy_pgadmin_data  (V2.3 pgadmin 配置)
+#   v3_neo4j_logs / v3_neo4j_display_logs → V3 独立的 logs 子卷
+#
+# 注意：副本数据来自 V2.3 的快照（V2.3 仍在原卷跑，互不影响）。
+# 首次克隆方法（已执行）：
+#   docker volume create v3-generalize_neo4j_data ...
+#   docker run --rm -v easygraph_neo4j_data:/src:ro \
+#     -v v3-generalize_neo4j_data:/dst alpine:3.20 \
+#     sh -c 'cp -a /src/. /dst/'
+# （其他三个卷同上）
+#
+# 若要让 V3 重置回 V2.3 最新状态：PC-V3-STOP.bat + 重跑上面 4 条 cp 命令。
 volumes:
   v3_neo4j_data:
-    external: true
-    name: easygraph_neo4j_data
+    name: v3-generalize_neo4j_data
   v3_neo4j_logs:
     name: v3-generalize_neo4j_logs
   v3_neo4j_display_data:
-    external: true
-    name: easygraph_neo4j_display_data
+    name: v3-generalize_neo4j_display_data
   v3_neo4j_display_logs:
     name: v3-generalize_neo4j_display_logs
   v3_qdrant_data:
-    external: true
-    name: easygraph_qdrant_data
+    name: v3-generalize_qdrant_data
   v3_postgres_data:
-    external: true
-    name: lightrag-deploy_postgres_data
+    name: v3-generalize_postgres_data
   v3_pgadmin_data:
-    external: true
-    name: lightrag-deploy_pgadmin_data
+    name: v3-generalize_pgadmin_data
