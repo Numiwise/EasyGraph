@@ -64,68 +64,13 @@
 
     <div class="q-row">
 
-      <!-- 左侧抽屉：历史对话列表（默认收起为细长一条，点击汉堡按钮展开） -->
-      <aside class="hd-side" :class="{ open: showHistory }">
-        <div class="hd-toggle" @click="toggleHistory"
-          :title="showHistory ? '收起历史对话' : '展开历史对话'">
-          <span class="hd-burger"><i></i><i></i><i></i></span>
-          <span class="hd-toggle-label" v-if="!showHistory">会话</span>
-        </div>
-
-        <div class="hd-panel" v-show="showHistory">
-          <header class="hd-head">
-            <div class="hd-head-l">
-              <WorkspaceBadge :meta="currentMeta" size="small" />
-              <span class="hd-title">历史对话</span>
-            </div>
-            <div class="hd-head-r">
-              <el-button size="small" type="primary" @click="newChat()">+ 新建</el-button>
-            </div>
-          </header>
-
-          <div class="hd-search">
-            <el-input v-model="historyFilter" size="small" clearable placeholder="搜索对话…"></el-input>
-          </div>
-
-          <!-- 对话列表（v-show 仅控制整体可见性，filteredConvs 是按 historyFilter 过滤后的） -->
-          <div class="hd-list" @click="cancelRename">
-            <div v-if="filteredConvs.length === 0" class="hd-empty">
-              <div class="hd-empty-icon">📭</div>
-              <div v-if="historyFilter">没有匹配「{{ historyFilter }}」的对话</div>
-              <div v-else>暂无历史对话<br><span class="hd-empty-tip">点右上角「+ 新建」开始一段新对话</span></div>
-            </div>
-            <div v-for="c in filteredConvs" :key="c.id" class="hd-item"
-              :class="{ active: c.id === currentConvId }" @click.stop="loadConv(c.id)">
-              <div class="hd-item-main">
-                <div v-if="renamingId === c.id" class="hd-rename-input">
-                  <!-- 用 el-input 实现真输入（之前 div 不能键入） -->
-                  <el-input v-model="renamingTitle" size="small" placeholder="新标题"
-                    :ref="(el) => el && renameRefs.set(c.id, el)"
-                    @keydown.enter="commitRename()"
-                    @keydown.esc="cancelRename()"
-                    @blur="commitRename()"></el-input>
-                </div>
-                <div v-else class="hd-item-title" :title="c.title"
-                  @dblclick.stop="startRename(c.id)">{{ c.title }}</div>
-                <div class="hd-item-meta">
-                  <span class="hd-time">{{ fmtTime(c.updatedAt) }}</span>
-                  <span class="hd-sep">·</span>
-                  <span class="hd-msg">{{ c.msgCount }} 条消息</span>
-                </div>
-              </div>
-              <div class="hd-item-actions" @click.stop>
-                <!-- Element Plus text 按钮：圆角无背景，hover 加浅色底；与卡片风格融合 -->
-                <el-button link size="small" class="hd-act-btn"
-                  @click.stop="startRename(c.id)" title="重命名">✎</el-button>
-                <el-button link size="small" class="hd-act-btn hd-act-del"
-                  @click.stop="deleteConv(c.id)" title="删除">🗑</el-button>
-              </div>
-            </div>
-          </div>
-
-          <footer class="hd-foot">双击标题可重命名 · 保存在浏览器本地</footer>
-        </div>
-      </aside>
+      <!-- 左侧抽屉：v3 重构后由独立 HistoryDrawer 组件渲染 -->
+      <HistoryDrawer
+        v-bind="conv"
+        :current-meta="currentMeta"
+        @new-chat="onNewChat"
+        @load-conv="onLoadConv"
+        @delete-conv="conv.deleteConv" />
 
       <div class="q-body">
 
@@ -345,6 +290,7 @@ import { fetchChunk } from '../api/chunks.js';
 import { splitSep } from '../utils/text.js';
 import { openOriginal } from '../api/origin.js';
 import { mdToHtml, waitingHtml, streamCaretHtml } from '../utils/markdown.js';
+import { useConversations } from '../composables/useConversations.js';
 
 // 引入子组件
 import WorkspaceBadge from '../components/WorkspaceBadge.vue';
@@ -355,6 +301,7 @@ import CiteHoverBubble from '../components/CiteHoverBubble.vue';
 import AttrTable from '../components/AttrTable.vue';
 import SectionHead from '../components/SectionHead.vue';
 import ProgressSteps from '../components/ProgressSteps.vue';
+import HistoryDrawer from '../components/HistoryDrawer.vue';
 
 const vis = { DataSet, Network };
 
@@ -482,12 +429,29 @@ const hover = reactive({ visible: false, ref: '', x: 0, y: 0, title: '', content
 const showProgress = ref(false);
 
 // 会话存档
-const conversations = ref([]);     // 左侧列表
-const currentConvId = ref(null);   // 当前会话的 id
-const showHistory = ref(false);    // 历史面板展开
-const historyFilter = ref('');     // 搜索对话的输入
-const renamingId = ref(null);      // 正在重命名的对话 id
-const renamingTitle = ref('');     // 重命名输入
+// 历史对话：v3 重构后由 useConversations composable 提供（HistoryDrawer.vue 用 v-bind="conv"）
+//   下面把 composable 返回的状态 + 操作**转发**为独立 ref/方法，
+//   以便本文件其他位置继续用老的 `conversations` / `currentConvId` / `showHistory` /
+//   `historyFilter` / `renamingId` / `renamingTitle` / `filteredConvs` / `newChat` /
+//   `loadConv` / `deleteConv` / `startRename` / `commitRename` / `cancelRename` /
+//   `toggleHistory` / `closeHistory` / `fmtTime` 等名称引用，而无需逐处替换。
+//   这样 saveCurrentConv / restoreChat 等 ChatRecord 同步代码保持兼容，
+//   后面逐步迁干净再拆掉转发层。
+const conv = useConversations(ws);
+const {
+  conversations, currentConvId, showHistory, historyFilter,
+  renamingId, renamingTitle, filteredConvs,
+  // QueryView 内部同名函数更"全"（带 ChatRecord 同步、focus input 等），
+  // 这里不解构以免重复声明；alias 在下面按需调用 composable 行为。
+} = conv;
+// composable 的方法（仅供 QueryView 内部函数调用 composable 行为时使用）
+const convNewChat      = conv.newChat;
+const convStartRename  = conv.startRename;
+const convCommitRename = conv.commitRename;
+const convCancelRename = conv.cancelRename;
+const convDeleteConv   = conv.deleteConv;
+const convLoadConv     = conv.loadConv;
+const convAutoTitle    = conv.autoTitle;
 
 // vis-network 实例
 let net = null;
@@ -511,16 +475,7 @@ const textareaRef2 = ref(null);
 const currentMeta = computed(() => wsMeta(ws.value));
 // 推荐问题按 workspace 切换
 const presets = computed(() => presetsByWs[ws.value] || presetsByWs.g00_master_all);
-// 按搜索词过滤历史对话
-const filteredConvs = computed(() => {
-  const arr = conversations.value || [];
-  const kw = (historyFilter.value || '').trim().toLowerCase();
-  if (!kw) return arr;
-  return arr.filter(c =>
-    (c.title && String(c.title).toLowerCase().includes(kw)) ||
-    (c.lastUserText && String(c.lastUserText).toLowerCase().includes(kw))
-  );
-});
+// filteredConvs / historyFilter 由 useConversations 暴露（见上方 const conv 解构）
 
 /* ============================================================
  * 工具方法
