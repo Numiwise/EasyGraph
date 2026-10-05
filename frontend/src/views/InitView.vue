@@ -24,37 +24,14 @@
       <el-button size="small" @click="goHome">‹ 返回首页</el-button>
     </div>
 
-    <!-- ====== 回收站模式（v3.0）====== -->
-    <div v-if="isTrashMode" class="step-card">
-      <h2>回收站（30 天内的软删除专题）</h2>
-      <p class="hint">
-        软删除的专题会在这里保留 30 天，过期后将由清理任务彻底删除。
-        点击"恢复"可让专题重新出现在首页。
-      </p>
-      <el-button size="small" type="primary" :loading="trashLoading" @click="loadTrash">刷新</el-button>
-      <div v-if="trashList.length === 0 && !trashLoading" class="empty-trash">
-        🎉 回收站是空的
-      </div>
-      <el-table v-else :data="trashList" stripe style="margin-top: 16px;">
-        <el-table-column prop="appTitle" label="专题名" min-width="180" />
-        <el-table-column label="状态" width="100">
-          <template #default="{ row }">
-            <el-tag type="info" size="small">已删除</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="dimCount" label="维度" width="80" />
-        <el-table-column prop="createdAt" label="创建时间" width="220">
-          <template #default="{ row }">
-            <span style="font-family: monospace;">{{ formatDate(row.createdAt) }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="操作" width="180" fixed="right">
-          <template #default="{ row }">
-            <el-button size="small" type="primary" @click="restoreTopic(row)">恢复</el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-    </div>
+    <!-- ====== 回收站模式（v3 重构后由独立 InitTrashList 组件渲染）====== -->
+    <InitTrashList
+      v-if="isTrashMode"
+      :trash-list="trashList"
+      :trash-loading="trashLoading"
+      :format-date="formatDate"
+      @refresh="loadTrash"
+      @restore="restoreTopic" />
 
     <!-- ====== 向导模式（默认） ====== -->
     <template v-else>
@@ -277,6 +254,9 @@ import {
   listTopics,
   restoreTopicRemote,
 } from '../composables/useTopics.js';
+
+// 引入子组件（v3 重构：InitTrashList 是从 InitView 抽出的"回收站列表"组件）
+import InitTrashList from '../components/InitTrashList.vue';
 
 const route = useRoute();
 const router = useRouter();
