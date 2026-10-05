@@ -26,25 +26,12 @@
       <el-button size="small" type="primary" @click="showUploadDialog">📤 追加文件</el-button>
     </div>
 
-    <!-- 概览卡片 -->
-    <div class="overview">
-      <div class="overview-card">
-        <div class="ov-num">{{ topicMeta?.dimCount || 0 }}</div>
-        <div class="ov-lbl">维度数</div>
-      </div>
-      <div class="overview-card">
-        <div class="ov-num">{{ totalFiles }}</div>
-        <div class="ov-lbl">已上传文件</div>
-      </div>
-      <div class="overview-card">
-        <div class="ov-num">{{ topicMeta?.wsIds?.length || 0 }}</div>
-        <div class="ov-lbl">工作区</div>
-      </div>
-      <div class="overview-card">
-        <div class="ov-num">{{ topicMeta?.entityCount || 0 }}</div>
-        <div class="ov-lbl">实体</div>
-      </div>
-    </div>
+    <!-- v3 重构：概览卡片抽到独立组件 TopicOverviewCards.vue -->
+    <TopicOverviewCards
+      :dim-count="topicMeta?.dimCount || 0"
+      :total-files="totalFiles"
+      :ws-count="topicMeta?.wsIds?.length || 0"
+      :entity-count="topicMeta?.entityCount || 0" />
 
     <!-- 文件列表（按 ws 分组，可切换 Tab） -->
     <div class="files-section">
@@ -163,6 +150,9 @@ import {
   getTopic, listTopicFiles, listReuseCandidates,
   uploadDimFiles,
 } from '../composables/useTopics.js';
+
+// 引入子组件（v3 重构：TopicOverviewCards 是从 TopicView 抽出的概览卡片）
+import TopicOverviewCards from '../components/TopicOverviewCards.vue';
 
 const route = useRoute();
 const router = useRouter();
