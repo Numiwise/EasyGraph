@@ -52,6 +52,85 @@ def _parse_types(types: str) -> List[str]:
     return [t.strip() for t in types.split(",") if t.strip()]
 
 
+def _edge_record(rec) -> dict:
+    """把 Cypher 返回的一行关系记录，转换为统一的边 dict。
+
+    返回：{ s, t, ds, kws, srcs, fps }，其中 ds/kws/srcs/fps 是 list（一条边一个描述）。
+    重复 rid 由调用方去重（边合并在 search_graph/expand_graph 里）。
+    """
+    return {
+        "s": _to_int(rec["s"]),
+        "t": _to_int(rec["t"]),
+        "ds": [rec["d"] or ""],
+        "kws": [rec["kw"] or ""],
+        "srcs": [rec["src"] or ""],
+        "fps": [rec["fp"] or ""],
+    }
+
+
+def _bfs_edges_within(s, seen: set[int], edge_map: dict) -> None:
+    """取 seen 集合内节点之间所有边（去重后并入 edge_map）。"""
+    res = s.run(
+        "MATCH (a)-[r]->(b) WHERE id(a) IN $seen AND id(b) IN $seen "
+        "RETURN id(r) AS rid, id(a) AS s, id(b) AS t, "
+        "coalesce(r.description, type(r)) AS d, "
+        "coalesce(r.keywords,'') AS kw, "
+        "coalesce(r.source_id,'') AS src, "
+        "coalesce(r.file_path,'') AS fp",
+        seen=list(seen),
+    )
+    for rec in res:
+        rid = _to_int(rec["rid"])
+        if rid not in edge_map:
+            edge_map[rid] = _edge_record(rec)
+
+
+def _bfs_expand(s, ws: str, centers: list[dict], hops: int, cap: int,
+               type_fs: list[str]):
+    """以 centers 为起点 BFS k 跳，返回 (node_map, edge_map)。
+
+    centers:  中心节点 list（每个元素至少有 id 字段）
+    hops:     跳数（1 表示只走 1 圈邻居）
+    cap:      总节点上限（含中心）
+    type_fs:  邻居类型白名单（空=不过滤）
+
+    算法与旧 GraphView / expandFromNode / radialFetch 完全一致：
+      - 每圈：扩 frontier → 合并 seen → 取已见内全部边
+      - 节点数达到 cap 即停止
+    """
+    node_map: dict[int, dict] = {n["id"]: n for n in centers}
+    seen: set[int] = set(node_map.keys())
+    edge_map: dict[int, dict] = {}
+    frontier: list[int] = list(node_map.keys())
+
+    for _ in range(1, hops + 1):
+        if not frontier or len(seen) >= cap:
+            break
+        # 1) 找 frontier 的新邻居
+        new_ids: list[int] = []
+        res = s.run(
+            "MATCH (a)-[r]-(b:`" + ws + "`) "
+            "WHERE id(a) IN $frontier AND NOT id(b) IN $seen "
+            "AND ($typeFs = [] OR coalesce(b.entity_type,'其他') IN $typeFs) "
+            "RETURN DISTINCT id(b) AS id, b.entity_id AS name, "
+            "coalesce(b.entity_type,'其他') AS type, "
+            "b.description AS descr, coalesce(b.source_id,'') AS src, "
+            "coalesce(b.file_path,'') AS fp, properties(b) AS props",
+            frontier=list(frontier), seen=list(seen), typeFs=type_fs,
+        )
+        for rec in res:
+            nid = _to_int(rec["id"])
+            if nid not in node_map:
+                node_map[nid] = node_record(rec)
+                new_ids.append(nid)
+        seen.update(new_ids)
+        # 2) 拉取已见内全部边（跨中心 ↔ 邻居 ↔ 邻居）
+        if new_ids:
+            _bfs_edges_within(s, seen, edge_map)
+        frontier = new_ids
+    return node_map, edge_map
+
+
 def counts_all():
     """统计每个工作区的节点数与关系数（首页三连数字）。
 
@@ -164,23 +243,19 @@ def search_graph(ws: str, kw: str = "", hops: int = 1, cap: int = 300,
 
     逻辑与旧版 GraphView.radialFetch 一致：
       1) 中心按名称子串匹配，取名称最短的 3 个（不受类型筛选）
-      2) 从中心 BFS 一圈一圈扩张，每圈查询「frontier 的邻居且 NOT IN seen」，
-         邻居节点吃类型筛选（types 白名单）
-      3) 每圈后把「已见集合内」的关系也查回来
+      2) 从中心 BFS 一圈一圈扩张（BFS 委托给 _bfs_expand）
     总节点数不超过 cap（前端节点上限）。
     """
     type_fs = _parse_types(types)
     with get_driver().session() as s:
-        # 1) 找中心节点
+        # 1) 找中心节点（策略：精确 → 长度优先子串）
         #   匹配策略（按优先级）：
         #   a) 精确匹配：n.entity_id = $kw（用户输入完整名字）
-        #   b) 长度优先子串：CONTAINS 但按实体名长度升序排（"杨贵妃" 优先于 "杨贵妃荔枝园"）
-        #   c) 普通子串：CONTAINS（兜底，匹配任何含 kw 的实体，但只取前 3 个最短的）
+        #   b) 长度优先子串：CONTAINS 但按实体名长度升序排
+        #     （"杨贵妃" 优先于 "杨贵妃荔枝园"）
         # 这样搜"杨贵妃"不会拉"贵妃笑""杨贵妃荔枝园"等所有变体。
-        centers = []
-        # a) 精确匹配
         r_exact = s.run(
-            f"MATCH (n:`{ws}`) WHERE n.entity_id = $kw "
+            "MATCH (n:`" + ws + "`) WHERE n.entity_id = $kw "
             "RETURN id(n) AS id, n.entity_id AS name, "
             "coalesce(n.entity_type,'其他') AS type, "
             "n.description AS descr, coalesce(n.source_id,'') AS src, "
@@ -190,9 +265,8 @@ def search_graph(ws: str, kw: str = "", hops: int = 1, cap: int = 300,
         )
         centers = [node_record(r) for r in r_exact]
         if not centers:
-            # b/c) 子串匹配，按 name 长度升序（最短的=最精确）
             r0 = s.run(
-                f"MATCH (n:`{ws}`) WHERE n.entity_id CONTAINS $kw "
+                "MATCH (n:`" + ws + "`) WHERE n.entity_id CONTAINS $kw "
                 "RETURN id(n) AS id, n.entity_id AS name, "
                 "coalesce(n.entity_type,'其他') AS type, "
                 "n.description AS descr, coalesce(n.source_id,'') AS src, "
@@ -204,58 +278,8 @@ def search_graph(ws: str, kw: str = "", hops: int = 1, cap: int = 300,
         if not centers:
             return {"nodes": [], "edges": [], "centerIds": []}
 
-        node_map = {n["id"]: n for n in centers}
-        seen = set(n["id"] for n in centers)
-        edge_map = {}
-        frontier = [n["id"] for n in centers]
-
-        # 2) BFS 扩张
-        for _ in range(1, hops + 1):
-            if not frontier or len(seen) >= cap:
-                break
-            cap_left = max(cap - len(seen), 1)
-            r1 = s.run(
-                f"MATCH (a)-[r]-(b:`{ws}`) "
-                "WHERE id(a) IN $frontier AND NOT id(b) IN $seen "
-                "AND ($typeFs = [] OR coalesce(b.entity_type,'其他') IN $typeFs) "
-                "RETURN DISTINCT id(b) AS id, b.entity_id AS name, "
-                "coalesce(b.entity_type,'其他') AS type, "
-                "b.description AS descr, coalesce(b.source_id,'') AS src, "
-                "coalesce(b.file_path,'') AS fp, properties(b) AS props "
-                "LIMIT $cap",
-                frontier=list(frontier), seen=list(seen), typeFs=type_fs,
-                cap=cap_left,
-            )
-            new_ids = []
-            for rec in r1:
-                nid = _to_int(rec["id"])
-                if nid not in node_map:
-                    node_map[nid] = node_record(rec)
-                    new_ids.append(nid)
-            seen.update(new_ids)
-            # 3) 取「已见节点之间」的关系
-            if new_ids:
-                r2 = s.run(
-                    "MATCH (a)-[r]->(b) WHERE id(a) IN $seen AND id(b) IN $seen "
-                    "RETURN id(r) AS rid, id(a) AS s, id(b) AS t, "
-                    "coalesce(r.description, type(r)) AS d, "
-                    "coalesce(r.keywords,'') AS kw, "
-                    "coalesce(r.source_id,'') AS src, "
-                    "coalesce(r.file_path,'') AS fp",
-                    seen=list(seen),
-                )
-                for rec in r2:
-                    rid = _to_int(rec["rid"])
-                    if rid not in edge_map:
-                        edge_map[rid] = {
-                            "s": _to_int(rec["s"]),
-                            "t": _to_int(rec["t"]),
-                            "ds": [rec["d"] or ""],
-                            "kws": [rec["kw"] or ""],
-                            "srcs": [rec["src"] or ""],
-                            "fps": [rec["fp"] or ""],
-                        }
-            frontier = new_ids
+        # 2) BFS 扩张（委托给共享的 _bfs_expand）
+        node_map, edge_map = _bfs_expand(s, ws, centers, hops, cap, type_fs)
 
         return {
             "nodes": list(node_map.values()),
@@ -269,14 +293,12 @@ def expand_graph(ws: str, node_id: int, hops: int = 1, types: str = ""):
 
     逻辑与旧版 GraphView.expandFromNode 一致：
       1) 先取出中心节点的全部信息
-      2) 从中心 BFS 向外扩 k 跳（每圈查 frontier 邻居 NOT IN seen，邻居吃类型筛选）
-      3) 每圈后取「已见节点之间」的关系
+      2) 从中心 BFS 向外扩 k 跳（BFS 委托给 _bfs_expand，cap=10**9）
     """
     type_fs = _parse_types(types)
     with get_driver().session() as s:
-        # 取中心节点
         rc = s.run(
-            f"MATCH (n:`{ws}`) WHERE id(n)=$id "
+            "MATCH (n:`" + ws + "`) WHERE id(n)=$id "
             "RETURN id(n) AS id, n.entity_id AS name, "
             "coalesce(n.entity_type,'其他') AS type, "
             "n.description AS descr, coalesce(n.source_id,'') AS src, "
@@ -286,60 +308,15 @@ def expand_graph(ws: str, node_id: int, hops: int = 1, types: str = ""):
         recs = [r for r in rc]
         if not recs:
             return {"nodes": [], "edges": [], "centerIds": []}
-        center = node_record(recs[0])
-        node_map = {center["id"]: center}
-        seen = {center["id"]}
-        edge_map = {}
-        frontier = [center["id"]]
-
-        # BFS 扩张
-        for _ in range(1, hops + 1):
-            if not frontier:
-                break
-            r1 = s.run(
-                "MATCH (a)-[r]-(b) WHERE id(a) IN $frontier AND NOT id(b) IN $seen "
-                "AND ($typeFs = [] OR coalesce(b.entity_type,'其他') IN $typeFs) "
-                "RETURN DISTINCT id(b) AS id, b.entity_id AS name, "
-                "coalesce(b.entity_type,'其他') AS type, "
-                "b.description AS descr, coalesce(b.source_id,'') AS src, "
-                "coalesce(b.file_path,'') AS fp, properties(b) AS props",
-                frontier=list(frontier), seen=list(seen), typeFs=type_fs,
-            )
-            new_ids = []
-            for rec in r1:
-                nid = _to_int(rec["id"])
-                if nid not in node_map:
-                    node_map[nid] = node_record(rec)
-                    new_ids.append(nid)
-            seen.update(new_ids)
-            if new_ids:
-                r2 = s.run(
-                    "MATCH (a)-[r]->(b) WHERE id(a) IN $seen AND id(b) IN $seen "
-                    "RETURN id(r) AS rid, id(a) AS s, id(b) AS t, "
-                    "coalesce(r.description, type(r)) AS d, "
-                    "coalesce(r.keywords,'') AS kw, "
-                    "coalesce(r.source_id,'') AS src, "
-                    "coalesce(r.file_path,'') AS fp",
-                    seen=list(seen),
-                )
-                for rec in r2:
-                    rid = _to_int(rec["rid"])
-                    if rid not in edge_map:
-                        edge_map[rid] = {
-                            "s": _to_int(rec["s"]),
-                            "t": _to_int(rec["t"]),
-                            "ds": [rec["d"] or ""],
-                            "kws": [rec["kw"] or ""],
-                            "srcs": [rec["src"] or ""],
-                            "fps": [rec["fp"] or ""],
-                        }
-            frontier = new_ids
+        centers = [node_record(recs[0])]
+        node_map, edge_map = _bfs_expand(s, ws, centers, hops, 10**9, type_fs)
 
         return {
             "nodes": list(node_map.values()),
             "edges": list(edge_map.values()),
-            "centerIds": [center["id"]],
+            "centerIds": [centers[0]["id"]],
         }
+
 
 
 def node_props(ws: str, name: str):
