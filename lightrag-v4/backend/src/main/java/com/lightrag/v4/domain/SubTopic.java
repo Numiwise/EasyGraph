@@ -1,26 +1,53 @@
 package com.lightrag.v4.domain;
 
-import lombok.AllArgsConstructor;
+import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
+import com.baomidou.mybatisplus.annotation.TableId;
+import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import lombok.AllArgsConstructor;
 
 import java.time.Instant;
 
 /**
- * SubTopic 领域对象（v1.0 内存版）。
+ * SubTopic 持久化实体。
  */
 @Data
 @NoArgsConstructor
 @AllArgsConstructor
+@TableName("sub_topic")
 public class SubTopic {
+
+    @TableId(type = IdType.ASSIGN_UUID)
     private String id;
+
+    @TableField("topic_id")
     private String topicId;
+
     private String name;
     private String description;
+
+    @TableField("order_idx")
     private int orderIdx;
-    private String lightragInstanceId;   // 'g01_<topic_id>'
+
+    @TableField("lightrag_instance_id")
+    private String lightragInstanceId;
+
+    @TableField("neo4j_label")
     private String neo4jLabel;
-    private String status;               // pending / extracting / ready / failed
+
+    private String status;
+
+    @TableField("prompt_profile")
     private String promptProfile;
+
+    @TableField("finalized_at")
     private Instant finalizedAt;
+
+    @TableField("created_at")
+    private Instant createdAt;
+
+    @TableField("updated_at")
+    private Instant updatedAt;
 }

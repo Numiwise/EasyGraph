@@ -1,31 +1,46 @@
 package com.lightrag.v4.service.topic;
 
+import com.lightrag.v4.client.LlmClient;
 import com.lightrag.v4.domain.SubTopic;
 import com.lightrag.v4.domain.Topic;
+import com.lightrag.v4.repository.mapper.SubTopicMapper;
+import com.lightrag.v4.repository.mapper.TopicMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
 
 /**
- * TopicService（v1.0 内存版 — 演示用，正式版替换为 MyBatis-Plus + MySQL）。
+ * TopicService（v1.2 持久化 + 真 LLM autoSplit）。
  *
- * 职责：
- *   1) 创建 topic（默认 llm_auto 路径）
- *   2) 自动生成 sub_topics（stub：模拟 LLM 输出，实际版接 langchain4j）
- *   3) finalize 子主题（锁定 final_at）
- *   4) 列表 / 详情 / 软删除
+ * - Topic / SubTopic 写 H2（MyBatis-Plus）
+ * - autoSplit 优先走 langchain4j ChatLanguageModel；失败 fallback
  */
 @Service
 public class TopicService {
 
-    private final Map<String, Topic> topics = new ConcurrentHashMap<>();
+    private static final Logger log = LoggerFactory.getLogger(TopicService.class);
 
+    private final TopicMapper topicMapper;
+    private final SubTopicMapper subTopicMapper;
+    private final LlmClient llmClient;
+
+    public TopicService(TopicMapper topicMapper,
+                        SubTopicMapper subTopicMapper,
+                        LlmClient llmClient) {
+        this.topicMapper = topicMapper;
+        this.subTopicMapper = subTopicMapper;
+        this.llmClient = llmClient;
+    }
+
+    @Transactional
     public Topic create(String title, String description, String strategy) {
-        String id = "t_" + UUID.randomUUID().toString().substring(0, 8);
         Topic t = new Topic();
-        t.setId(id);
         t.setTitle(title);
         t.setDescription(description);
         t.setStatus("draft");
@@ -37,64 +52,84 @@ public class TopicService {
         t.setCreatedAt(Instant.now());
         t.setUpdatedAt(Instant.now());
 
+        topicMapper.insert(t);
+
         if ("llm_auto".equals(t.getSubTopicStrategy())) {
-            // stub：实际版调 LLM
-            autoSplitStub(t);
+            autoSplitWithLlm(t);
         }
-        topics.put(id, t);
-        return t;
+
+        // 重新拉一次拿到最终 ID 与更新时间
+        return topicMapper.selectById(t.getId());
     }
 
-    /** LLM 自动定子主题（stub：固定 4 个示例）。 */
-    private void autoSplitStub(Topic t) {
-        String[][] samples = {
-            {"背景与起源", "这个主题的形成背景、起源、发展"},
-            {"核心要素", "三条"},
-            {"应用与影响", "三条"},
-            {"延伸与展望", "三条"}
-        };
-        for (int i = 0; i < samples.length; i++) {
-            String sid = "sub_" + UUID.randomUUID().toString().substring(0, 6);
-            String gLabel = "g0" + (i + 1) + "_" + t.getId();
-            SubTopic st = new SubTopic(sid, t.getId(), samples[i][0], samples[i][1],
-                    i, gLabel, gLabel, "pending", null, Instant.now());
-            t.getSubTopics().add(st);
+    /**
+     * 自动拆子主题（langchain4j LLM 优先，失败 fallback）。
+     * 每次拆完同步更新 Topic.sub_topic_count + status。
+     */
+    @Transactional
+    public void autoSplitWithLlm(Topic t) {
+        List<Map<String, String>> llmResult;
+        try {
+            llmResult = llmClient.splitSubTopics(t.getTitle(), t.getDescription());
+        } catch (Exception e) {
+            log.warn("[TopicService] LLM 调用异常，走 fallback: {}", e.getMessage());
+            llmResult = llmClient.fallbackSubTopics(t.getTitle());
         }
-        t.setSubTopicCount(t.getSubTopics().size());
+
+        for (int i = 0; i < llmResult.size(); i++) {
+            Map<String, String> seg = llmResult.get(i);
+            String nm = trim(seg.get("name"));
+            String desc = trim(seg.get("description"));
+            if (nm.isEmpty()) nm = "子主题" + (i + 1);
+
+            SubTopic st = new SubTopic();
+            st.setTopicId(t.getId());
+            st.setName(nm);
+            st.setDescription(desc);
+            st.setOrderIdx(i);
+            st.setLightragInstanceId("g0" + (i + 1) + "_" + t.getId());
+            st.setNeo4jLabel("g0" + (i + 1) + "_" + t.getId());
+            st.setStatus("pending");
+            st.setCreatedAt(Instant.now());
+            st.setUpdatedAt(Instant.now());
+            subTopicMapper.insert(st);
+        }
+        t.setSubTopicCount(llmResult.size());
         t.setStatus("ready");
+        t.setUpdatedAt(Instant.now());
+        topicMapper.updateById(t);
     }
 
     public List<Topic> listAll() {
-        return topics.values().stream()
-                .sorted(Comparator.comparing(Topic::getCreatedAt).reversed())
+        List<Topic> all = topicMapper.selectList(null);
+        return all.stream()
+                .sorted(Comparator.comparing(Topic::getCreatedAt,
+                        Comparator.nullsLast(Comparator.naturalOrder())).reversed())
                 .toList();
     }
 
-    public Optional<Topic> findById(String id) {
-        return Optional.ofNullable(topics.get(id));
+    public Topic findById(String id) {
+        return topicMapper.selectById(id);
     }
 
+    public List<SubTopic> findSubTopicsByTopicId(String topicId) {
+        return subTopicMapper.selectByTopicId(topicId);
+    }
+
+    @Transactional
     public boolean softDelete(String id) {
-        Topic t = topics.get(id);
+        Topic t = topicMapper.selectById(id);
         if (t == null) return false;
-        t.setStatus("deleted");
-        t.setUpdatedAt(Instant.now());
+        Topic upd = new Topic();
+        upd.setId(id);
+        upd.setStatus("deleted");
+        upd.setUpdatedAt(Instant.now());
+        upd.setDeletedAt(Instant.now());
+        topicMapper.updateById(upd);
         return true;
     }
 
-    /** 演示用，添加一个 sub_topic 到已存在 topic。 */
-    public Topic addSubTopic(String topicId, String name, String description) {
-        Topic t = topics.get(topicId);
-        if (t == null) return null;
-        // 自动 finalize（演示版）：一旦添加 sub_topic 就锁定整个 topic
-        int idx = t.getSubTopics().size() + 1;
-        String sid = "sub_" + UUID.randomUUID().toString().substring(0, 6);
-        String gLabel = "g0" + idx + "_" + t.getId();
-        SubTopic st = new SubTopic(sid, t.getId(), name, description,
-                idx, gLabel, gLabel, "pending", null, Instant.now());
-        t.getSubTopics().add(st);
-        t.setSubTopicCount(t.getSubTopics().size());
-        t.setUpdatedAt(Instant.now());
-        return t;
+    private static String trim(String s) {
+        return s == null ? "" : s.trim();
     }
 }

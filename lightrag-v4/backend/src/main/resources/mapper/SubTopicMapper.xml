@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.lightrag.v4.repository.mapper.SubTopicMapper">
+    <select id="selectByTopicId" resultType="com.lightrag.v4.domain.SubTopic">
+        SELECT * FROM sub_topic
+        WHERE topic_id = #{topicId}
+        ORDER BY order_idx
+    </select>
+</mapper>

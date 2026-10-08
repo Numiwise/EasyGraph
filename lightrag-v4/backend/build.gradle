@@ -40,7 +40,10 @@ dependencies {
     // ===== MyBatis-Plus =====
     implementation 'com.baomidou:mybatis-plus-spring-boot3-starter:3.5.7'
 
-    // ===== MySQL JDBC =====
+    // ===== H2 (内嵌 DB，v1.0 demo 用；之后切换为 MySQL) =====
+    runtimeOnly 'com.h2database:h2:2.3.232'
+
+    // ===== MySQL JDBC（v1.1 接生产用） =====
     runtimeOnly 'com.mysql:mysql-connector-j:8.4.0'
 
     // ===== LLM (langchain4j) =====

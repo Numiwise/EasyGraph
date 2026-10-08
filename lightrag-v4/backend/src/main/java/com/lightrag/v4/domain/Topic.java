@@ -1,35 +1,56 @@
 package com.lightrag.v4.domain;
 
-import lombok.AllArgsConstructor;
+import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableId;
+import com.baomidou.mybatisplus.annotation.TableName;
+import com.baomidou.mybatisplus.annotation.TableField;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import lombok.AllArgsConstructor;
 
 import java.time.Instant;
-import java.util.ArrayList;
-import java.util.List;
 
 /**
- * Topic 领域对象（v1.0 内存版 — 之后迁 MyBatis-Plus 持久化到 MySQL）。
+ * Topic 持久化实体（v1.0：H2 + MyBatis-Plus）。
  *
- * 不变量：
- *   - sub_topics 在 finalize_at == null 之前可增删改；之后锁定
- *   - sub_topic_count 在 finalize 后立即可锁（修改走 sub_topic_policy 字段）
+ * 子话题用 v_sub_topic 表结构（sub_topics 表保留、之后拆分）。
  */
 @Data
 @NoArgsConstructor
 @AllArgsConstructor
+@TableName("topic")
 public class Topic {
 
+    @TableId(type = IdType.ASSIGN_UUID)
     private String id;
+
     private String title;
     private String description;
-    private String status;                  // draft / building / ready / deleted
-    private String subTopicStrategy;        // user_defined / llm_auto
+
+    @TableField("status")
+    private String status;                 // draft / building / ready / deleted
+
+    @TableField("sub_topic_strategy")
+    private String subTopicStrategy;       // user_defined / llm_auto
+
+    @TableField("sub_topic_count")
     private int subTopicCount;
+
+    @TableField("master_merge_enabled")
     private boolean masterMergeEnabled;
+
+    @TableField("prompt_profile")
     private String promptProfile;
+
+    @TableField("review_required")
     private boolean reviewRequired;
+
+    @TableField("created_at")
     private Instant createdAt;
+
+    @TableField("updated_at")
     private Instant updatedAt;
-    private List<SubTopic> subTopics = new ArrayList<>();
+
+    @TableField("deleted_at")
+    private Instant deletedAt;
 }

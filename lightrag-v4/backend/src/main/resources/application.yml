@@ -23,30 +23,38 @@ spring:
     deserialization:
       fail-on-unknown-properties: false
 
-  # ============ 数据源（MyBatis-Plus + MySQL，v1 先注释，等 MySQL 部署后启用）============
-  # datasource:
-  #   driver-class-name: com.mysql.cj.jdbc.Driver
-  #   url: jdbc:mysql://127.0.0.1:13306/lightrag_v4?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
-  #   username: lightrag
-  #   password: LightRAG2024v4
-  #   hikari:
-  #     maximum-pool-size: 20
-  #     minimum-idle: 5
-  #     connection-timeout: 30000
+  # ============ 数据源（v1.0 用 H2 内嵌 DB，后续切 MySQL）============
+  datasource:
+    url: jdbc:h2:mem:lightrag_v4;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 30000
+
+  # Spring 启动时执行 schema.sql 自动建表（H2 / MySQL 通用）
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema.sql
+      continue-on-error: false
 
   # ============ langchain4j OpenAI 兼容 ============
-  langchain4j:
-    open-ai:
-      chat-model:
-        base-url: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
-        api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
-        model-name: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
-        temperature: 0.7
-        max-tokens: 2048
-      streaming-chat-model:
-        base-url: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
-        api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
-        model-name: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
+  # 直接放在 langchain4j.* 下（非 spring.*），让 open-ai-spring-boot-starter 自动装配 ChatLanguageModel
+langchain4j:
+  open-ai:
+    chat-model:
+      base-url: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
+      api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
+      model-name: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
+      temperature: 0.7
+      max-tokens: 2048
+    streaming-chat-model:
+      base-url: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
+      api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
+      model-name: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
 
 # ============ MyBatis-Plus ============
 mybatis-plus:
@@ -56,11 +64,16 @@ mybatis-plus:
     map-underscore-to-camel-case: true
     cache-enabled: false
   global-config:
+    banner: false
     db-config:
       id-type: ASSIGN_UUID
       logic-delete-field: deleted_at
       logic-delete-value: now()
       logic-not-delete-value: null
+
+  # v1.1 demo：自动建表（生产改成 Flyway/Liquibase 管理 schema migration）
+  global-config.banner: false
+  configuration.log-impl: org.apache.ibatis.logging.nologging.NoLoggingImpl
 
 # ============ 业务配置 ============
 lightrag:
