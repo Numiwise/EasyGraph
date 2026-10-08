@@ -43,6 +43,21 @@ public class DockerOrchestrator {
 
     private static final Logger log = LoggerFactory.getLogger(DockerOrchestrator.class);
 
+    @Value("${lightrag.llm.binding-host:https://api.siliconflow.cn/v1}")
+    private String llmBindingHost;
+
+    @Value("${lightrag.llm.api-key:sk-placeholder}")
+    private String llmApiKey;
+
+    @Value("${lightrag.llm.model:Qwen/Qwen2.5-7B-Instruct}")
+    private String llmModel;
+
+    @Value("${lightrag.llm.embedding-model:BAAI/bge-m3}")
+    private String embeddingModel;
+
+    @Value("${lightrag.llm.embedding-dim:1024}")
+    private String embeddingDim;
+
     @Value("${lightrag.docker-host:unix:///var/run/docker.sock}")
     private String dockerHost;
 
@@ -144,7 +159,42 @@ public class DockerOrchestrator {
 
             client.createContainerCmd(image)
                     .withName(name)
-                    .withEnv("WORKSPACE=" + neo4jLabel)
+                    .withEnv(
+                        // Workspace
+                        "WORKSPACE=" + neo4jLabel,
+                        "STORAGE_WORKSPACES=" + neo4jLabel,
+                        // LLM（用硅基流动 OpenAI 兼容）
+                        "LLM_BINDING=openai",
+                        "LLM_BINDING_HOST=" + llmBindingHost,
+                        "LLM_BINDING_API_KEY=" + llmApiKey,
+                        "LLM_MODEL=" + llmModel,
+                        "EMBEDDING_BINDING=openai",
+                        "EMBEDDING_BINDING_HOST=" + llmBindingHost,
+                        "EMBEDDING_BINDING_API_KEY=" + llmApiKey,
+                        "EMBEDDING_MODEL=" + embeddingModel,
+                        "EMBEDDING_DIM=" + embeddingDim,
+                        // === Storage 切换（用 V4 自带中间件）===
+                        "KV_STORAGE=PGKVStorage",
+                        "DOC_STATUS_STORAGE=PGDocStatusStorage",
+                        "VECTOR_STORAGE=QdrantVectorDBStorage",
+                        "GRAPH_STORAGE=Neo4JStorage",
+                        // === PG (V4 v4-postgres 容器) ===
+                        "POSTGRES_HOST=v4-postgres",
+                        "POSTGRES_PORT=5432",
+                        "POSTGRES_USER=lightrag",
+                        "POSTGRES_PASSWORD=LightRAG2026v4pg",
+                        "POSTGRES_DATABASE=lightrag_v4",
+                        // === Neo4j ===
+                        "NEO4J_URI=bolt://v4-neo4j:7687",
+                        "NEO4J_USERNAME=neo4j",
+                        "NEO4J_PASSWORD=LightRAG2026v4neo4j",
+                        "NEO4J_DATABASE=neo4j",
+                        // === Qdrant ===
+                        "QDRANT_URL=http://v4-qdrant:6333",
+                        // === 中文 prompt + JSON 抽取 ===
+                        "SUMMARY_LANGUAGE=Chinese",
+                        "ENTITY_EXTRACTION_USE_JSON=true"
+                    )
                     .withHostConfig(hc)
                     .exec();
             client.startContainerCmd(name).exec();

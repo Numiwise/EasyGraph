@@ -23,7 +23,7 @@ import java.util.Map;
 @Component
 public class Neo4jClient {
 
-    @Value("${lightrag.neo4j.uri}")
+    @Value("${lightrag.neo4j.uri:bolt://127.0.0.1:7687}")
     private String uri;
 
     @Value("${lightrag.neo4j.user}")

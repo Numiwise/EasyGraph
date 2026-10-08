@@ -1,5 +1,5 @@
 server:
-  port: 8080
+  port: 11450
   shutdown: graceful
   servlet:
     encoding:
@@ -77,23 +77,38 @@ mybatis-plus:
 
 # ============ 业务配置 ============
 lightrag:
-  # Neo4j
+  # Neo4j V4 本地（7689，避开 V2 的 7687）
   neo4j:
-    uri: bolt://127.0.0.1:17687
-    user: neo4j
-    password: LightRAG2026neo4j
-  # Elasticsearch
+    uri: ${NEO4J_URI:bolt://127.0.0.1:7689}
+    user: ${NEO4J_USER:neo4j}
+    password: ${NEO4J_PASSWORD:LightRAG2026v4neo4j}
+  # Elasticsearch V4 本地（9210）
   elasticsearch:
     hosts:
-      - http://127.0.0.1:19200
-    username: elastic
-    password: LightRAG2024es
-  # LightRAG Python REST API（胶水层）
-  python-base-url: http://127.0.0.1:9621
+      - ${ES_URL:http://127.0.0.1:9210}
+    username: ${ES_USER:elastic}
+    password: ${ES_PASSWORD:LightRAG2026v4es}
+  # LightRAG Python REST API（V4 独立；默认空，由 docker 编排给出 base-url）
+  python-base-url: ${LIGHTRAG_BASE_URL:http://127.0.0.1:9721}
+  # Qdrant V4 本地
+  qdrant:
+    url: ${QDRANT_URL:http://127.0.0.1:6335}
+    collection: ${QDRANT_COLLECTION:lightrag_v4}
+  # PostgreSQL V4 本地（KV / DocStatus 存储）
+  postgres:
+    host: ${PG_HOST:127.0.0.1}
+    port: ${PG_PORT:5439}
+    user: ${PG_USER:lightrag}
+    password: ${PG_PASSWORD:LightRAG2026v4pg}
+    database: ${PG_DB:lightrag_v4}
+  # Redis V4 本地（缓存）
+  redis:
+    host: ${REDIS_HOST:127.0.0.1}
+    port: ${REDIS_PORT:6390}
   # Docker 编排
-  docker-host: unix:///var/run/docker.sock
-  image: ghcr.1ms.run/hkuds/lightrag:latest
-  network-name: lightrag-deploy_default
+  docker-host: ${DOCKER_HOST:npipe:////./pipe/docker_engine}
+  image: ${LIGHTRAG_IMAGE:ghcr.1ms.run/hkuds/lightrag:latest}
+  network-name: ${LIGHTRAG_NETWORK:lightrag-v4-net}
   # LLM（与 langchain4j 共享）
   llm:
     binding-host: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
@@ -104,10 +119,10 @@ lightrag:
   # 文件存储
   storage:
     mode: local       # local | minio
-    local-base-path: /var/lightrag/storage
-  # 端口池
+    local-base-path: ${LIGHTRAG_STORAGE_DIR:/var/lightrag-v4/storage}
+  # 端口池（V4 独立段，避开 V2 的 9621-9627 与 V3 的 10621）
   port-pool:
-    base: 10621
+    base: 9721
     step: 1
 
 # ============ 日志 ============

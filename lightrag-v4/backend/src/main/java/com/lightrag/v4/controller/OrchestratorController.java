@@ -2,6 +2,9 @@ package com.lightrag.v4.controller;
 
 import com.lightrag.v4.client.DockerOrchestrator;
 import com.lightrag.v4.client.EsClient;
+import com.lightrag.v4.client.PostgresKvClient;
+import com.lightrag.v4.client.QdrantVectorClient;
+import com.lightrag.v4.client.RedisCacheClient;
 import com.lightrag.v4.domain.SubTopic;
 import com.lightrag.v4.repository.mapper.SubTopicMapper;
 import org.springframework.http.ResponseEntity;
@@ -25,11 +28,19 @@ public class OrchestratorController {
 
     private final DockerOrchestrator docker;
     private final EsClient es;
+    private final QdrantVectorClient qdrant;
+    private final RedisCacheClient redis;
+    private final PostgresKvClient pg;
     private final SubTopicMapper subTopicMapper;
 
-    public OrchestratorController(DockerOrchestrator docker, EsClient es, SubTopicMapper subTopicMapper) {
+    public OrchestratorController(DockerOrchestrator docker, EsClient es,
+                                  QdrantVectorClient qdrant, RedisCacheClient redis,
+                                  PostgresKvClient pg, SubTopicMapper subTopicMapper) {
         this.docker = docker;
         this.es = es;
+        this.qdrant = qdrant;
+        this.redis = redis;
+        this.pg = pg;
         this.subTopicMapper = subTopicMapper;
     }
 
@@ -39,6 +50,9 @@ public class OrchestratorController {
         r.put("ok", true);
         r.put("docker", docker.describe());
         r.put("elasticsearch", Map.of("ping", es.ping()));
+        r.put("qdrant", Map.of("ping", qdrant.ping(), "collection", qdrant.collection()));
+        r.put("redis", Map.of("ping", redis.ping()));
+        r.put("postgres", Map.of("ping", pg.ping()));
         return r;
     }
 

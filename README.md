@@ -1,246 +1,380 @@
-# LightRAG · 知识图谱问答（Multi-Workspace Demo）
+# LightRAG V4 — 通用主题聊天机器人
 
-> 一个用 [LightRAG](https://github.com/HKUDS/LightRAG) + Neo4j + Qdrant + PostgreSQL 搭建的
-> **「7 个工作区 = 1 张总图 + 6 张专题子图」** 的知识图谱可视化与 AI 问答系统。
-> 前端是一个无构建依赖的 Vue 3 应用（浏览器直连 Neo4j BOLT）。
-
----
-
-## 项目亮点
-
-- **多工作区并行**：单套数据库 + 7 个 LightRAG 实例（一个总图 + 6 个专题子图），互不串扰。
-- **生产级存储栈**：Neo4j（图）+ Qdrant（向量）+ PostgreSQL（KV / DocStatus），可水平扩展。
-- **领域定制抽取**：内置 `lychee_culture.yml`（15 种实体类型 + 关系词典 + 抽取准则），JSON 结构化抽取质量更高。
-- **零构建前端**：Vue 3 + Element Plus + vis-network（CDN/本地），打开即用，无 webpack/vite 依赖。
-- **完整溯源**：回答中的 `[n]` 引用 → 弹出原文段落 → 点开跳转原网页（HTML/PDF/PNG 直接由浏览器渲染）。
-- **左侧历史会话**：复用 ChatGPT 抽屉交互，多会话隔离，按工作区存于浏览器本地。
+> 一个把"教师/资料员维护主题+文档"和"学生/其他用户用聊天机器人"打通的 SaaS 雏形。
+>
+> **Spring Boot 3 + MyBatis-Plus** 总后端，**Vue 3 + Element Plus** 前端，**LightRAG** 作为按需拉起的
+> 知识库子实例，**Neo4j / Qdrant / PostgreSQL / Redis** 全部 docker compose 编排。
+>
+> 旧 V2 教学示范板（`lightrag-deploy` 上云）已独立运行，与本版本零耦合。
 
 ---
 
-## 5 分钟快速开始
+## 目录
 
-> 假设环境：Linux / macOS / WSL2，已安装 Docker ≥ 24 + Docker Compose v2。Windows 用户推荐 WSL2。
+- [核心特性](#核心特性)
+- [架构总览](#架构总览)
+- [一键启动](#一键启动)
+- [端口分配](#端口分配)
+- [开发工作流](#开发工作流)
+- [关键设计决策](#关键设计决策)
+- [V4 vs V2/V3 区别](#v4-vs-v2v3-区别)
+- [FAQ](#faq)
 
-### 1. 克隆与配置
+---
 
-```bash
-git clone <your-repo>
-cd lightrag-deploy
-cp .env.example .env
-# 编辑 .env，至少填入你的 LLM_BINDING_API_KEY 与 NEO4J_PASSWORD / POSTGRES_PASSWORD
-```
+## 核心特性
 
-### 2. 一键启动基础设施 + 总图实例
-
-```bash
-docker compose up -d neo4j qdrant postgres webviz lightrag
-```
-
-等待约 30-60 秒（Neo4j 首次启动较慢），检查服务状态：
-
-```bash
-docker compose ps
-# neo4j/qdrant/postgres/lightrag/webviz 都应是 Up(healthy) 或 Up
-```
-
-### 3. 打开 Web UI
-
-| 入口 | URL |
-|------|------|
-| **前端首页 + 图谱浏览** | http://localhost:5006 |
-| **Neo4j Browser**（管理图） | http://localhost:7474 （用户 `neo4j`，密码见 `.env`） |
-| **Qdrant Dashboard** | http://localhost:6333/dashboard |
-| **pgAdmin**（PG 可视化） | http://localhost:5050 |
-
-打开 `http://localhost:5006`：
-
-- 点击「总图谱」/ 任一专题卡 → 在 Neo4j 上浏览关系网络（实体类型筛选 + 节点详情 + 原文溯源）
-- 顶部「向 AI 提问」 → 选子图 → 输入问题 → 流式回答 + 行内 `[n]` 引用 + 鼠标悬停弹原文段落
-
-### 4. （可选）启动 6 个专题子图实例
-
-```bash
-docker compose --profile subgraphs up -d
-```
-
-6 个 LightRAG 实例各占 9622-9627 端口，按需启动。`scripts/ops/switch-graph.ps1` 提供 Windows 下的便捷切换脚本。
-
-### 5. 跑测试
-
-```bash
-pip install -r requirements.txt
-python -m pytest tests/ -v
-```
-
-`tests/` 包含 **烟雾测试**（不依赖运行中的服务，验证脚本 / 配置 / CSS / Nginx / 索引完整性）。
+| 能力 | 实现 |
+|---|---|
+| **多主题 + 自动拆分子主题** | `POST /api/topics` → `langchain4j` OpenAI 兼容 LLM 拆 3-6 个子主题（可手动覆写） |
+| **每个子主题独立 LightRAG 容器** | `docker-java` 3.4 + `ApacheDockerHttpClient`，端口从 `lightrag.port-pool.base` 起按需分配 |
+| **文件自动归类 + 摄取** | 上传文件 → LLM 判断属哪个子主题 → 推到对应 LightRAG 容器；进度用 `/api/ingest/{trackId}` 轮询 |
+| **多模式查询** | `pure-llm` / `rag`（LightRAG `/query/stream` 透传）/ `hybrid`（默认 rag） |
+| **SSE 流式回答** | `POST /api/chat/stream` 返回 `text/event-stream`，前端 NDJSON 解码 |
+| **持久化** | Topic / SubTopic 写 H2（v1.1 切 MySQL），KV/DocStatus 走 PostgreSQL，向量走 Qdrant，图谱走 Neo4j |
+| **图谱可视化** | Neo4j 5.x Bolt 协议直连，按 workspace label 采样实体 |
+| **缓存层** | Redis（查询结果缓存 + workspace 配置缓存） |
 
 ---
 
 ## 架构总览
 
 ```
-┌────────────────────────────────────────────────────────────────────┐
-│  浏览器 (Chrome/Edge)                                               │
-│  http://localhost:5006                                              │
-└────────────────────────────────────────────────────────────────────┘
-                            │
-        ┌───────────────────┼───────────────────┐
-        ▼                                       ▼
-┌──────────────────┐                   ┌─────────────────────────┐
-│ webviz (nginx)    │                   │ Neo4j Browser          │
-│ 静态前端 SPA      │                   │ http://7474            │
-│ + /kb/ 原文目录   │                   └─────────────────────────┘
-└──────────────────┘
-        │                       │
-        │ Bolt 直连            │ HTTP API
-        ▼                       ▼
-┌──────────────────┐    ┌──────────────────┐    ┌──────────────────┐
-│ neo4j-display     │    │ Neo4j (完整版)    │    │ Qdrant           │
-│ (展示版，清理后)  │◄───│ (LightRAG 写入)  │    │ (向量检索)       │
-│ bolt://7688       │    │ bolt://7687       │    │ :6333          │
-│ 浏览器直连        │    └──────────────────┘    └──────────────────┘
-└──────────────────┘              ▲                       ▲
-                                  │                       │
-                          ┌───────┴───────┐       ┌───────┴───────┐
-                          │ LightRAG 实例  │       │ PostgreSQL    │
-                          │ (7 个 WS)      │       │ (KV / DocStatus)│
-                          │ 9621~9627      │       │ 5432           │
-                          └───────────────┘       └───────────────┘
+                                ┌─────────────────────────────┐
+                                │   浏览器                     │
+                                │   http://localhost:5173      │
+                                └─────────┬───────────────────┘
+                                          │ Vite proxy /api/* → 11450
+                                          ▼
+            ┌──────────────────────────────────────────────────────────┐
+            │  Spring Boot V4 (11450)                                    │
+            │  ├─ /api/topics         CRUD + LLM autoSplit              │
+            │  ├─ /api/upload         multipart 摄取管道                │
+            │  ├─ /api/ingest/{tid}   管道进度轮询                      │
+            │  ├─ /api/chat           同步 RAG / LLM 回答                │
+            │  ├─ /api/chat/stream    SSE 流式回答                      │
+            │  ├─ /api/graph/*        Neo4j workspace/entities 查询     │
+            │  ├─ /api/orch/*         docker / es 编排端点             │
+            │  └─ LlmClient           langchain4j OpenAI 兼容           │
+            └──────────┬──────────────────────┬────────────────────────┘
+                       │                      │
+              ┌────────▼──────────┐   ┌────────▼─────────┐
+              │ docker-java       │   │ Neo4jClient      │ ─ bolt://v4-neo4j:7687
+              │ provision 起容器  │   │ EsClient         │ ─ http://v4-es:9200
+              │                   │   │ QdrantVectorClient│ ─ http://v4-qdrant:6335
+              │                   │   │ RedisCacheClient │ ─ v4-redis:6379
+              │                   │   │ PostgresKvClient │ ─ jdbc:v4-postgres:5432
+              └────────┬──────────┘   └──────────────────┘
+                       │ docker.sock (npipe)
+                       ▼
+   ┌──────────────────────────────────────────────────────┐
+   │  docker compose -f docker-compose.v4.yml up -d      │
+   │  ├─ v4-neo4j    bolt 7689                            │
+   │  ├─ v4-qdrant   grpc 6336                            │
+   │  ├─ v4-postgres pg   5439                            │
+   │  ├─ v4-redis    redis 6390                           │
+   │  ├─ v4-nginx    reverse proxy 11800                  │
+   │  └─ v4-lightrag-* (动态) 每个 sub_topic 一个实例       │
+   │     ├─ g01_xxx  port 9721→9621                       │
+   │     ├─ g02_xxx  port 9722→9621                       │
+   │     └─ ...                                            │
+   └──────────────────────────────────────────────────────┘
 ```
-
-完整架构、数据流、组件边界详见 [`docs/01-architecture.md`](docs/01-architecture.md)。
 
 ---
 
-## 目录结构（专业布局）
+## 一键启动
+
+### 前置依赖
+
+- **Docker Desktop**（Windows / Mac / Linux，WSL2 后端）
+- **JDK 23**（项目 toolchain 写死 23）
+- **Node.js 18+**（前端）
+- **Gradle 8.10.2**（项目自带 vendored，无需安装）
+
+### 步骤
+
+```powershell
+# 1. 启动中间件（Neo4j / Qdrant / Postgres / Redis / Nginx）
+cd lightrag-v4
+docker compose -f docker-compose.v4.yml up -d
+
+# 2. 启动后端（端口 11450）
+cd backend
+.\gradle-8.10.2\bin\gradle.bat bootRun
+
+# 3. 启动前端（新开一个终端，端口 5173）
+cd lightrag-v4\frontend
+npm install    # 第一次需要
+npm run dev
+```
+
+打开浏览器：
+
+| URL | 用途 |
+|---|---|
+| http://localhost:5173 | **主入口**（Vite dev，前端 + proxy /api → 11450） |
+| http://localhost:11800 | 备用入口（nginx 反代） |
+| http://localhost:11450/api/health | 后端健康检查 |
+| http://localhost:7476 | Neo4j 浏览器 |
+| http://localhost:6335/dashboard | Qdrant 仪表板 |
+
+### 一键停
+
+```powershell
+# 中间件
+cd lightrag-v4
+docker compose -f docker-compose.v4.yml down   # 不删 volume
+
+# 杀掉所有 v4-lightrag-* 子实例
+docker rm -f $(docker ps -q --filter name=v4-lightrag-)
+
+# 后端：Ctrl+C 即可
+```
+
+---
+
+## 端口分配（V4 独立段）
+
+| 服务 | 端口 | 备注 |
+|---|---|---|
+| Spring Boot V4 | **11450** | 后端 |
+| Vite dev | **5173** | 前端 |
+| Nginx 反代 | **11800** | 备用入口 |
+| Neo4j HTTP / Bolt | **7476 / 7689** | V4 独立 |
+| Qdrant HTTP / gRPC | **6335 / 6336** | V4 独立 |
+| PostgreSQL | **5439** | V4 独立 |
+| Redis | **6390** | V4 独立 |
+| LightRAG 子实例池 | **9721-** | docker-java 动态分配 |
+
+**与其它版本隔离**：
+
+| 系统 | V2 云端 | V3（已弃） | V4 |
+|---|---|---|---|
+| Neo4j bolt | 7687 | 17687（+10000 偏移）| **7689**（避开 V2 的 7687） |
+| LightRAG 实例 | 9621-9627 | 10621+ | **9721+** |
+| 后端 | 5806 反代 | 10086（+10000 偏移）| **11450** |
+
+---
+
+## 开发工作流
+
+### 1. 创建一个主题
+
+```bash
+curl -X POST http://localhost:11450/api/topics \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"苏轼《惠州一绝》与荔枝文化","description":"通过苏轼诗文理解荔枝文化","sub_topic_strategy":"llm_auto"}'
+```
+
+返回：
+
+```json
+{
+  "ok": true,
+  "topic": { "id": "t_xxx", "subTopicCount": 5, "status": "ready" },
+  "sub_topics": [
+    { "id": "st_001", "name": "苏轼贬谪惠州", "neo4jLabel": "g01_t_xxx", ... },
+    ...
+  ]
+}
+```
+
+LLM 自动拆出 3-6 个子主题，每个分到独立 Neo4j label（`g01_xxx`, `g02_xxx`, ...）。
+
+### 2. 给子主题起 LightRAG 容器
+
+```bash
+curl -X POST "http://localhost:11450/api/orch/provision?subTopicId=st_001"
+# → {"ok":true, "hostPort":9721, "baseUrl":"http://127.0.0.1:9721"}
+```
+
+容器 `v4-lightrag-st_001` 启动，监听宿主机 9721 → 容器内 9621。
+
+### 3. 上传文件
+
+```bash
+curl -X POST -F "files=@lychee.txt" \
+  "http://localhost:11450/api/upload?topicId=t_xxx"
+# → {"trackIds":["trk_xxxx"], ...}
+```
+
+LLM 自动分类 → 推到对应子主题容器 → 进度可轮询：
+
+```bash
+curl "http://localhost:11450/api/ingest/trk_xxxx"
+# → {"stage":"uploading_to_lightrag","progress":60,...}
+```
+
+### 4. 聊天
+
+```bash
+# 同步
+curl -X POST "http://localhost:11450/api/chat?topicId=t_xxx" \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"日啖荔枝三百颗的典故？","mode":"rag"}'
+
+# 流式 SSE
+curl -N -X POST "http://localhost:11450/api/chat/stream?topicId=t_xxx" \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"...","mode":"rag"}'
+```
+
+### 5. 查看图谱
+
+```bash
+# 列出所有 workspace
+curl http://localhost:11450/api/graph/workspaces
+# 采样某 workspace 的前 10 个实体
+curl "http://localhost:11450/api/graph/entities?label=g01_t_xxx&limit=10"
+```
+
+---
+
+## 关键设计决策
+
+### 子主题 = 独立 LightRAG 实例
+
+| 选项 | 原因 |
+|---|---|
+| ✅ **每个 sub_topic 一个容器** | 资源隔离；上传文件后只需重启单实例；故障爆炸半径小 |
+| ❌ 全部塞同一 LightRAG | workspace 之间互相污染；并发摄取会卡 |
+| ❌ 子主题 = Neo4j label | 抽取/检索的代码路径仍共享，无法做资源配额 |
+
+### Master 是虚拟视图
+
+V4 没有"master 容器"。所有查询结果 = 多个 sub_topic 容器的 union，前端在 `queryData` 时合并。
+（这是 V3 的设计沿用，避免 master 抽取冗余 6 倍数据。）
+
+### 文件归类 = LLM 自动
+
+| 选项 | 原因 |
+|---|---|
+| ✅ **LLM classify** | 上传前 800 字给 LLM 看哪种子主题最匹配；接受 fallback（取第一个） |
+| ❌ 让教师手动选 | 体验差，每个文件都要选一次 |
+| ❌ 按文件路径/正则 | 不通用 |
+
+### MyBatis-Plus 持久化 Topic / SubTopic
+
+业务表（Topic / SubTopic）走 MyBatis-Plus + H2（内存模式，v1.0；切 MySQL 在 v1.1）。
+LightRAG 自己的 KV / DocStatus 走 PostgreSQL 容器。
+Neo4j 图谱走专用 Neo4j 容器。
+向量走 Qdrant 容器。
+
+四层存储各管各的，**不互相替代**。
+
+---
+
+## V4 vs V2/V3 区别
+
+| 维度 | V2（云端运行） | V3（已弃用） | V4（本版本） |
+|---|---|---|---|
+| 主题模型 | 7 个固定 workspace | 1 master + 6 固定 | **N 个动态 sub_topic** |
+| 后端框架 | FastAPI Python | FastAPI Python | **Spring Boot 3 + Java 23** |
+| 持久化 | Postgres + Neo4j | Postgres + Neo4j | **MyBatis-Plus + H2 + Neo4j + PG + Qdrant + Redis** |
+| 前端 | Vue 3 SPA | Vue 3 SPA | **Vue 3 + Element Plus + Vite** |
+| 编排 | docker compose | docker compose | **docker compose 中间件 + docker-java 动态 LightRAG** |
+| LLM | Python `openai` SDK | Python `openai` SDK | **langchain4j 0.36 Java SDK** |
+| 上传管道 | Python 后台线程 | Python 后台线程 | **Spring `@Async` + IngestTracker 进度** |
+| 流式回答 | FastAPI NDJSON | FastAPI NDJSON | **Spring SSE (`text/event-stream`)** |
+| 图谱查询 | Bolt 协议直连 | Bolt 协议直连 | **Bolt 协议直连** |
+| 多租户 | ❌ | ❌ | **预留（Topic 字段）** |
+
+**V4 与 V2 严格独立**：端口不重叠、数据卷不共享、Neo4j 实例独立。
+
+---
+
+## 项目结构
 
 ```
 lightrag-deploy/
-├── README.md                 ← 你正在看
-├── docker-compose.yml        ← Docker 编排（neo4j / qdrant / pg / 7×LightRAG / webviz / pgAdmin）
-├── .env.example              ← 配置模板（不含真实密钥）
+├── lightrag-v4/
+│   ├── backend/                          Spring Boot 主项目
+│   │   ├── build.gradle                  Gradle 构建脚本
+│   │   ├── gradle-8.10.2/                Vendored Gradle（不提交）
+│   │   └── src/main/
+│   │       ├── java/com/lightrag/v4/
+│   │       │   ├── V4LightragApplication.java
+│   │       │   ├── client/               外部服务客户端
+│   │       │   │   ├── Neo4jClient.java         Neo4j Bolt 封装
+│   │       │   │   ├── LlmClient.java           langchain4j ChatModel
+│   │       │   │   ├── LightRagClient.java      LightRAG HTTP 胶水
+│   │       │   │   ├── DockerOrchestrator.java  docker-java 起容器
+│   │       │   │   ├── QdrantVectorClient.java  向量库 (HTTP REST)
+│   │       │   │   ├── PostgresKvClient.java    KV / DocStatus (JDBC)
+│   │       │   │   ├── RedisCacheClient.java    缓存 (Lettuce)
+│   │       │   │   └── EsClient.java            ES 关键词 (Java Client 8.x)
+│   │       │   ├── controller/           REST 端点
+│   │       │   │   ├── HealthController.java    /api/health, /api/hello
+│   │       │   │   ├── TopicController.java     /api/topics/*
+│   │       │   │   ├── GraphController.java     /api/graph/*
+│   │       │   │   ├── ChatController.java      /api/chat + /api/chat/stream
+│   │       │   │   ├── UploadController.java    /api/upload + /api/ingest/{id}
+│   │       │   │   └── OrchestratorController.java /api/orch/*
+│   │       │   ├── domain/               实体
+│   │       │   │   ├── Topic.java              @TableName("topic")
+│   │       │   │   └── SubTopic.java           @TableName("sub_topic")
+│   │       │   ├── repository/mapper/    MyBatis-Plus Mapper
+│   │       │   └── service/
+│   │       │       ├── topic/TopicService.java        主题 CRUD + LLM autoSplit
+│   │       │       └── ingest/IngestService.java      上传管道 (@Async)
+│   │       └── resources/
+│   │           ├── application.yml        配置
+│   │           ├── schema.sql             H2 表结构
+│   │           └── mapper/SubTopicMapper.xml
+│   ├── frontend/                         Vue 3 + Element Plus
+│   │   ├── package.json
+│   │   ├── vite.config.js                 dev server + /api proxy
+│   │   └── src/
+│   │       ├── main.js
+│   │       └── App.vue                    单文件版 UI（主题/上传/聊天/图谱/状态）
+│   ├── docker-compose.v4.yml              中间件编排
+│   └── v4-nginx.conf                      11800 反代配置
+├── 知识图谱/                              荔枝文化原始资料 + Markdown 转写（V4 demo 数据）
 ├── .gitignore
-├── requirements.txt          ← 本地脚本与测试依赖
-│
-├── data/                     ← 业务数据 + Prompt
-│   ├── inputs/               ← 原始资料 + 已解析 markdown（按 ws 分目录）+ _origin_manifest.json
-│   ├── prompts/entity_type/   ← 领域定制 yml
-│   └── lightrag_overrides/    ← 已回滚（见 README.md 注释）
-│
-├── scripts/
-│   ├── ops/                  ← docker / nginx / 教学侧运维脚本（ingest-graphs/switch-graph）
-│   ├── graph/                ← 图谱清洗/分析（clean/prune/merge/analyze）
-│   ├── tests/                ← 早期手写测试脚本（需运行中的服务）
-│   └── patch_lightrag_prompt.py
-│
-├── nginx/                    ← nginx 配置（webviz 主配置 + 反向代理）
-│   ├── nginx-main.conf
-│   └── nginx-webviz.conf
-│
-├── frontend/                 ← Vue 3 + Element Plus + vis-network（无构建）
-│   ├── index.html
-│   ├── vendor/               ← 本地化的 vue / element-plus / vis-network / neo4j-web
-│   └── src/
-│       ├── api/              ← lightrag.js / neo4j.js（HTTP/Bolt 客户端）
-│       ├── views/            ← HomeView / GraphView / QueryView / DocView
-│       ├── styles/           ← main.css（全局 + 跨视图共性）；各 view 专属样式在 views/*.vue 的 <style scoped>
-│       └── router.js
-│
-├── tests/                    ← pytest 测试（不依赖 Docker 服务）
-│   ├── conftest.py
-│   ├── test_smoke.py
-│   └── test_data/            ← 测试 fixture
-│
-├── docs/                     ← 公开教程（GitHub 上可访问）
-│   ├── 00-quickstart.md      ← 5 分钟上手（本 README 的展开版）
-│   ├── 01-architecture.md    ← 系统设计、模块依赖、数据流
-│   ├── 02-deploy.md          ← 详细部署、环境变量、调优
-│   ├── 03-usage.md           ← 使用指南（前端各页 + 搜索 + 引用溯源）
-│   ├── 04-customization.md   ← 如何换数据 / 改 Prompt / 扩图谱
-│   ├── 05-troubleshooting.md ← 故障排查与常见错误
-│   ├── CHANGELOG.md          ← 版本演进
-│   └── assets/               ← 文档配图
-│
-└── _private/                 ← 私有材料（不入 git；见 .gitignore）
-    └── 课程方案.md             ← 配套课程教案（仅项目内部）
+├── .env                                   V2 凭据（仅参考）
+├── .env.example
+└── README.md                              本文件
 ```
 
 ---
 
-## 自定义与扩展
+## FAQ
 
-- **换自己的数据**：把 `data/inputs/_origin/` 下的原始资料换成你的，清空已 parse 的 `data/inputs/<ws>/__parsed__/`，
-  重新跑 `scripts/ops/ingest-graphs.ps1`。
-- **换实体类型**：编辑 `data/prompts/entity_type/*.yml`（仿照 `lychee_culture.yml` 写一份你领域的 Schema）。
-- **扩图谱**：在 `docker-compose.yml` 复制 `lightrag-g01` 一个新实例，改 `WORKSPACE` 和 `ENTITY_TYPE_PROMPT_FILE`。
-- **改前端样式**：CSS 已拆分到 `frontend/src/styles/{main,home,graph,query,doc}.css`，各 view 一目了然。
+### Q1. 重启 V4 后 Topic 数据丢了？
+**A**：H2 是内存模式（`jdbc:h2:mem:lightrag_v4`）。重启清空。要持久化，改
+`application.yml` 用 `jdbc:h2:file:./data/lightrag_v4`（文件模式），或换 MySQL。
 
-详见 [`docs/04-customization.md`](docs/04-customization.md)。
+### Q2. 提示 "docker.sock 无法连接"？
+**A**：Windows Docker Desktop 默认走 `npipe:////./pipe/docker_engine`。
+Linux / WSL2 走 `unix:///var/run/docker.sock`。`DockerOrchestrator.reachable()` 检查连通性。
 
----
+### Q3. 上传文件 LLM classify 错了？
+**A**：当前 fallback 是"取第一个 sub_topic"。要看 LLM 给了什么编号，把文件 sample 加长到 > 800 字。
 
-## 测试
+### Q4. LightRAG 容器内的 storage 没切到 V4 的 PG / Qdrant？
+**A**：每个 LightRAG 实例启动时环境变量已传 `POSTGRES_HOST=v4-postgres` 等，
+但需要 LightRAG 容器内的 .env 模板正确接收（LightRAG 0.x→1.x 的环境变量名有变化）。
+当前 demo 容器内仍用默认 JsonKVStorage / NanoVectorDBStorage。要切需查具体版本的 README。
 
-- **烟雾测试**（推荐先跑）：`python -m pytest tests/` —— 不依赖 Docker 服务，验证项目结构完整性。
-- **端到端测试**（需服务运行）：`python scripts/tests/test_lightrag_stream.py` 等。
-- **图谱健康度**：`python scripts/graph/analyze_graph.py`。
+### Q5. 怎么连到 V2 云端看它还活着？
+**A**：腾讯云 IP `1.14.192.68`，通过本地 SSH key 登录 root（已配置）。
+云端 lightrag-server / neo4j / qdrant / postgres 与 V4 完全独立。
 
----
+### Q6. ES (Elasticsearch) 容器没起？
+**A**：默认 `docker-compose.v4.yml` 不含 ES（镜像下载慢、内存吃紧）。
+ES 客户端代码就绪（`EsClient.java`），需要时单独起：
+```powershell
+docker run -d --name v4-es -p 9210:9200 -e discovery.type=single-node \
+  -e xpack.security.enabled=true -e ELASTIC_PASSWORD=LightRAG2026v4es \
+  docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+```
 
-## 文档导航
-
-- 快速开始 → [`docs/00-quickstart.md`](docs/00-quickstart.md)
-- 架构详解 → [`docs/01-architecture.md`](docs/01-architecture.md)
-- 详细部署 → [`docs/02-deploy.md`](docs/02-deploy.md)
-- 使用指南 → [`docs/03-usage.md`](docs/03-usage.md)
-- 定制 / 扩展 → [`docs/04-customization.md`](docs/04-customization.md)
-- 故障排查 → [`docs/05-troubleshooting.md`](docs/05-troubleshooting.md)
-- 教师使用指南 → [`docs/06-teacher-guide.md`](docs/06-teacher-guide.md)
-- 版本日志 → [`docs/CHANGELOG.md`](docs/CHANGELOG.md)
-
-## v3.0 通用化（WIP）
-
-v3.0 在 `refactor/generalize` 分支开发，目标：让教师能创建任意专题。
-当前进度：
-
-- ✅ 数据模型（TopicMeta/DimMeta/FileRecord）+ CRUD API
-- ✅ 端口自动分配 + 存储目录骨架 + hardlink/symlink
-- ✅ 动态 LightRAG 实例启动脚本（生成 build.sh）
-- ✅ k-core 剪裁 + LLM 反向归纳 DimMeta
-- ✅ 追加文件（sha256 查重 + 流式推 LightRAG）
-- ✅ 软删除 + 30 天回收站
-- ✅ InitView 三步向导 UI
-- ⏳ 现有 HomeView/GraphView/QueryView 接入动态专题（替换硬编码 WS_META）
-- ⏳ 完整端到端流程验证（建图 → 抽取 → 提问）
-
-详见 `docs/06-teacher-guide.md`。
-
----
-
-## 技术栈
-
-| 层 | 技术 |
-|----|------|
-| RAG 框架 | [LightRAG](https://github.com/HKUDS/LightRAG) v1.5.6（官方 ghcr 镜像） |
-| LLM | OpenAI 兼容协议（默认 SiliconFlow，可换 DeepSeek/OpenAI/智谱等） |
-| Embedding | BAAI/bge-m3（1024 维） |
-| 图存储 | Neo4j 5.26 |
-| 向量库 | Qdrant latest |
-| KV / 文档状态 | PostgreSQL 16 + pgvector |
-| 前端 | Vue 3 + Element Plus + vis-network + neo4j-driver（Vite 构建） |
-| 反向代理 | nginx:alpine |
-| 数据库可视化 | pgAdmin（PG） |
-
----
-
-## License
-
-MIT — 详见 [LICENSE](LICENSE)。课程教学相关材料在 `_private/` 下，不随仓库发布。
-
----
-
-## 致谢
-
-- [HKUDS/LightRAG](https://github.com/HKUDS/LightRAG) — 核心 RAG 框架
-- [SiliconFlow](https://siliconflow.cn/) — 默认 LLM/Embedding 提供方
-- 课程配套人工智能课（详见 `_private/`）
+### Q7. 怎么让 V4 真正承载生产流量？
+**A**：当前是开发框架，缺口：
+- 鉴权 / 用户体系（v1.1 接入）
+- 多租户隔离（topic → user_id FK）
+- H2 换 MySQL
+- LightRAG 容器 storage 切到 V4 PG/Qdrant（环境变量确认）
+- ES 容器（关键词搜索）
+- 真实部署：`docker compose up -d` 拉后端镜像（bootJar 产物），nginx 在前面。

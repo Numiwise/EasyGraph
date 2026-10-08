@@ -62,6 +62,16 @@ dependencies {
     implementation 'com.github.docker-java:docker-java-core:3.4.0'
     implementation 'com.github.docker-java:docker-java-transport-httpclient5:3.4.0'
 
+    // ===== Redis（缓存）=====
+    implementation 'org.springframework.boot:spring-boot-starter-data-redis'
+
+    // ===== Qdrant（向量库，走 HTTP REST API 简化）=====
+    // （不需要额外依赖，原生 WebClient 已可用）
+
+    // ===== PG（KV + DocStatus；其实 Spring Boot JDBC 已经够用）=====
+    implementation 'org.springframework.boot:spring-boot-starter-jdbc'
+    runtimeOnly 'org.postgresql:postgresql:42.7.3'
+
     // ===== 工具类 =====
     implementation 'org.projectlombok:lombok:1.18.34'
     annotationProcessor 'org.projectlombok:lombok:1.18.34'

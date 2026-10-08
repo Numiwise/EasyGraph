@@ -1,0 +1,120 @@
+name: lightrag-v4
+
+# ============================================================
+# LightRAG V4 全栈本地开发 - 中间件（Spring Boot V4 + Vue3）
+# ============================================================
+# 端口分配（V4 独立段，避开 V2 的 9621-9627、V3 的 10621、5806）：
+#   Neo4j          : 7476 (http) + 7689 (bolt)
+#   Qdrant         : 6335 (http) + 6336 (grpc)
+#   PostgreSQL     : 5439
+#   Redis          : 6390
+#   Elasticsearch  : 9210 (可选，下面注释掉了；镜像拉取慢，启动耗内存)
+#   Kibana         : 5610 (可选)
+#   Spring Boot V4 : 11450 (在 .env 里给后端调)
+#   Vite V4 dev    : 5173
+#   Nginx 反代     : 11800 (浏览器唯一入口)
+#   LightRAG 池    : 9721+ (docker-java 动态分配)
+# ============================================================
+
+services:
+  # 知识图谱
+  v4-neo4j:
+    image: neo4j:5.26
+    container_name: v4-neo4j
+    restart: unless-stopped
+    ports:
+      - "7476:7474"   # http
+      - "7689:7687"   # bolt
+    environment:
+      NEO4J_AUTH: neo4j/LightRAG2026v4neo4j
+      NEO4J_PLUGINS: "[]"
+      NEO4J_dbms_security_procedures_unrestricted: "apoc.*"
+    volumes:
+      - v4_neo4j_data:/data
+    networks:
+      - v4-net
+    healthcheck:
+      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "LightRAG2026v4neo4j", "RETURN 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # 向量库
+  v4-qdrant:
+    image: qdrant/qdrant:latest
+    container_name: v4-qdrant
+    restart: unless-stopped
+    ports:
+      - "6335:6333"   # http
+      - "6336:6334"   # grpc
+    volumes:
+      - v4_qdrant_data:/qdrant/storage
+    networks:
+      - v4-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:6333/ 2>&1 | grep -q 'qdrant' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # KV + DocStatus 存储
+  v4-postgres:
+    image: pgvector/pgvector:pg16
+    container_name: v4-postgres
+    restart: unless-stopped
+    ports:
+      - "5439:5432"
+    environment:
+      POSTGRES_USER: lightrag
+      POSTGRES_PASSWORD: LightRAG2026v4pg
+      POSTGRES_DB: lightrag_v4
+    volumes:
+      - v4_postgres_data:/var/lib/postgresql/data
+    networks:
+      - v4-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lightrag -d lightrag_v4"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # 缓存
+  v4-redis:
+    image: redis:7-alpine
+    container_name: v4-redis
+    restart: unless-stopped
+    ports:
+      - "6390:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - v4_redis_data:/data
+    networks:
+      - v4-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # 反代（V4 浏览器入口 11800）
+  v4-nginx:
+    image: nginx:alpine
+    container_name: v4-nginx
+    restart: unless-stopped
+    ports:
+      - "11800:80"
+    volumes:
+      - ./v4-nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - v4-net
+
+networks:
+  v4-net:
+    name: lightrag-v4-net
+    driver: bridge
+
+volumes:
+  v4_neo4j_data:
+  v4_qdrant_data:
+  v4_postgres_data:
+  v4_redis_data:
