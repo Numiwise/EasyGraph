@@ -1,4 +1,27 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ================================================================================
+  SubTopicMapper.xml —— SubTopicMapper 接口的 SQL 实现
+  ================================================================================
+
+  怎么工作：
+    Java 接口在 repository/mapper/SubTopicMapper.java。
+    MyBatis-Plus 默认会给 BaseMapper<T> 提供 insert/update/selectById 等"通用方法"的 SQL，
+    但 selectByTopicId 是我们自己加的方法，BaseMapper 不会自动生成 SQL，
+    所以要在 XML 里写。
+
+  标签含义：
+    <mapper namespace="...">   —— 必须等于对应 Mapper 接口的全限定名
+    <select id="selectByTopicId" resultType="..."> —— Java 接口的方法名 + 返回类型
+      SELECT * FROM sub_topic   —— 与 Topic.java / SubTopic.java 里的字段对应
+      WHERE topic_id = #{topicId}   —— #{topicId} 是参数占位符（MyBatis 自动防 SQL 注入）
+      ORDER BY order_idx           —— 按 order_idx 升序，子主题列表顺序就稳定了
+
+  如果以后改 schema / 改子主题字段，记得：
+    - 字段名对齐 SubTopic.java 里的 @TableField
+    - XML 字段 ↔ Java 字段要一致（驼峰转下划线 MP 会自动处理）
+  ================================================================================
+-->
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
         "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="com.lightrag.v4.repository.mapper.SubTopicMapper">

@@ -1,104 +1,59 @@
-/**
- * origin.js —— V4 占位（V4 不再挂 /kb/ 静态目录，文件都在 V4 后端管）
- * --------------------------------------------------------------
+/*
+ * ============================================================================
+ * src/api/origin.js —— V4 占位（原文回看走 Spring Boot 后端，非 /kb/ 静态目录）
+ * ============================================================================
  * V3 时 LightRAG 把转写好的 Markdown 等挂到 /kb/<ws>/__parsed__/
  * V4 时所有文件走 /api/upload + /api/orch/*，无 /kb/ 静态文件
  * 保留本文件 + 函数签名仅供老视图不报错；URL 函数均返空字符串
+ *
+ * V3 时这些函数是做什么的（保持代码风格一致）:
+ *   - kbUrl(ws, filePath)        拼 "转写版文件" 的 URL
+ *   - originUrl(filePath)        拼 "_origin 命中后" 的 URL
+ *   - baseKey(filePath)          提取短键名
+ *   - isBrowserOpenable(filePath) 浏览器能直接打开的文件？
+ *   - loadOriginManifest()       读并缓存 /kb/_origin_manifest.json
+ *   - openOriginal(filePath, ws) 一站式打开原文
+ *
+ * V4 不再使用。后续如果需要原文回看，建议：
+ *   - Spring Boot 加 GET /api/documents/{id}/raw 端点
+ *   - 这个文件加 fetchRaw(docId) 函数返 URL
+ *   - TopicView 调用 fetchRaw 即可
+ * ============================================================================
  */
 
-// 这些扩展名浏览器可以直接打开渲染（无需依赖外部应用）
 const OPENABLE_EXT = ['html', 'htm', 'pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'];
 
-// 在内存里缓存一次 _origin_manifest，避免每次都 fetch
 let _originManifest = null;
 
-
-/**
- * kbUrl(ws, filePath) —— 拼出"webviz 转写版文件"的前端可访问 URL
- *
- * 入参 filePath 通常形如：
- *   "e:\\...\\data\\inputs\\g00_master_all\\__parsed__\\01a-...md"
- *   或：".../data/inputs/g00_master_all/__parsed__/01a-...md"
- */
 export function kbUrl(ws, filePath) {
-  let base = String(filePath || '');
-  base = base.replace(/^.*__parsed__\//, '');
-  base = base.replace(/^.*data\/inputs\//, '');
-  const encoded = base.split('/').map(encodeURIComponent).join('/');
-  return '/kb/' + ws + '/__parsed__/' + encoded;
+  // V4 不再支持：返空字符串
+  return '';
 }
 
-
-/**
- * baseKey(filePath) —— 把任意完整路径提取成"短键名"（用于查 manifest）
- *   /kb/g00_master_all/__parsed__/01a-妃子笑-...md  →  "01a-妃子笑-..."
- *   规则：去掉路径前缀、去掉扩展名。
- */
 export function baseKey(filePath) {
+  // 仍保留工具函数（V4 之后如果想从 filePath 抽短名可以复用）
   let b = String(filePath || '');
   b = b.replace(/\\/g, '/');
-  b = b.replace(/^.*__parsed__\//, '').replace(/^.*data\/inputs\//, '');
   b = b.split('/').pop();
   return b.replace(/\.[^./]+$/, '');
 }
 
-
-/**
- * loadOriginManifest() —— 读取并缓存 /kb/_origin_manifest.json
- * 返回值是形如 { "01a-妃子笑-xxx": "01a-妃子笑-...html", ... } 的对象。
- */
 export function loadOriginManifest() {
-  if (_originManifest) return Promise.resolve(_originManifest);
-  return fetch('/kb/_origin_manifest.json', { cache: 'no-cache' })
-    .then(res => (res.ok ? res.json() : {}))
-    .catch(() => ({}))
-    .then(m => { _originManifest = m || {}; return _originManifest; });
+  // V4 不再支持：返空对象
+  return Promise.resolve({});
 }
 
-
-/**
- * originUrl(filePath) —— 计算"原始资料"对应的 URL（_origin 命中则返回，否则返回 ''）
- *   注意：必须先调用 loadOriginManifest() 让 _originManifest 缓存生效，否则永远拿到 ''。
- */
 export function originUrl(filePath) {
-  const name = _originManifest && _originManifest[baseKey(filePath)];
-  return name ? ('/kb/_origin/' + encodeURIComponent(name)) : '';
+  return '';
 }
 
-
-/**
- * isBrowserOpenable(filePath) —— 这个文件浏览器能不能直接打开？
- *   优先用 _origin 命中后的"原始文件名"来判扩展名，否则用 baseKey 自身的扩展名。
- */
 export function isBrowserOpenable(filePath) {
-  const name = (_originManifest && _originManifest[baseKey(filePath)]) || baseKey(filePath);
+  const name = baseKey(filePath);
   const ext = String(name).split('.').pop().toLowerCase();
   return OPENABLE_EXT.indexOf(ext) >= 0;
 }
 
-
-/**
- * openOriginal(filePath, ws) —— 一站式"打开原文"
- *   业务策略（按优先级）：
- *     1) 先尝试 _origin 命中，且浏览器能直开（HTML/PDF/图片等），就直接打开原始文件。
- *     2) 否则 .docx 等 Office 文件浏览器打不开，返回 false 让上层跳 DocView。
- *     3) 其它情况（主要是 .md）：直接打开 kbUrl() 给浏览器当纯文本看。
- *
- *   返回 true / false 表示"是否成功代为打开新页面"。
- */
 export async function openOriginal(filePath, ws) {
-  if (!filePath) return false;
-  await loadOriginManifest();
-
-  if (isBrowserOpenable(filePath)) {
-    const url = originUrl(filePath);
-    if (url) { window.open(url, '_blank', 'noopener'); return true; }
-  }
-
-  const ext = String(filePath).split('.').pop().toLowerCase();
-  if (ext === 'docx' || ext === 'doc') return false;
-
-  const url = kbUrl(ws || '', filePath);
-  if (url) { window.open(url, '_blank', 'noopener'); return true; }
+  // V4 不再支持：返 false 让上层跳 DocView 占位页
   return false;
 }

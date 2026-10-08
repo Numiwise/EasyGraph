@@ -1,9 +1,27 @@
 package com.lightrag.v4.client;
 
+/*
+ * ============================================================================
+ * RedisCacheClient —— V4 用 Redis 做缓存层
+ * ============================================================================
+ *
+ * 业务用途（V4 暂做最简单的 cache）：
+ *   - 缓存 LightRAG 容器查询结果（同一问题同样的 workspace 短时间内返同一答案）
+ *   - KV / DocStatus 已经在 LightRAG 容器里走 v4-postgres 了；这里只是补充
+ *
+ * 关键概念：
+ *   - Lettuce 是 Spring Boot 默认的 Redis 客户端（基于 Netty，非阻塞）
+ *   - spring-boot-starter-data-redis 自动配 RedisConnectionFactory
+ *   - StringRedisTemplate 提供 opsForValue() 操作字符串类型 K/V
+ *
+ * 失败模式：Redis 不通时，所有方法返 null / false，不抛异常。
+ *
+ * ============================================================================
+ */
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -11,14 +29,16 @@ import org.springframework.stereotype.Component;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import java.time.Duration;
 
 /**
- * Redis 客户端（V4 缓存层）。
+ * Redis 客户端（Lettuce + Spring Boot StringRedisTemplate）。
  *
- * - 用 Lettuce 连接 Spring Boot 默认 RedisTemplate
- * - 失败模式：连不上不阻断启动；ping 返 false，get/put 走空 + warn
+ * 提供的接口：
+ *   ping()                  → PING 检查
+ *   put/get/del             → 简单 KV（带 TTL）
  *
- * V4 用法：LightRag 查询结果缓存、Neo4j 查询缓存。
+ * V4 是个"骨架"—— Redis 连接完全是后续扩展用，现在只 ping 确认通畅。
  */
 @Component
 public class RedisCacheClient {
@@ -27,7 +47,6 @@ public class RedisCacheClient {
 
     @Value("${lightrag.redis.host:127.0.0.1}")
     private String host;
-
     @Value("${lightrag.redis.port:6390}")
     private int port;
 
@@ -37,6 +56,7 @@ public class RedisCacheClient {
     @PostConstruct
     public void init() {
         try {
+            // RedisStandaloneConfiguration = 单实例 Redis 配置（host + port）
             RedisStandaloneConfiguration cfg = new RedisStandaloneConfiguration(host, port);
             this.factory = new LettuceConnectionFactory(cfg);
             this.factory.afterPropertiesSet();
@@ -54,6 +74,7 @@ public class RedisCacheClient {
         try { if (factory != null) factory.destroy(); } catch (Exception ignored) {}
     }
 
+    /** 探活。RESP "PONG" → true。 */
     public boolean ping() {
         if (template == null) return false;
         try {
@@ -64,11 +85,11 @@ public class RedisCacheClient {
         }
     }
 
-    /** 简单 KV：写。失败返 false。 */
+    /** 写 K/V，ttl 单位秒。 */
     public boolean put(String key, String value, long ttlSeconds) {
         if (template == null) return false;
         try {
-            template.opsForValue().set(key, value, java.time.Duration.ofSeconds(ttlSeconds));
+            template.opsForValue().set(key, value, Duration.ofSeconds(ttlSeconds));
             return true;
         } catch (Exception e) {
             log.debug("[RedisCacheClient] put 失败: {}", e.getMessage());
@@ -76,7 +97,7 @@ public class RedisCacheClient {
         }
     }
 
-    /** 简单 KV：读。失败返 null。 */
+    /** 读 K/V，缺失/失败返 null。 */
     public String get(String key) {
         if (template == null) return null;
         try {
@@ -86,7 +107,7 @@ public class RedisCacheClient {
         }
     }
 
-    /** 简单 KV：删。 */
+    /** 删 K/V，返 true = 真删了一条。 */
     public boolean del(String key) {
         if (template == null) return false;
         try {

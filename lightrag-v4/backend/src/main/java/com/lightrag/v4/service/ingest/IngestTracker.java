@@ -1,39 +1,63 @@
 package com.lightrag.v4.service.ingest;
 
-import com.lightrag.v4.client.LlmClient;
+/*
+ * ============================================================================
+ * IngestTracker —— 进程内的"摄取进度"内存快照
+ * ============================================================================
+ *
+ * 业务背景：
+ *   文件上传是异步的，前端拿到 trackId 后要反复 GET /api/ingest/{id} 问进度。
+ *   V4 简化：进度存进 ConcurrentHashMap，重启就清零。
+ *   生产可以升级到 Redis 或数据库。
+ *
+ * 关键概念：
+ *   - ConcurrentHashMap 是线程安全的（多 @Async / 多 HTTP 线程并发写没问题）
+ *   - 每个 trackId 对应一个 Map：{ trackId, filename, stage, progress, events[] }
+ *   - events[] 里每条事件是 {at, stage, note}，前端能展开看到时间线
+ *
+ * ============================================================================
+ */
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 抽取管道追踪（内存版，task G）。
+ * V4 简易摄取进度跟踪。
  *
- * 跟踪每次 file upload 后执行的：
- *   1) LLM 文件分类 → sub_topic
- *   2) 推 LightRAG（POST /documents/upload）
- *   3) 等 LightRAG pipeline 完结（GET /track_status/...）
- *
- * 任何 UI 通过 GET /api/ingest/{trackId} 拉当前状态即可（轮询简单，
- * 也可以走 SSE，后续如要做实时进度再升级）。
+ * 公开方法：
+ *   newTrackId()         生成 "trk_<timestamp>_<randhex>" 形式 id
+ *   init(trackId, fn, ws)  在 map 里创建一个快照
+ *   stage(trackId, ...)  推进度 + 时间线
+ *   fail(trackId, note)  标记失败
+ *   get(trackId)         前端 GET /api/ingest/{id} 读快照
  */
 @Component
 public class IngestTracker {
 
     private static final Logger log = LoggerFactory.getLogger(IngestTracker.class);
 
-    /** trackId -> 进度快照。 */
+    /**
+     * trackId → 快照（嵌套 Map / List 不是 immutable，但字段值是 final 引用，足够 demo）
+     */
     private final Map<String, Map<String, Object>> store = new ConcurrentHashMap<>();
 
+    /** 生成一个 trackId。 */
     public String newTrackId() {
         return "trk_" + Long.toHexString(System.currentTimeMillis()) + "_" +
                 Integer.toHexString((int) (Math.random() * 0xFFFF));
     }
 
+    /**
+     * 在 store 里放一个初始快照。
+     * 用 LinkedHashMap 保留字段顺序，便于返回给前端时 JSON 字段稳定。
+     */
     public void init(String trackId, String filename, String targetSubTopic) {
         Map<String, Object> snap = new LinkedHashMap<>();
         snap.put("trackId", trackId);
@@ -41,12 +65,16 @@ public class IngestTracker {
         snap.put("targetSubTopic", targetSubTopic);
         snap.put("stage", "uploading");
         snap.put("progress", 0);
-        snap.put("events", new java.util.ArrayList<Map<String, String>>());
+        snap.put("events", new ArrayList<Map<String, String>>());
         snap.put("createdAt", System.currentTimeMillis());
         store.put(trackId, snap);
         log.info("[IngestTracker] init trackId={} file={} → {}", trackId, filename, targetSubTopic);
     }
 
+    /**
+     * 推进一步；同时写一条时间线事件。
+     * @param note 给人看的描述（"调用 LLM 判断 sub_topic" 这种）
+     */
     public void stage(String trackId, String stage, int progress, String note) {
         Map<String, Object> snap = store.get(trackId);
         if (snap == null) return;
@@ -63,6 +91,7 @@ public class IngestTracker {
         log.info("[IngestTracker] {} stage={} progress={} note={}", trackId, stage, progress, note);
     }
 
+    /** 标记整条失败。 */
     public void fail(String trackId, String note) {
         Map<String, Object> snap = store.get(trackId);
         if (snap == null) return;
@@ -77,6 +106,7 @@ public class IngestTracker {
         log.warn("[IngestTracker] failed trackId={} note={}", trackId, note);
     }
 
+    /** GET /api/ingest/{id} 用它读快照。 */
     public Map<String, Object> get(String trackId) {
         return store.get(trackId);
     }

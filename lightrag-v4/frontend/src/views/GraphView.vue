@@ -1,9 +1,11 @@
 <!--
-  GraphView.vue —— V4 简化版（用 Neo4j 实数据可视化）
-  ------------------------------------------------------------
-  V3 版本用 vis-network 画 1327 行的复杂力导向图（含搜索/筛选/统计）。
+  ============================================================================
+  src/views/GraphView.vue —— V4 简化版图谱浏览
+  ============================================================================
+  V3 用 vis-network 画 1327 行的复杂力导向图（含搜索/筛选/统计）。
   V4 改为：直接列 workspace + 采样实体 + 关系列表，方便管理员看
   数据已经被 spring boot 后端塞到 Neo4j 了。
+============================================================================
 -->
 <template>
   <div class="graph-page">
@@ -66,23 +68,9 @@ onMounted(loadWorkspaces);
 </script>
 
 <style scoped>
-.graph-page {
-  height: 100%;
-  overflow: auto;
-  padding: 18px 22px;
-  background: #f7f8fa;
-}
-.bar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 12px;
-}
+.graph-page { height: 100%; overflow: auto; padding: 18px 22px; background: #f7f8fa; }
+.bar { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
 .title { margin: 0; font-size: 18px; color: #2a4365; }
 .spacer { flex: 1; }
-.tabs {
-  background: #fff;
-  border-radius: 8px;
-  padding: 12px 16px 20px;
-}
+.tabs { background: #fff; border-radius: 8px; padding: 12px 16px 20px; }
 </style>

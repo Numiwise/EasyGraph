@@ -1,20 +1,54 @@
 ﻿<!--
-  HomeView.vue —— V4 主题列表页
-  ------------------------------------------------------------
-  V3 重构版遗留了一个"卡片矩阵 + 子图导航"，但大量绑定 wsIds/dims 字段。
-  V4 改成最简单的主题列表：
-    - 顶部一个"新建主题" CTA
-    - 下面是所有主题的卡片（含子主题数、状态、上传/聊天按钮）
-    - 点卡片进 TopicView（或直接进 GraphView 看图谱）
+  ============================================================================
+  src/views/HomeView.vue —— V4 主题列表页（路由 /）
+  ============================================================================
+  这是 V4 的"首页"。用户进来看到这个页面：
+    1. 看到所有已存在的主题卡片
+    2. 顶部一个"新建主题"按钮（点开对话框）
+    3. 刷新按钮
 
-  设计要点：
-    - 数据源：composables/useCurrentTopic.js 的 topics / currentSubs
-    - 不再有 master 横卡（V4 没有总图概念，sub_topic 容器各自跑各自的）
-    - 跳转：点主题卡片 → router.push('/topic/<id>')
+  ----------------------------------------------------------------------------
+  Vue 3 / Element Plus 关键概念（给初学者看）
+  ----------------------------------------------------------------------------
+
+  (1) <el-button>
+      Element Plus 的按钮。type 决定颜色：primary 蓝、success 绿、warning 黄
+      @click="fn" 绑事件；size="large" "small"；round = 圆角
+
+  (2) <el-dialog> + v-model
+      弹出框。v-model="showCreate" 双向绑定：true=显示 / false=隐藏
+      <template #footer> 是具名插槽：弹窗底部按钮区
+
+  (3) <el-form> + <el-form-item>
+      表单。:model 绑数据对象（响应式）；label-width 标签宽度
+      el-form-item 内放输入控件：<el-input>、<el-radio-group>、<el-radio>
+
+  (4) <el-input> v-model
+      文本输入。type="textarea" 是多行；:rows="3" 给 3 行高
+      placeholder 是灰提示文字
+
+  (5) <el-radio-group> v-model + <el-radio label="...">
+      单选组。v-model 绑当前选中的 label
+
+  (6) v-for + :key
+      列表渲染。v-for="t in topics" 循环 topics 数组；
+      :key="t.id" 给 Vue 唯一标识，节点复用/删除高效
+
+  (7) v-if / v-else
+      条件渲染。这里 v-if="!topics.length" 时显示"尚无主题"
+      v-else 紧跟 v-if，显示主题列表网格
+
+  (8) @click.stop
+      事件修饰符 .stop = stopPropagation，阻止事件冒泡
+      （点子按钮时不让外层 card 的 @click="goTopic" 触发）
+
+  (9) useRouter() / router.push(url)
+      编程式路由跳转。push 之后 URL 变化，router.js 渲对应 view
+============================================================================
 -->
 <template>
   <div class="home">
-    <!-- ============ 顶部 hero + 新建 ============ -->
+
     <div class="home-hero">
       <h1 class="hero-title">📚 主题机器人</h1>
       <p class="hero-sub">
@@ -30,7 +64,6 @@
       </div>
     </div>
 
-    <!-- ============ 主题卡片列表 ============ -->
     <div v-if="!topics.length" class="empty-block">
       <p style="font-size: 16px; color: #888;">尚无主题，点击"新建主题"开始</p>
     </div>
@@ -58,7 +91,6 @@
       </div>
     </div>
 
-    <!-- ============ 新建主题对话框 ============ -->
     <el-dialog v-model="showCreate" title="新建主题" width="480">
       <el-form :model="form" label-width="80px">
         <el-form-item label="标题">
@@ -90,9 +122,11 @@
 </template>
 
 <script setup>
-import { ref, onMounted, computed } from 'vue';
+/* ============ Imports ============ */
+import { ref, onMounted } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
+
 import {
   topics,
   refresh,
@@ -101,102 +135,127 @@ import {
 import { createTopic } from '../composables/useTopics.js';
 
 const router = useRouter();
-const showCreate = ref(false);
-const creating = ref(false);
-const form = ref({ title: '', description: '', sub_topic_strategy: 'llm_auto' });
 
+/* ============ 本地状态（只在这个组件里用） ============ */
+// ref(initial) = 响应式对象，模板里直接读 form.value.title
+const showCreate = ref(false);          // 弹窗显隐
+const creating = ref(false);            // "创建"按钮 loading
+const form = ref({                       // 表单数据对象
+  title: '',
+  description: '',
+  sub_topic_strategy: 'llm_auto'        // 默认 LLM 自动拆
+});
+
+/* ============ 工具方法 ============ */
+// 状态字符串 → el-tag 的 type 颜色
 function statusType(s) {
   return {
-    ready: 'success',
-    building: 'warning',
-    draft: 'info',
-    deleted: 'danger'
+    ready: 'success',     // 就绪 = 绿
+    building: 'warning',  // 建图中 = 黄
+    draft: 'info',        // 草稿 = 灰
+    deleted: 'danger'     // 已删 = 红
   }[s] || 'info';
 }
 
+// ISO 时间戳（"2026-10-08T..."）→ 中文日期（"2026/10/8"）
+// try-catch 兜底：万一格式怪不让页面崩
 function fmtDate(s) {
   try { return new Date(s).toLocaleDateString('zh-CN'); } catch { return ''; }
 }
 
+/**
+ * 跳到 TopicView。tab 参数（'graph' | 'upload' | 'chat'）会作为 ?tab=xxx
+ * 传给 TopicView，让 TopicView 打开时直接定位到那个 tab。
+ *
+ * @param {object} t    主题对象（来自 topics 数组）
+ * @param {string} tab 可选 tab 名
+ */
 function goTopic(t, tab = '') {
   const url = '/topic/' + t.id + (tab ? '?tab=' + tab : '');
-  router.push(url);
+  router.push(url);                  // 路由跳转
 }
 
+/* ============ 新建主题 ============ */
 async function onCreate() {
+  // 1) 简单校验：标题不能为空
   if (!form.value.title.trim()) {
     ElMessage.warning('请填写标题');
     return;
   }
+  // 2) 按钮变转圈（防止用户连点）
   creating.value = true;
   try {
+    // 3) 调后端 POST /api/topics
     const r = await createTopic({
       title: form.value.title.trim(),
       description: form.value.description.trim(),
       sub_topic_strategy: form.value.sub_topic_strategy
     });
     if (!r.ok) throw new Error('创建失败');
+
+    // 4) 成功提示 + 弹窗关 + 表单清空 + 刷新列表
     ElMessage.success(`已创建 ${(r.sub_topics || []).length} 个子主题`);
     showCreate.value = false;
     form.value = { title: '', description: '', sub_topic_strategy: 'llm_auto' };
+    // 5) 重新拉主题列表（让新主题立刻出现在卡片网格里）
     await refresh();
   } catch (e) {
+    // 6) 错误提示
     ElMessage.error(e.message || String(e));
   } finally {
+    // 7) 无论如何都恢复按钮（即使抛错）
     creating.value = false;
   }
 }
 
-onMounted(() => refresh());
+/* ============ 生命周期 ============ */
+// 组件挂载完跑一次 refresh()：把主题列表拉回来
+onMounted(refresh);
 </script>
 
 <style scoped>
 .home {
   height: 100%;
-  overflow: auto;
+  overflow: auto;        /* 内容超出滚动 */
   padding: 28px 32px;
   background: #f7f8fa;
 }
 
-/* Hero */
+/* Hero 顶部区域：深色渐变背景 */
 .home-hero {
   background: linear-gradient(135deg, #2a4365 0%, #1f2d3d 100%);
   color: #fff;
   border-radius: 14px;
   padding: 32px 36px;
   margin-bottom: 28px;
-  box-shadow: 0 8px 24px rgba(20, 30, 55, .18);
+  box-shadow: 0 8px 24px rgba(20, 30, 55, .18);  /* 阴影 */
 }
 .hero-title { margin: 0 0 8px 0; font-size: 28px; }
 .hero-sub { margin: 0 0 20px 0; opacity: .9; font-size: 14px; }
 .hero-actions { display: flex; gap: 12px; }
 
-/* Empty */
-.empty-block {
-  text-align: center;
-  padding: 80px 0;
-}
+/* 空态 */
+.empty-block { text-align: center; padding: 80px 0; }
 
-/* Grid */
+/* 主题卡片网格：auto-fill + minmax = 屏宽自动算列数 */
 .topic-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
   gap: 18px;
 }
-
 .topic-card {
   background: #fff;
   border-radius: 10px;
   padding: 18px 20px;
-  cursor: pointer;
+  cursor: pointer;          /* 鼠标变手型 */
   border: 1px solid #e6e8eb;
-  transition: all .2s;
+  transition: all .2s;       /* hover 时丝滑过渡 */
   box-shadow: 0 1px 3px rgba(20, 30, 55, .05);
 }
 .topic-card:hover {
   border-color: #2a4365;
   box-shadow: 0 6px 16px rgba(20, 30, 55, .12);
-  transform: translateY(-2px);
+  transform: translateY(-2px);  /* 浮起 2px */
 }
 .topic-card-h {
   display: flex;
@@ -208,15 +267,16 @@ onMounted(() => refresh());
   margin: 0;
   font-size: 16px;
   color: #2a4365;
-  white-space: nowrap;
+  white-space: nowrap;       /* 不换行 */
   overflow: hidden;
-  text-overflow: ellipsis;
+  text-overflow: ellipsis;   /* 超长省略号 */
 }
 .topic-card-desc {
   margin: 0 0 10px 0;
   font-size: 13px;
   color: #555;
   line-height: 1.5;
+  /* 2 行截断（webkit 私有属性） */
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;

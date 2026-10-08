@@ -1,5 +1,26 @@
 package com.lightrag.v4.controller;
 
+/*
+ * ============================================================================
+ * OrchestratorController —— 编排 + 系统状态
+ * ============================================================================
+ *
+ * 这个 controller 负责两件事：
+ *   1. 编排（orchestration）：根据 sub_topic_id 自动起/停 LightRAG 容器
+ *   2. 状态检查（observability）：把 5 个中间件 + docker 的健康状态一次汇总
+ *
+ * 接口一览：
+ *   GET    /api/orch/status                  系统总状态
+ *   POST   /api/orch/provision?subTopicId=xxx 起一个 LightRAG 容器
+ *   DELETE /api/orch/{subTopicId}            销毁容器
+ *   GET    /api/orch/es/search?keyword=xxx   ES 关键词搜索 demo
+ *
+ * 失败模式：docker / es 不通时，reachable() / ping() 返 false，
+ *           接口仍然 200，只是 ok=false 或子项 ping=false。
+ *
+ * ============================================================================
+ */
+
 import com.lightrag.v4.client.DockerOrchestrator;
 import com.lightrag.v4.client.EsClient;
 import com.lightrag.v4.client.PostgresKvClient;
@@ -11,16 +32,12 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 
 /**
- * 编排类端点（task E + F）：
- *   - GET    /api/orch/status                 docker / ES 全状态
- *   - POST   /api/orch/provision             给 subTopic 起 LightRAG 容器
- *   - DELETE /api/orch/{subTopicId}           销毁
- *   - GET    /api/orch/es/search?keyword=xxx  ES 关键词 demo
- *   - GET    /api/orch/lightrag/health        测试 lightrag-server 可达
+ * 编排 + 系统状态 入口。
+ *
+ * 编排（provision）让 V4 真正实现了"按需拉容器"，而不是 V3 那种 7 个固定容器。
  */
 @RestController
 @RequestMapping("/api/orch")
@@ -44,6 +61,7 @@ public class OrchestratorController {
         this.subTopicMapper = subTopicMapper;
     }
 
+    /** GET /api/orch/status —— 系统状态总览。 */
     @GetMapping("/status")
     public Map<String, Object> status() {
         Map<String, Object> r = new LinkedHashMap<>();
@@ -56,6 +74,7 @@ public class OrchestratorController {
         return r;
     }
 
+    /** POST /api/orch/provision?subTopicId=xxx —— 起 LightRAG 容器。 */
     @PostMapping("/provision")
     public ResponseEntity<Map<String, Object>> provision(@RequestParam String subTopicId) {
         Map<String, Object> resp = new LinkedHashMap<>();
@@ -79,6 +98,7 @@ public class OrchestratorController {
         return ResponseEntity.ok(resp);
     }
 
+    /** DELETE /api/orch/{subTopicId} —— 销毁容器。 */
     @DeleteMapping("/{subTopicId}")
     public Map<String, Object> teardown(@PathVariable String subTopicId) {
         Map<String, Object> resp = new LinkedHashMap<>();
@@ -88,6 +108,7 @@ public class OrchestratorController {
         return resp;
     }
 
+    /** GET /api/orch/es/search?keyword=xxx —— ES 关键词 demo。 */
     @GetMapping("/es/search")
     public Map<String, Object> esSearch(@RequestParam String keyword,
                                         @RequestParam(defaultValue = "lychee") String index,
@@ -96,14 +117,6 @@ public class OrchestratorController {
         resp.put("ok", true);
         resp.put("keyword", keyword);
         resp.put("results", es.searchKeyword(index, keyword, limit));
-        return resp;
-    }
-
-    @GetMapping("/lightrag/health")
-    public Map<String, Object> lightragHealth() {
-        Map<String, Object> resp = new LinkedHashMap<>();
-        resp.put("ok", true);
-        resp.put("baseUrl", docker.describe().get("instances")); // debug info
         return resp;
     }
 }
