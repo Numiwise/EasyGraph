@@ -1,0 +1,106 @@
+server:
+  port: 8080
+  shutdown: graceful
+  servlet:
+    encoding:
+      charset: UTF-8
+      enabled: true
+      force: true
+
+spring:
+  application:
+    name: v4-lightrag
+  profiles:
+    active: local
+  servlet:
+    multipart:
+      max-file-size: 200MB
+      max-request-size: 200MB
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+      indent-output: false
+    deserialization:
+      fail-on-unknown-properties: false
+
+  # ============ 数据源（MyBatis-Plus + MySQL，v1 先注释，等 MySQL 部署后启用）============
+  # datasource:
+  #   driver-class-name: com.mysql.cj.jdbc.Driver
+  #   url: jdbc:mysql://127.0.0.1:13306/lightrag_v4?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+  #   username: lightrag
+  #   password: LightRAG2024v4
+  #   hikari:
+  #     maximum-pool-size: 20
+  #     minimum-idle: 5
+  #     connection-timeout: 30000
+
+  # ============ langchain4j OpenAI 兼容 ============
+  langchain4j:
+    open-ai:
+      chat-model:
+        base-url: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
+        api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
+        model-name: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
+        temperature: 0.7
+        max-tokens: 2048
+      streaming-chat-model:
+        base-url: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
+        api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
+        model-name: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
+
+# ============ MyBatis-Plus ============
+mybatis-plus:
+  mapper-locations: classpath*:/mapper/**/*.xml
+  type-aliases-package: com.lightrag.v4.domain
+  configuration:
+    map-underscore-to-camel-case: true
+    cache-enabled: false
+  global-config:
+    db-config:
+      id-type: ASSIGN_UUID
+      logic-delete-field: deleted_at
+      logic-delete-value: now()
+      logic-not-delete-value: null
+
+# ============ 业务配置 ============
+lightrag:
+  # Neo4j
+  neo4j:
+    uri: bolt://127.0.0.1:17687
+    user: neo4j
+    password: LightRAG2026neo4j
+  # Elasticsearch
+  elasticsearch:
+    hosts:
+      - http://127.0.0.1:19200
+    username: elastic
+    password: LightRAG2024es
+  # LightRAG Python REST API（胶水层）
+  python-base-url: http://127.0.0.1:9621
+  # Docker 编排
+  docker-host: unix:///var/run/docker.sock
+  image: ghcr.1ms.run/hkuds/lightrag:latest
+  network-name: lightrag-deploy_default
+  # LLM（与 langchain4j 共享）
+  llm:
+    binding-host: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
+    api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
+    model: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
+    embedding-model: BAAI/bge-m3
+    embedding-dim: 1024
+  # 文件存储
+  storage:
+    mode: local       # local | minio
+    local-base-path: /var/lightrag/storage
+  # 端口池
+  port-pool:
+    base: 10621
+    step: 1
+
+# ============ 日志 ============
+logging:
+  level:
+    root: INFO
+    com.lightrag.v4: DEBUG
+    org.neo4j.driver: WARN
+    co.elastic.clients: WARN

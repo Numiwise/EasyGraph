@@ -1,0 +1,12 @@
+# V4 后端 .gitignore（v4-only）
+# backend/ 由 Spring Boot + Gradle 管理
+build/
+.gradle/
+*.jar
+*.zip
+out/
+.idea/
+*.iml
+# 系统层级
+.DS_Store
+Thumbs.db
