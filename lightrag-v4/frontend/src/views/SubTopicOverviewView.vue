@@ -336,15 +336,16 @@ onMounted(loadAll);
 .ts-body { padding: 12px 18px 18px; display: flex; flex-direction: column; gap: 12px; }
 /* 总图卡：横卡占满 */
 .ts-featured :deep(.tk-card.featured) { width: 100%; }
-/* 子图卡片网格：固定三列（用户要求"荔枝这个6个应该三列两行"） */
-.ts-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+/* 子图卡片网格：宽度自适应（每卡最少 520px，放得下 3 列否则 2 列；
+   用户最新要求"卡片放不下一行胶囊就适当加长卡片"） */
+.ts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); gap: 10px; }
 
 .empty { padding: 60px 0; text-align: center; color: #64748b; }
 .empty-mini { padding: 18px 0; text-align: center; color: #94a3b8; font-size: 13px; }
 
 /* 窄屏响应式 */
 @media (max-width: 900px) {
-  .ts-grid.c3, .ts-grid.c4 { grid-template-columns: repeat(2, 1fr); }
+  .ts-grid { grid-template-columns: 1fr; }
   .ts-right { gap: 6px; }
 }
 </style>

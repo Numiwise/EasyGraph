@@ -58,7 +58,7 @@
         </div>
         <div class="s-cell">
           <div class="s-lbl">主题</div>
-          <div class="s-val"><span class="link" title="进入该主题" @click="goTopic">{{ data.topic && data.topic.title || data.file.topicId }}</span></div>
+          <div class="s-val"><span class="link" title="进入该主题图谱" @click="goTopic">{{ data.topic && data.topic.title || data.file.topicId }}</span></div>
           <div class="s-sub">{{ data.topic && data.topic.description || '（无描述）' }}</div>
         </div>
         <div class="s-cell">
@@ -198,12 +198,14 @@ const tabs = computed(() => [
 // "返回"是页面内的"‹ 返回"按钮，原地跳回文档管理
 function goBack() { router.push('/doc'); }
 
-// 点"主题"值 → 进入该主题页（新页签；用户要求"复杂各个页面，主题、子主题的值都可以调到那个主题的页面"）
+// 点"主题"值 → 进入该主题的图谱（新页签）
 function goTopic() {
+  // 用户要求"主题和子主题卡片点击可进入对应图谱"：
+  // 主题 → 该主题的总图（并集）图谱页
   const tid = data.value && data.value.file && data.value.file.topicId;
   if (!tid) return;
   const u = new URL(window.location.href);
-  u.hash = '#/topic/' + encodeURIComponent(tid);
+  u.hash = '#/graph/g00_master_all?topicId=' + encodeURIComponent(tid);
   window.open(u.toString(), '_blank');
 }
 // 点"子主题"值 → 直接进入该子图（subTopicLabel 来自后端 enrich）

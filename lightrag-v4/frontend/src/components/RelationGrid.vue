@@ -11,9 +11,9 @@
   <div :class="['rg-list', { matrix: layout === 'matrix' }]">
     <div v-if="!items || !items.length" class="empty-mini">{{ emptyText || '没有关系' }}</div>
     <!--
-      三元组卡：起点块 —连线→ 关系名 —连线→ 终点块。
-      （用户要求"左节点、关系、右节点，两个间距不同，很难看……能够看到明显的三元组，可以考虑加连线"）
-      → 左右节点做成等宽节点块，中间两段等宽连线 + 箭头，间距完全对称。
+      三元组卡：起点块 —连线— 关系名 —连线— 终点块。
+      （用户要求"连线连接两个实体，连线中间断开放入关系描述，不需要箭头"）
+      → 左右节点做成等宽节点块，中间两段等宽连线（无箭头），关系描述嵌在断开处。
       关系原文描述（relDesc）默认收起——用户要求"看到一点点，太多的由用户自己决定展开"；
       点卡片展开/收起（行高自适应）。
     -->
@@ -106,20 +106,14 @@ function extraText(r) {
 }
 .rg-src { color: #1d4ed8; background: #eff6ff; border-color: #bfdbfe; }
 .rg-tgt { color: #15803d; background: #f0fdf4; border-color: #bbf7d0; }
-/* 连线：等宽 30px 细线 + 右端箭头（两段完全一样 → 间距对称，三元组方向清晰） */
+/* 连线：等宽 30px 细线，连接左右节点，中间断开处放关系描述
+   （用户要求"连线连接两个实体，连线中间断开放入关系描述，不需要箭头"） */
 .rg-conn {
   flex: 0 0 30px;
   height: 2px;
   position: relative;
-  background: linear-gradient(90deg, #94a3b8, #64748b);
-}
-.rg-conn::after {
-  content: '';
-  position: absolute; right: -2px; top: 50%;
-  transform: translateY(-50%);
-  border-left: 7px solid #64748b;
-  border-top: 4px solid transparent;
-  border-bottom: 4px solid transparent;
+  background: #94a3b8;
+  border-radius: 2px;
 }
 .rg-rel {
   flex: 0 0 auto;

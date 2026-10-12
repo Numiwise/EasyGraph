@@ -666,15 +666,15 @@ onMounted(async () => {
   /* 11 列：序号 + 文档 + 主题 + 子主题 + 格式 + 状态 + 实体 + 关系 + 段落 + 更新 + 操作
      （洞察页文档 tab 无勾选列） */
   grid-template-columns:
-    32px           /* # */
-    minmax(0, 1.6fr) /* 文档 */
-    minmax(0, 1fr)   /* 主题 */
-    minmax(0, 1fr)   /* 子主题 */
+    30px            /* # */
+    minmax(0, 1.4fr) /* 文档（可压缩，最多 2 行） */
+    minmax(0, 0.9fr) /* 主题（可压缩，最多 2 行） */
+    minmax(0, 0.9fr) /* 子主题（可压缩，最多 2 行） */
     50px             /* 格式 */
-    70px             /* 状态 */
-    50px 50px 50px   /* 实体/关系/段落 */
-    110px            /* 更新 */
-    220px;           /* 操作（概览/详情/下载/删除 四按钮 + 留白） */
+    76px             /* 状态 */
+    48px 48px 48px   /* 实体/关系/段落 */
+    130px            /* 更新（一行放下） */
+    210px;           /* 操作（概览/详情/下载/删除 四按钮一行） */
   align-items: center; gap: 8px;
   padding: 12px 16px; font-size: 14px;
 }
@@ -683,7 +683,14 @@ onMounted(async () => {
 }
 .doc-table .t-row { border-top: 1px solid #f1f5f9; cursor: pointer; }
 .doc-table .t-row:hover { background: #f8fafc; }
-.doc-table .c-fn, .doc-table .c-topic, .doc-table .c-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 名称类列：最多 2 行折行（用户要求"太长就第二行"，把空间让给其他字段） */
+.doc-table .c-fn, .doc-table .c-topic, .doc-table .c-sub {
+  min-width: 0; overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  word-break: break-all; line-height: 1.45;
+}
+/* 更新时间：一行放下 */
+.doc-table .c-time { white-space: nowrap; font-size: 13px; }
 .doc-table .c-fmt { display: flex; justify-content: center; }
 .doc-table .c-idx { color: #94a3b8; font-size: 12px; text-align: center; font-weight: 600; }
 .doc-table .filename { font-weight: 700; color: #0f1a2a; font-size: 14px; }

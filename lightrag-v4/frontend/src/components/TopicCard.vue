@@ -55,11 +55,12 @@
       <h3>{{ title }}</h3>
       <!-- 描述：2 行截断（webkit-line-clamp） -->
       <p class="desc">{{ desc || '（无描述）' }}</p>
-      <!-- 底部统计：胶囊矩阵（用户最新要求"矩阵排列"，宽屏一行 5 个，窄屏自动流） -->
-      <div class="count-grid">
+      <!-- 底部一行：统计胶囊 + 文档管理胶囊 同一行，最右侧是"进入主题/子图"文字+箭头
+           （用户要求"统计胶囊与文档管理按钮胶囊同一行，最后侧是进入子图或者进入主题，
+           不需要胶囊包着，像之前一样文字加箭头"；放不下时卡片自动加长，胶囊不换行） -->
+      <div class="stat-row">
         <!--
-          stats 数组逐个渲染成统计胶囊；带 key 的胶囊可点击（emit 'stat'）。
-          矩阵用 grid auto-fit 1fr minmax(...) 自适应列数。
+          stats 数组逐个渲染成统计胶囊（圆胶囊）；带 key 的胶囊可点击（emit 'stat'）。
         -->
         <span
           v-for="(s, i) in stats" :key="i"
@@ -70,18 +71,15 @@
           <b>{{ s.value }}</b>
           <span class="cnt-lbl">{{ s.label }}</span>
         </span>
-        <!-- 兜底：没有任何统计时不显示统计区 -->
+        <!-- 兜底：没有任何统计时显示占位 -->
         <span v-if="!stats || !stats.length" class="count dim">暂无数据</span>
-      </div>
-      <!-- 底部动作行：文档管理按钮 + 进入动作（同一行，最后一行；用户最新要求） -->
-      <div class="foot">
+        <!-- 文档管理：与统计胶囊同款圆胶囊，跟统计同行 -->
         <el-button
           v-if="showDocsBtn"
           size="small" round class="doc-btn"
           @click.stop="$emit('docs')">📁 文档管理</el-button>
-        <el-button size="small" round class="enter-btn" @click.stop="$emit('select')">
-          {{ goText }} <span class="arr">→</span>
-        </el-button>
+        <!-- 进入动作：纯文字 + 箭头（不是按钮胶囊），最右侧 -->
+        <span class="go" @click.stop="$emit('select')">{{ goText }} <span class="arr">→</span></span>
       </div>
     </div>
   </div>
@@ -192,30 +190,29 @@ function onStatClick(s) {
   overflow: hidden;
 }
 
-/* 底部统计：胶囊一行能放就一行,放不下再换行
-   用户最新反馈"之前合适宽度很好看,改回来":用 auto-fill + 固定最小宽度 56px,
-   一行尽量铺满但不超过每个胶囊 ~60-72px,数字少的胶囊不会被拉得过长 */
-.tk-card .count-grid {
+/* 底部一行：统计胶囊（圆胶囊）+ 文档管理胶囊 + 右侧"进入 →"文字
+   用户最新反馈："统计胶囊还是用回之前的圆胶囊形状"、"统计胶囊与文档管理按钮胶囊同一行，
+   最后侧是进入子图或者进入主题……文字加箭头"。
+   flex 一行排布，放不下时卡片加长（外层网格控制），胶囊不换行。 */
+.tk-card .stat-row {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 6px;
-  align-items: stretch;
-  margin-top: auto; margin-bottom: 8px;
+  margin-top: auto;
 }
 .tk-card .count {
-  display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 1px;
-  padding: 6px 8px;
-  min-width: 56px; max-width: 96px;
+  display: inline-flex; align-items: baseline; gap: 4px;
+  padding: 4px 12px;
   flex: 0 0 auto;
   background: rgba(255, 255, 255, .18);
   border: 1px solid rgba(255, 255, 255, .32);
-  border-radius: 10px;
+  border-radius: 999px;      /* 圆胶囊形状（用户要求改回） */
   backdrop-filter: blur(4px);
 }
 .tk-card .count b {
   font-weight: 900; color: #fef3c7;
-  font-size: 15px; line-height: 1.15;
+  font-size: 14px; line-height: 1.2;
   font-variant-numeric: tabular-nums;
 }
 .tk-card .count .cnt-lbl {
@@ -223,7 +220,7 @@ function onStatClick(s) {
   white-space: nowrap;
 }
 .tk-card .count.dim { opacity: .6; font-weight: 500; }
-/* 可点击的统计胶囊（带 key）：hover 高亮 + 手型光标 + 蓝色边框，提示"这是个按钮" */
+/* 可点击的统计胶囊（带 key）：hover 高亮 + 手型光标 + 金边，提示"这是个按钮" */
 .tk-card .count.link { cursor: pointer; transition: background .15s, border-color .15s, transform .15s; }
 .tk-card .count.link:hover {
   background: rgba(255, 255, 255, .36);
@@ -231,45 +228,30 @@ function onStatClick(s) {
   transform: translateY(-2px);
   box-shadow: 0 4px 10px rgba(255, 210, 87, .25);
 }
-.tk-card .foot {
-  display: flex; align-items: center; gap: 8px;
-  font-size: 13px;
-  padding-top: 6px;
-  border-top: 1px dashed rgba(255, 255, 255, .22);
-}
-/* 底部按钮按原样:各自内容宽度,不强制 flex:1 拉满 */
-.tk-card .foot .el-button { padding: 6px 12px !important; }
-.tk-card .foot .enter-btn { margin-left: auto; }
-.tk-card .foot .doc-btn { background: rgba(255, 255, 255, .92); color: #1f2937; border: 1px solid rgba(255, 255, 255, .6); }
-.tk-card .foot .doc-btn:hover { background: #fff; color: var(--accent, #1f6feb); border-color: var(--accent, #1f6feb); }
-.tk-card .foot .enter-btn { background: var(--accent, #4fa3ff); color: #fff; border: 1px solid var(--accent, #4fa3ff); font-weight: 700; }
-.tk-card .foot .enter-btn:hover { background: #fff; color: var(--accent, #4fa3ff); }
-.tk-card .foot .arr { display: inline-block; transition: transform .18s; margin-left: 4px; }
-.tk-card .foot .enter-btn:hover .arr { transform: translateX(3px); }
-
-/* 文档管理小按钮：白底小圆角，hover 转主题色 */
+/* 文档管理：圆胶囊按钮，与统计胶囊同排 */
 .tk-card .doc-btn {
+  flex: 0 0 auto;
   background: rgba(255, 255, 255, .92); color: #1f2937;
   border: 1px solid rgba(255, 255, 255, .6);
   font-size: 11px; font-weight: 700;
-  padding: 4px 10px; border-radius: 999px;
-  margin-left: auto;
+  padding: 4px 12px; border-radius: 999px;
 }
 .tk-card .doc-btn:hover {
   background: #fff; color: var(--accent, #1f6feb);
   border-color: var(--accent, #1f6feb);
   box-shadow: 0 4px 10px rgba(31, 111, 235, .30);
 }
-
-/* 右下"进入 →"：hover 时箭头右移 */
+/* 进入动作：纯文字 + 箭头（不是按钮胶囊），靠最右（用户要求"文字加箭头更好看"） */
 .tk-card .go {
-  color: #fff; opacity: .9; font-weight: 700;
-  font-size: 12px; letter-spacing: .3px; white-space: nowrap;
   margin-left: auto;
+  flex: 0 0 auto;
+  color: #fff; opacity: .92; font-weight: 700;
+  font-size: 13px; letter-spacing: .3px; white-space: nowrap;
+  cursor: pointer;
 }
-.tk-card .doc-btn + .go { margin-left: 8px; }
 .tk-card .go .arr { display: inline-block; transition: transform .18s; margin-left: 4px; }
-.tk-card:hover .go .arr { transform: translateX(3px); }
+.tk-card .go:hover { opacity: 1; text-decoration: underline; }
+.tk-card .go:hover .arr { transform: translateX(3px); }
 
 /* ============================================================
  * variant = featured：总图横卡（整行宽，横向布局，标题更大）
@@ -286,9 +268,9 @@ function onStatClick(s) {
 .tk-card.featured .body { padding-right: 0; }
 .tk-card.featured h3 { font-size: 17px; white-space: normal; margin-bottom: 2px; }
 .tk-card.featured .desc { font-size: 12.5px; min-height: 0; margin-bottom: 4px; -webkit-line-clamp: 1; }
-.tk-card.featured .foot { margin-top: 2px; font-size: 13px; border-top-color: rgba(255, 255, 255, .32); }
+.tk-card.featured .stat-row { margin-top: 2px; }
 .tk-card.featured .count { background: rgba(255, 255, 255, .22); border-color: rgba(255, 255, 255, .4); }
-.tk-card.featured .count b { font-size: 16px; }
+.tk-card.featured .count b { font-size: 15px; }
 .tk-card.featured .count .cnt-lbl { font-size: 11px; }
 
 /* ============================================================

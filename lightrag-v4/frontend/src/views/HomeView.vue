@@ -43,8 +43,8 @@
         <el-button type="primary" round @click="goNew">创建第一个主题</el-button>
       </div>
 
-      <!-- 卡片网格：列数按数量自适应（c1..c4） -->
-      <div v-else class="card-grid" :class="'c' + colsForGrid">
+      <!-- 卡片网格：宽度自适应（放得下 3 列否则 2 列） -->
+      <div v-else class="card-grid">
         <!-- 已存在的主题卡（TopicCard 组件） -->
         <TopicCard
           v-for="t in topics" :key="t.id"
@@ -145,11 +145,7 @@ function cardStats(t) {
   ];
 }
 
-/* 列数自适应：n 主题 + 1 占位卡 = n+1；≤3 → 3 列；>3 → 4 列 */
-const colsForGrid = computed(() => {
-  const total = topics.value.length + 1;
-  return total <= 3 ? 3 : 4;
-});
+/* 列数改由 CSS auto-fit 自适应（每卡最少 520px，放得下 3 列否则 2 列） */
 
 /* ============================================================
  * 动作（页面级跳转统一新开页签——用户明确要求）
@@ -301,12 +297,11 @@ onMounted(loadAll);
   align-self: center;
 }
 
-/* ============ 卡片网格：动态列数（c1..c4） ============ */
-.card-grid { display: grid; gap: 12px; margin: 0; }
-.card-grid.c1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
-.card-grid.c2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.card-grid.c3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.card-grid.c4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+/* ============ 卡片网格：宽度自适应 ============
+   用户要求"主题卡片一行只放两个，但是如果放得下，放三个"：
+   每张卡最少 520px（保证统计胶囊+文档管理+进入文字一行放下，胶囊不换行），
+   容器够宽时 auto-fit 自动排 3 列，不够则 2 列 / 1 列。 */
+.card-grid { display: grid; gap: 12px; margin: 0; grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); }
 
 /* 加载 / 空态 */
 .empty { text-align: center; padding: 48px 0; color: #64748b; }
@@ -315,6 +310,6 @@ onMounted(loadAll);
 
 /* 窄屏响应式 */
 @media (max-width: 900px) {
-  .card-grid.c3, .card-grid.c4 { grid-template-columns: repeat(2, 1fr); }
+  .card-grid { grid-template-columns: 1fr; }
 }
 </style>

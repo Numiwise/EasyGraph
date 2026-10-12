@@ -25,7 +25,9 @@
         <WorkspaceBadge :meta="currentMeta" />
         <span class="title">{{ currentMeta.name }}</span>
       </span>
-      <el-button size="small" @click="goHome">‹ 导航</el-button>
+      <!-- 用户要求：'导航'按钮改为'首页'，再加一个返回主题页的按钮 -->
+      <el-button size="small" @click="goHome">‹ 首页</el-button>
+      <el-button size="small" @click="goTopicPage">‹ 返回主题页</el-button>
       <el-button size="small" type="primary" @click="goQuery">智能问答</el-button>
       <label class="lbl">主题</label>
       <!-- V4 主题下拉：切换后子图下拉只剩该主题下的子图，默认选总图 -->
@@ -353,8 +355,13 @@ function setStatus(ok, text) {
 function openTab(path) {
   window.open(window.location.origin + window.location.pathname + '#' + path, '_blank');
 }
-// 返回首页（"‹ 导航"按钮语义，原地跳）
+// 返回首页（"‹ 首页"按钮）
 function goHome() { router.push('/'); }
+// 返回主题页（"‹ 返回主题页"按钮；跳当前选中主题的主题详情页）
+function goTopicPage() {
+  if (!topicSel.value) { router.push('/'); return; }
+  router.push('/topic/' + encodeURIComponent(topicSel.value));
+}
 // 跳到问答页（新开页签；把当前图谱的 ws 带过去，
 //   问答页会按 ws 反查归属主题并默认选中该图谱——用户要求"子主题进入→该主题该子图"）
 function goQuery() {

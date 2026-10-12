@@ -679,20 +679,21 @@ onMounted(async () => {
 .t-head, .t-row {
   display: grid;
   /* 12 列：序号 + 勾选 + 文档 + 主题 + 子主题 + 格式 + 状态 + 实体 + 关系 + 段落 + 更新 + 操作
-     用户最新要求"列台紧凑,操作列靠右尽头,适当留白"：
-       - 三个名称(文档/主题/子主题)按可用空间 flex 自适应,各占等份空间
-       - 操作列固定 220px 容纳 4 个按钮(始终靠右,留白更多,不再挤压)
-       - 中间统计列稍紧凑 52px,状态 80px */
+     用户最新要求"更新时间列太窄加宽一行显示；名称列可以适当让空间、太长第二行；
+     其他字段一行显示清晰；删除按钮不能丢"：
+       - 三个名称列 minmax(0, fr) 可压缩 + 最多 2 行折行（把空间让给其他列）
+       - 更新 130px 保证 "2026-10-12 18:50" 一行放下
+       - 操作 210px 固定放 4 个按钮（表格最小宽 ~800px，任何屏幕都不裁切） */
   grid-template-columns:
-    32px 32px                /* 序号 / 勾选(略紧凑) */
-    minmax(110px, 1.2fr)     /* 文档 */
-    minmax(80px, 0.9fr)      /* 主题 */
-    minmax(80px, 0.9fr)      /* 子主题 */
-    48px                      /* 格式(略紧凑) */
-    78px                      /* 状态 */
-    52px 52px 52px            /* 实体 / 关系 / 段落(略紧凑) */
-    110px                     /* 更新(略紧凑) */
-    220px;                    /* 操作(更宽 → 容纳 4 个按钮 + 留白) */
+    30px 30px               /* 序号 / 勾选 */
+    minmax(0, 1.4fr)        /* 文档（可压缩，最多 2 行） */
+    minmax(0, 0.9fr)        /* 主题（可压缩，最多 2 行） */
+    minmax(0, 0.9fr)        /* 子主题（可压缩，最多 2 行） */
+    50px                     /* 格式 */
+    76px                     /* 状态 */
+    48px 48px 48px           /* 实体 / 关系 / 段落 */
+    130px                    /* 更新（一行放下） */
+    210px;                   /* 操作（概览/详情/下载/删除 一行） */
   align-items: center; gap: 8px;
   padding: 12px 16px;
 }
@@ -713,8 +714,14 @@ onMounted(async () => {
 .fmt-docx { background: #dcfce7; color: #15803d; }
 .fmt-txt  { background: #fef3c7; color: #b45309; }
 .c-idx { color: #94a3b8; font-size: 12px; text-align: center; font-weight: 600; }
-/* 名称类列：超长省略号截断（不撑宽列，保证操作列不换行） */
-.c-fn, .c-topic, .c-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 名称类列：最多 2 行折行显示（用户要求"太长就第二行"，把空间让给其他字段） */
+.c-fn, .c-topic, .c-sub {
+  min-width: 0; overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  word-break: break-all; line-height: 1.45;
+}
+/* 更新时间：加宽后一行放下，不折行 */
+.c-time { white-space: nowrap; font-size: 13px; color: #34465c; }
 /* 操作列：强制单行 + 紧凑按钮间距（4 个 link 按钮一行放下） */
 .c-act { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; white-space: nowrap; }
 .c-act :deep(.el-button) { padding: 0 6px; margin-left: 0; font-size: 12px; }
@@ -734,6 +741,7 @@ onMounted(async () => {
 .status {
   display: inline-block; padding: 2px 8px; border-radius: 999px;
   font-size: 11px; font-weight: 700; background: #f1f5f9; color: #475569;
+  white-space: nowrap;
 }
 .status.s-extracted { background: #dcfce7; color: #15803d; }
 .status.s-processing { background: #fef3c7; color: #b45309; }

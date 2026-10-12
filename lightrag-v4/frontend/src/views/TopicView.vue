@@ -47,7 +47,7 @@
 
       <!-- 子图网格标题 + 卡片 -->
       <div ref="subGridRef" class="sub-title">专题子图<span>点选查看详情；每个子图可单独进入图谱或看文档</span></div>
-      <div class="sub-grid" :class="'c' + subCols">
+      <div class="sub-grid">
         <!-- 每个 sub_topic 一张 TopicCard（normal 变体）；统计胶囊带 key 可点 -->
         <TopicCard
           v-for="m in subCards" :key="m.id"
@@ -107,7 +107,6 @@ const subs = ref([]);
  * ============================================================================
  * topicId —— URL 中的 :id
  * subCards —— 把 subs 映射成 TopicCard 的 props（含颜色 + 统计）
- * subCols  —— 子图网格列数（按数量决定）
  * ============================================================================ */
 const topicId = computed(() => route.params.id);
 
@@ -165,19 +164,7 @@ function subCardStats(m) {
   ];
 }
 
-/* 动态列数：按子图数量决定（V2.3 同款逻辑） */
-const subCols = computed(() => {
-  const n = subCards.value.length;
-  if (n <= 1) return 1;
-  if (n === 2 || n === 4) return 2;
-  if (n === 3 || n === 6 || n === 9) return 3;
-  let best = 2;
-  for (let c = 4; c >= 2; c--) {
-    const rows = Math.ceil(n / c);
-    if (c * (rows - 1) >= n - 1) best = c;
-  }
-  return best;
-});
+/* 列数改由 CSS auto-fit 自适应（每卡最少 520px，放得下 3 列否则 2 列） */
 
 /* ============================================================================
  * 配色字典（V2.3 同款）
@@ -371,14 +358,10 @@ onMounted(() => {
     align-self: center;
 }
 
-/* 子图网格：动态列数 */
-.sub-grid { display: grid; gap: 12px; margin: 0; }
-.sub-grid.c1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
-.sub-grid.c2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.sub-grid.c3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.sub-grid.c4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+/* 子图网格：宽度自适应（每卡最少 520px，放得下 3 列否则 2 列） */
+.sub-grid { display: grid; gap: 12px; margin: 0; grid-template-columns: repeat(auto-fit, minmax(520px, 1fr)); }
 @media (max-width: 720px) {
-    .sub-grid.c3, .sub-grid.c4 { grid-template-columns: repeat(2, 1fr); }
+    .sub-grid { grid-template-columns: 1fr; }
 }
 
 /* ============ 底部操作按钮组 ============ */
