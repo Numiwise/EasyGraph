@@ -99,6 +99,7 @@
               <el-button size="small" link @click="openInfo(d)">概览</el-button>
               <el-button size="small" link @click="openDoc(d)">详情</el-button>
               <el-button size="small" link @click="downloadDoc(d)">下载</el-button>
+              <el-button size="small" link type="danger" @click="delDoc(d)">删除</el-button>
             </div>
           </div>
         </div>
@@ -115,7 +116,8 @@
     </div>
 
     <!-- 块详情弹窗：全文 + 所属文档 + 该块的实体/关系（用户要求"点击块进入块详情"） -->
-    <el-dialog v-model="chunkDlgOpen" title="块详情" width="760px" :close-on-click-modal="false">
+    <!-- close-on-click-modal=true 让点两侧空白关闭弹窗（用户最新要求） -->
+    <el-dialog v-model="chunkDlgOpen" title="块详情" width="760px" :close-on-click-modal="true">
       <div v-if="chunkLoading" class="dlg-loading">加载中…</div>
       <div v-else-if="chunkInfo" class="dlg-body">
         <!-- 块 id -->
@@ -292,6 +294,19 @@ async function downloadDoc(d) {
     URL.revokeObjectURL(url);
   } catch (e) {
     alert('下载失败：' + (e.message || e));
+  }
+}
+
+// 文档行"删除"按钮（用户要求"文档列表每条记录右侧缺了删除按钮，只剩下批量"）：
+// 与 DocView.delOne 一致 —— confirm 后软删，刷新当前主题洞察数据
+async function delDoc(d) {
+  if (!d || !d.id) return;
+  if (!confirm('确认删除文档 "' + d.filename + '"？\n（软删，文件本体仍在对象存储）')) return;
+  try {
+    await fetch('/api/docs/' + encodeURIComponent(d.id), { method: 'DELETE' });
+    await load();
+  } catch (e) {
+    alert('删除失败：' + (e.message || e));
   }
 }
 
@@ -659,9 +674,9 @@ onMounted(async () => {
     70px             /* 状态 */
     50px 50px 50px   /* 实体/关系/段落 */
     110px            /* 更新 */
-    170px;           /* 操作（概览/详情/下载 三按钮） */
+    220px;           /* 操作（概览/详情/下载/删除 四按钮 + 留白） */
   align-items: center; gap: 8px;
-  padding: 10px 12px; font-size: 14px;
+  padding: 12px 16px; font-size: 14px;
 }
 .doc-table .t-head {
   background: #f1f5f9; color: #475569; font-weight: 700; font-size: 13px;
@@ -671,15 +686,16 @@ onMounted(async () => {
 .doc-table .c-fn, .doc-table .c-topic, .doc-table .c-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .doc-table .c-fmt { display: flex; justify-content: center; }
 .doc-table .c-idx { color: #94a3b8; font-size: 12px; text-align: center; font-weight: 600; }
-.doc-table .filename { font-weight: 600; color: #1f2937; }
-.doc-table .t-title { color: #1f2937; font-weight: 600; }
-.doc-table .sub { font-size: 11px; color: #6366f1; }
+.doc-table .filename { font-weight: 700; color: #0f1a2a; font-size: 14px; }
+/* 三个名称(文档/主题/子主题)统一字体颜色 + 统一字号 + 统一字重 —— 用户要求"一致" */
+.doc-table .t-title { color: #0f1a2a; font-weight: 700; font-size: 14px; }
+.doc-table .sub { color: #0f1a2a; font-weight: 700; font-size: 14px; }
 .doc-table .c-sub .dim { font-size: 11px; color: #94a3b8; }
-/* 可跳转的主题/子主题按钮样式（hover 蓝色下划线） */
-.doc-table .link { cursor: pointer; transition: color .15s; }
+/* 可跳转的主题/子主题按钮样式（默认与名称同色,hover 蓝色下划线） */
+.doc-table .link { cursor: pointer; transition: color .15s, text-decoration .15s; }
 .doc-table .link:hover { color: #1f6feb !important; text-decoration: underline; }
-.doc-table .c-act { display: flex; flex-wrap: nowrap; align-items: center; gap: 0; white-space: nowrap; }
-.doc-table .c-act :deep(.el-button) { padding: 0 4px; margin-left: 0; font-size: 12px; }
+.doc-table .c-act { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; white-space: nowrap; }
+.doc-table .c-act :deep(.el-button) { padding: 0 6px; margin-left: 0; font-size: 12px; }
 .doc-table .num { font-size: 14px; font-weight: 700; color: #0f1a2a; text-align: center; font-variant-numeric: tabular-nums; }
 .doc-table .fmt {
   display: inline-block; min-width: 28px; padding: 1px 6px; border-radius: 4px;

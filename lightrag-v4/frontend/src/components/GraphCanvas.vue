@@ -139,11 +139,11 @@
       <div class="gc-legend">
         <!--
           legend-dot：图例项
-            :span="c" = "人物" / "地点" 等
-            :style="{ background: c }"：内联色块背景
+            p.type = 实体类型名（"人物" / "地点" / "事件" 等）
+            颜色走 entityTypePalette —— 与图谱节点/标签同一套 {bg, fg}
         -->
-        <span v-for="(c, t) in TYPE_COLOR" :key="t" class="legend-dot">
-          <span :style="{ background: c }" class="dot"></span>{{ t }}
+        <span v-for="p in ENTITY_TYPE_PALETTE" :key="p.type" class="legend-dot">
+          <span :style="{ background: p.bg, borderColor: p.fg }" class="dot"></span>{{ p.type }}
         </span>
       </div>
       <!--
@@ -167,6 +167,7 @@
  * ============================================================================
  */
 import { ref, reactive, computed, watch, nextTick, defineProps, defineEmits } from 'vue';
+import { ENTITY_TYPE_PALETTE, graphNodeColor, graphEdgeColor } from '../utils/entityTypePalette';
 
 /* ============================================================================
  * Props 定义
@@ -588,43 +589,18 @@ function truncate(s, max) {
 }
 
 /* ============================================================================
- * 节点配色：按 entity_type 选颜色（未知类型用 hash 分配灰白）
+ * 节点/边配色：统一走 entityTypePalette（V2.3 全局配色板）
  * ----------------------------------------------------------------------------
- *   已知类型（人/地/机构/...） → 固定色
- *   未知类型 → hash 选一个 keys[] 里的颜色（避免所有未知名都长一样）
+ *   图谱节点 / 实体标签 / 图例 = 同一套 {bg, fg} 双色
+ *   图谱边 = graphEdgeColor 单独调色板（区别性强）
  * ============================================================================
  */
-const TYPE_COLOR = {
-    '人物':   '#ede9fe', '地点':   '#d1fae5', '机构':   '#cffafe',
-    '事件':   '#fed7aa', '制度':   '#fce7f3', '典故':   '#f3e8ff',
-    '文献':   '#dbeafe', '诗词':   '#e0e7ff', '荔枝':   '#fee2e2',
-    '品种':   '#dcfce7', '城市':   '#ccfbf1', '官职':   '#f3e8ff',
-    '朝代':   '#fef3c7', '其他':   '#e2e8f0'
-};
-
 function nodeColor(t) {
     if (!t) return { background: '#e2e8f0', border: '#64748b' };
-    // 已知类型直接命中
-    if (TYPE_COLOR[t]) return { background: TYPE_COLOR[t], border: '#1e293b' };
-    // 未知类型：hash 分配 keys[] 里某一个
-    const keys = Object.keys(TYPE_COLOR);
-    const idx = Math.abs(hashStr(t)) % keys.length;
-    return { background: TYPE_COLOR[keys[idx]], border: '#1e293b' };
+    return graphNodeColor(t);
 }
-
-/* 边配色：按 rel 类型选颜色（与 HomeView / TopicView 配色一致） */
 function edgeColor(rel) {
-    if (!rel) return '#cbd5e1';
-    const palette = ['#94a3b8', '#64748b', '#ef4444', '#f59e0b', '#10b981', '#3b82f6', '#8b5cf6'];
-    const idx = Math.abs(hashStr(rel)) % palette.length;
-    return palette[idx];
-}
-
-/* 字符串 hash 函数（hashStr 在多处复用） */
-function hashStr(s) {
-    let h = 0;
-    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
-    return h;
+    return graphEdgeColor(rel);
 }
 
 /* ============================================================================

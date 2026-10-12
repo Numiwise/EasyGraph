@@ -23,7 +23,7 @@
 -->
 <template>
   <el-dialog :model-value="modelValue" title="文档概览" width="640px"
-             :close-on-click-modal="false" class="info-dialog"
+             :close-on-click-modal="true" class="info-dialog"
              @update:model-value="$emit('update:modelValue', $event)">
     <div v-if="loading" class="info-loading">加载中…</div>
     <div v-else-if="info && info.file" class="info-body">

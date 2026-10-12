@@ -192,12 +192,12 @@ function onStatClick(s) {
   overflow: hidden;
 }
 
-/* 底部统计：胶囊矩阵（用户最新要求"矩阵排列"）
-   宽屏 → 一行 5 列；窄屏 → 自动流（2/3/4 列）
-   每列等宽居中显示数字 + 标签，hover 高亮提示可点 */
+/* 底部统计：胶囊一行能放就一行,放不下再换行
+   用户最新反馈"之前合适宽度很好看,改回来":用 auto-fill + 固定最小宽度 56px,
+   一行尽量铺满但不超过每个胶囊 ~60-72px,数字少的胶囊不会被拉得过长 */
 .tk-card .count-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   align-items: stretch;
   margin-top: auto; margin-bottom: 8px;
@@ -205,12 +205,13 @@ function onStatClick(s) {
 .tk-card .count {
   display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 1px;
-  padding: 6px 4px;
+  padding: 6px 8px;
+  min-width: 56px; max-width: 96px;
+  flex: 0 0 auto;
   background: rgba(255, 255, 255, .18);
   border: 1px solid rgba(255, 255, 255, .32);
   border-radius: 10px;
   backdrop-filter: blur(4px);
-  min-width: 0;
 }
 .tk-card .count b {
   font-weight: 900; color: #fef3c7;
@@ -236,8 +237,9 @@ function onStatClick(s) {
   padding-top: 6px;
   border-top: 1px dashed rgba(255, 255, 255, .22);
 }
-/* 两个底部按钮各占一半（gap 自适应），最后一行（用户要求"文档管理、进入子图时最后一行"） */
-.tk-card .foot .el-button { flex: 1 1 0; min-width: 0; padding: 6px 8px !important; }
+/* 底部按钮按原样:各自内容宽度,不强制 flex:1 拉满 */
+.tk-card .foot .el-button { padding: 6px 12px !important; }
+.tk-card .foot .enter-btn { margin-left: auto; }
 .tk-card .foot .doc-btn { background: rgba(255, 255, 255, .92); color: #1f2937; border: 1px solid rgba(255, 255, 255, .6); }
 .tk-card .foot .doc-btn:hover { background: #fff; color: var(--accent, #1f6feb); border-color: var(--accent, #1f6feb); }
 .tk-card .foot .enter-btn { background: var(--accent, #4fa3ff); color: #fff; border: 1px solid var(--accent, #4fa3ff); font-weight: 700; }

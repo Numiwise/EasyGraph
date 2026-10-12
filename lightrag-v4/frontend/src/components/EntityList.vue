@@ -12,11 +12,12 @@
     <!--
       每张卡：名字 + 类型胶囊 + 描述（默认截断 2 行，点卡片展开全文；用户要求"太长的话用户点开可往下看，
       展开后行高适应"）。list 模式也支持点击展开。
+      类型胶囊用全局 entityTypePalette —— 图谱节点/标签/图例都是同一套配色
     -->
     <div v-for="(e, i) in items" :key="e.name + i" class="el-item" @click="toggle(i)">
       <div class="el-head">
           <span class="el-name">{{ e.name }}</span>
-          <span class="el-type">{{ e.type || '其他' }}</span>
+          <span class="el-type" :style="{ background: typeColor(e.type).bg, color: typeColor(e.type).fg }">{{ e.type || '其他' }}</span>
         </div>
       <div class="el-desc" :class="{ open: opened[i] }" :title="e.description">{{ e.description || '（暂无描述）' }}</div>
       <div v-if="e.filePath" class="el-path">📄 {{ baseName(e.filePath) }}</div>
@@ -26,12 +27,14 @@
 
 <script setup>
 import { reactive } from 'vue';
+import { entityTypeColor } from '../utils/entityTypePalette';
 defineProps({
   items:     { type: Array,  default: () => [] },
   emptyText: { type: String, default: '' },
   // list = 一行一条；matrix = 三列紧凑卡片（用户要求"实体也是三列"）
   layout:    { type: String, default: 'list' }
 });
+function typeColor(t) { return entityTypeColor(t); }
 // 每张卡"描述是否展开"（默认截断，点击展开/收起；行高自适应）
 const opened = reactive({});
 function toggle(i) { opened[i] = !opened[i]; }
@@ -52,8 +55,9 @@ function baseName(p) {
 .el-list .el-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .el-name { font-weight: 700; color: #0f1a2a; word-break: break-all; font-size: 14px; }
 .el-type {
-  font-size: 12px; color: #4338ca; background: #e0e7ff; padding: 3px 10px;
+  font-size: 12px; padding: 3px 10px;
   border-radius: 999px; font-weight: 700;
+  /* 颜色由 entityTypePalette 提供（每种实体类型唯一配色） */
 }
 .el-desc { color: #34465c; line-height: 1.7; font-size: 13px;
   display: -webkit-box; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;

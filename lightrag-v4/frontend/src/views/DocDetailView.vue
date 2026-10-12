@@ -159,9 +159,12 @@ async function onTopicChange(val) {
   subTopics.value = [];
   if (!val) { docsForSwitch.value = []; return; }
   try {
-    const r = await fetch('/api/topics/' + encodeURIComponent(val) + '/sub-topics');
+    // 修正：后端端点是 /sub_topics（下划线），响应字段是 sub_topics（snake_case）
+    // 之前写成 /sub-topics + j.subTopics 导致列表永远为空 → 预选子主题在下拉里
+    // 找不到匹配项，只能显示 st_xxx 代号（用户要求"子主题筛选框显示名称而不是代号"）
+    const r = await fetch('/api/topics/' + encodeURIComponent(val) + '/sub_topics');
     const j = await r.json();
-    if (j && j.ok) subTopics.value = j.subTopics || j.items || j.list || [];
+    if (j && j.ok) subTopics.value = j.sub_topics || j.subTopics || j.items || j.list || [];
   } catch (_) {}
   refreshDocSwitch();
 }

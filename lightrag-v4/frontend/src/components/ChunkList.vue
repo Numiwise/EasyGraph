@@ -11,22 +11,18 @@
     <div v-for="(c, i) in items" :key="c.chunkId || i" class="cl-item">
       <div class="cl-head">
         <span class="cl-idx">第 {{ (c.chunkIdx != null && c.chunkIdx >= 0) ? (c.chunkIdx + 1) : (i + 1) }} 段</span>
-        <el-button v-if="c.content" size="small" link @click="toggle(c.chunkId)">
-          {{ isOpen(c.chunkId) ? '收起 ▴' : '展开 ▾' }}
-        </el-button>
+        <!-- 默认全文展开（用户要求："块都是展开的,现在折叠只看到序号,很难看"） -->
+        <span v-if="c.content" class="cl-len">全文 {{ c.content.length }} 字</span>
       </div>
-      <div v-if="c.contentPreview" class="cl-preview">{{ c.contentPreview }}</div>
-      <div v-if="isOpen(c.chunkId) && c.content" class="cl-full">{{ c.content }}</div>
-      <div v-else-if="!c.contentPreview && !c.content" class="cl-empty">该段暂无文本（可能未抽取成功）</div>
+      <!-- 默认展示全文(行高自适应);如超 600 字,卡片内滚动 -->
+      <div v-if="c.content" class="cl-full">{{ c.content }}</div>
+      <div v-else-if="c.contentPreview" class="cl-preview">{{ c.contentPreview }}</div>
+      <div v-else class="cl-empty">该段暂无文本（可能未抽取成功）</div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { reactive as _reactive } from 'vue';
-const openMap = _reactive({});
-function isOpen(id) { return !!openMap[id]; }
-function toggle(id) { openMap[id] = !openMap[id]; }
 defineProps({
   items:     { type: Array,  default: () => [] },
   emptyText: { type: String, default: '' },
@@ -49,6 +45,7 @@ defineProps({
   flex: 0 0 auto; min-width: 92px; text-align: center; font-size: 12px; color: #4338ca;
   background: #e0e7ff; border-radius: 999px; padding: 3px 10px; font-weight: 700;
 }
+.cl-len { font-size: 11px; color: #94a3b8; margin-left: auto; }
 .cl-preview {
   font-size: 13px; color: #34465c; line-height: 1.8;
   padding: 6px 0; border-top: 1px dashed #e5e7eb; margin-top: 4px;
@@ -57,7 +54,7 @@ defineProps({
 .cl-full {
   font-size: 13px; color: #0f1a2a; line-height: 1.85; white-space: pre-wrap;
   background: #fff; border: 1px solid #e5e7eb; border-radius: 6px;
-  padding: 10px 14px; margin-top: 8px; max-height: 360px; overflow-y: auto;
+  padding: 10px 14px; margin-top: 8px; max-height: 600px; overflow-y: auto;
 }
 .cl-empty { font-size: 12px; color: #94a3b8; padding: 6px 0; }
 .empty-mini { padding: 24px 0; color: #94a3b8; text-align: center; font-size: 14px; }

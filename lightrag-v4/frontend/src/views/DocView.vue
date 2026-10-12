@@ -679,22 +679,22 @@ onMounted(async () => {
 .t-head, .t-row {
   display: grid;
   /* 12 列：序号 + 勾选 + 文档 + 主题 + 子主题 + 格式 + 状态 + 实体 + 关系 + 段落 + 更新 + 操作
-     用户最新要求"操作等字段靠右到屏幕边，整体充满；空间有多适当放给三个名称"：
-       - 三个名称（文档/主题/子主题）按可用空间 flex 自适应，最少各 80px，多余空间分给文档
-       - 操作列固定 200px 容纳 4 个按钮（始终在屏幕右边，不换行）
-       - 其余字段固定 */
+     用户最新要求"列台紧凑,操作列靠右尽头,适当留白"：
+       - 三个名称(文档/主题/子主题)按可用空间 flex 自适应,各占等份空间
+       - 操作列固定 220px 容纳 4 个按钮(始终靠右,留白更多,不再挤压)
+       - 中间统计列稍紧凑 52px,状态 80px */
   grid-template-columns:
-    36px 36px       /* 序号 / 勾选（扩大一点点更舒适） */
-    minmax(120px, 1.7fr)  /* 文档（多占空间） */
-    minmax(90px,  0.9fr)  /* 主题 */
-    minmax(90px,  0.9fr)  /* 子主题 */
-    56px             /* 格式 */
-    76px             /* 状态 */
-    56px 56px 56px   /* 实体 / 关系 / 段落 */
-    120px            /* 更新 */
-    200px;           /* 操作（固定 → 永远靠右边） */
-  align-items: center; gap: 6px;
-  padding: 10px 10px;
+    32px 32px                /* 序号 / 勾选(略紧凑) */
+    minmax(110px, 1.2fr)     /* 文档 */
+    minmax(80px, 0.9fr)      /* 主题 */
+    minmax(80px, 0.9fr)      /* 子主题 */
+    48px                      /* 格式(略紧凑) */
+    78px                      /* 状态 */
+    52px 52px 52px            /* 实体 / 关系 / 段落(略紧凑) */
+    110px                     /* 更新(略紧凑) */
+    220px;                    /* 操作(更宽 → 容纳 4 个按钮 + 留白) */
+  align-items: center; gap: 8px;
+  padding: 12px 16px;
 }
 .c-cnt .cnt-row { display: flex; align-items: baseline; gap: 4px; line-height: 1.5; }
 .c-cnt .cnt-row b { font-size: 14px; color: #0f1a2a; }
@@ -716,19 +716,19 @@ onMounted(async () => {
 /* 名称类列：超长省略号截断（不撑宽列，保证操作列不换行） */
 .c-fn, .c-topic, .c-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 操作列：强制单行 + 紧凑按钮间距（4 个 link 按钮一行放下） */
-.c-act { display: flex; flex-wrap: nowrap; align-items: center; gap: 0; white-space: nowrap; }
-.c-act :deep(.el-button) { padding: 0 4px; margin-left: 0; font-size: 12px; }
+.c-act { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; white-space: nowrap; }
+.c-act :deep(.el-button) { padding: 0 6px; margin-left: 0; font-size: 12px; }
 .t-head {
   background: #f1f5f9; color: #475569; font-weight: 700; font-size: 13px;
 }
 .t-row { border-top: 1px solid #f1f5f9; font-size: 14px; cursor: pointer; }
 .t-row:hover { background: #f8fafc; }
 .filename { font-weight: 700; color: #0f1a2a; font-size: 14px; }
-.t-title { color: #1f6feb; font-weight: 700; font-size: 14px; }
-.sub   { color: #1f6feb; font-weight: 700; font-size: 14px; }
-/* 可跳转的主题/子主题按钮样式：蓝色 + hover 加下划线（行业实践：链接都带颜色） */
-.link { cursor: pointer; transition: color .15s; }
-.link:hover { color: #1857c0 !important; text-decoration: underline; }
+/* 三个名称(文档/主题/子主题)统一字体颜色 + 统一字号 + 统一字重 —— 用户要求"一致" */
+.t-title, .sub { color: #0f1a2a; font-weight: 700; font-size: 14px; }
+/* 可跳转的主题/子主题按钮样式：hover 加蓝色 + 下划线(行业实践:链接带颜色,但默认是文档名同色) */
+.link { cursor: pointer; transition: color .15s, text-decoration .15s; }
+.link:hover { color: #1f6feb !important; text-decoration: underline; }
 .c-sub .dim { font-size: 11px; color: #94a3b8; }
 
 .status {
