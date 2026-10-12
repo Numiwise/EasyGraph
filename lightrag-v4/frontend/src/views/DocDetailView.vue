@@ -56,18 +56,18 @@
           <div class="s-val">{{ data.file.filename }}</div>
           <div class="s-sub">{{ fmtTime(data.file.updatedAt) }}</div>
         </div>
-        <div class="s-cell">
+        <div class="s-cell" style="cursor: pointer" title="进入该主题图谱" @click="goTopic">
           <div class="s-lbl">主题</div>
-          <div class="s-val"><span class="link" title="进入该主题图谱" @click="goTopic">{{ data.topic && data.topic.title || data.file.topicId }}</span></div>
+          <div class="s-val"><span class="link">{{ data.topic && data.topic.title || data.file.topicId }}</span></div>
           <div class="s-sub">{{ data.topic && data.topic.description || '（无描述）' }}</div>
         </div>
-        <div class="s-cell">
+        <div class="s-cell" :style="{ cursor: data.subTopicName ? 'pointer' : 'default' }" :title="data.subTopicName ? '进入该子图图谱' : ''" @click="data.subTopicName && goSubGraph()">
           <div class="s-lbl">子主题</div>
           <div class="s-val">
-            <span v-if="data.subTopicName" class="link" title="进入该子图" @click="goSubGraph">{{ data.subTopicName }}</span>
+            <span v-if="data.subTopicName" class="link">{{ data.subTopicName }}</span>
             <span v-else class="dim">未细分（主题总图）</span>
           </div>
-          <div class="s-sub">{{ data.subTopicName ? '已归属该子主题（点击查看图谱）' : '并集（所有子图）' }}</div>
+          <div class="s-sub">{{ data.subTopicName ? '点击进入子图图谱' : '并集（所有子图）' }}</div>
         </div>
         <div class="s-cell">
           <div class="s-lbl">抽取段落</div>
@@ -88,9 +88,8 @@
       </div>
 
       <div class="dd-body">
-        <!-- 块（带原文文本；用户要求"看的块只是块名称，而不是块具体文本，请修正"） -->
-        <!-- V4 升级：与洞察页用同一布局——固定三列 matrix（用户最新要求"两个页面的布局设计一致"） -->
-        <div v-if="activeTab === 'chunks'">
+        <!-- 块（点击卡片非按钮区域弹出块详情弹窗，与主题洞察一致） -->
+        <div v-if="activeTab === 'chunks'" @click.capture="onChunkClick">
           <ChunkList :items="data.chunkItems" layout="matrix" empty-text="该文档没有块" />
         </div>
 
@@ -99,11 +98,52 @@
           <EntityList :items="data.entities" layout="matrix" empty-text="没有实体" />
         </div>
 
-        <!-- 关系列表（用户要求："连线写着 directed 的关系，不对，应该给出具体文本讲的关系名称"） -->
+        <!-- 关系列表 -->
         <div v-else-if="activeTab === 'relations'">
           <RelationGrid :items="data.relations" layout="matrix" empty-text="没有关系" />
         </div>
       </div>
+
+      <!-- 块详情弹窗（与主题洞察页同款） -->
+      <el-dialog v-model="chunkDlgOpen" title="块详情" width="760px" :close-on-click-modal="true">
+        <div v-if="chunkLoading" class="dlg-loading">加载中…</div>
+        <div v-else-if="chunkInfo" class="dlg-body">
+          <div class="dlg-sec">
+            <div class="dlg-lbl">块编号</div>
+            <div class="dlg-mono">{{ chunkInfo.chunkId }}</div>
+          </div>
+          <div class="dlg-sec">
+            <div class="dlg-lbl">所属文档</div>
+            <div v-if="!chunkInfo.docs || !chunkInfo.docs.length" class="dlg-dim">未匹配到文档记录</div>
+            <div v-for="doc in chunkInfo.docs" :key="doc.id" class="dlg-doc">
+              <span class="dd-name">{{ doc.filename }}</span>
+              <span class="dd-topic">{{ doc.topicTitle }}</span>
+              <span v-if="doc.subTopicName" class="dd-sub">{{ doc.subTopicName }}</span>
+            </div>
+          </div>
+          <div class="dlg-sec">
+            <div class="dlg-lbl">原文内容</div>
+            <div class="dlg-text">{{ chunkInfo.content || '（暂无文本）' }}</div>
+          </div>
+          <div class="dlg-sec">
+            <div class="dlg-lbl">该块涉及的实体（{{ (chunkInfo.entities || []).length }}）</div>
+            <div v-if="!chunkInfo.entities || !chunkInfo.entities.length" class="dlg-dim">无</div>
+            <div v-for="(e, i) in (chunkInfo.entities || [])" :key="i" class="dlg-ent">
+              <span class="de-name">{{ e.name }}</span>
+              <span class="de-type">{{ e.type }}</span>
+            </div>
+          </div>
+          <div class="dlg-sec">
+            <div class="dlg-lbl">该块涉及的关系（{{ (chunkInfo.relations || []).length }}）</div>
+            <div v-if="!chunkInfo.relations || !chunkInfo.relations.length" class="dlg-dim">无</div>
+            <div v-for="(r, i) in (chunkInfo.relations || [])" :key="i" class="dlg-rel">
+              <span class="dr-src">{{ r.source }}</span>
+              <span class="dr-rel">{{ r.rel || r.keywords || '' }}</span>
+              <span class="dr-tgt">{{ r.target }}</span>
+            </div>
+          </div>
+        </div>
+      </el-dialog>
     </template>
   </div>
 </template>
@@ -132,6 +172,10 @@ const data = ref(null);
 const loading = ref(true);
 // 当前激活的 tab
 const activeTab = ref('chunks');
+// 块详情弹窗状态（与主题洞察页一致）
+const chunkDlgOpen = ref(false);
+const chunkLoading = ref(false);
+const chunkInfo = ref(null);
 // 块"展开 / 收起"状态：key = chunkId
 const expanded = ref({});
 
@@ -194,6 +238,32 @@ const tabs = computed(() => [
   { key: 'entities',  label: '实体',   count: data.value?.entityCount  || (data.value?.entities  || []).length },
   { key: 'relations', label: '关系',   count: data.value?.relationCount|| (data.value?.relations || []).length }
 ]);
+
+// 块详情弹窗（与主题洞察页 openChunk 一致）
+async function openChunkDetail(c) {
+  if (!c || !c.chunkId) return;
+  chunkDlgOpen.value = true;
+  chunkLoading.value = true;
+  chunkInfo.value = null;
+  try {
+    const r = await fetch('/api/chunks/' + encodeURIComponent(c.chunkId) + '/detail');
+    const j = await r.json();
+    chunkInfo.value = j && j.ok ? j : null;
+  } catch (e) {
+    chunkInfo.value = null;
+  } finally {
+    chunkLoading.value = false;
+  }
+}
+// 块卡片点击（capture 阶段拦截：点击展开按钮不触发，点击卡片其它位置弹出块详情）
+function onChunkClick(e) {
+  if (e.target.closest('button')) return;
+  const card = e.target.closest('.cl-item');
+  if (!card) return;
+  const idx = Array.from(card.parentNode.children).indexOf(card);
+  const chunks = data.value && data.value.chunkItems;
+  if (chunks && chunks[idx]) openChunkDetail(chunks[idx]);
+}
 
 // "返回"是页面内的"‹ 返回"按钮，原地跳回文档管理
 function goBack() { router.push('/doc'); }
@@ -377,6 +447,13 @@ watch(() => filter.value.subTopicId, () => refreshDocSwitch());
   border: 1px solid #c5d4e8; box-shadow: 0 4px 14px rgba(31, 45, 61, .08);
   backdrop-filter: blur(4px);
   position: relative; overflow: hidden;
+  transition: transform .15s, box-shadow .15s, border-color .15s;
+}
+/* 可点击的摘要卡：hover 上浮 + 描边变蓝（与 TopicCard 同款交互） */
+.s-cell[style*="cursor: pointer"]:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 20px rgba(31, 111, 235, .15);
+  border-color: #93b4e8;
 }
 /* 每格顶部 3px 彩色渐变条（按列 index 上不同色） */
 .s-cell::before {
@@ -487,4 +564,24 @@ watch(() => filter.value.subTopicId, () => refreshDocSwitch());
   font-size: 11px; color: #6b7280; line-height: 1.6;
   padding: 4px 0 4px 32px; opacity: 0.85;
 }
+/* ===== 块详情弹窗样式（与主题洞察页同款） ===== */
+.dlg-loading { text-align: center; padding: 30px 0; color: #64748b; }
+.dlg-body { display: flex; flex-direction: column; gap: 14px; }
+.dlg-lbl { font-size: 11px; color: #64748b; font-weight: 700; margin-bottom: 4px; text-transform: uppercase; letter-spacing: .5px; }
+.dlg-mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: #475569; word-break: break-all; }
+.dlg-dim { font-size: 12px; color: #94a3b8; }
+.dlg-text { font-size: 13px; color: #1f2937; line-height: 1.8; white-space: pre-wrap; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 14px; max-height: 400px; overflow-y: auto; }
+.dlg-doc { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; background: #f8fafc; cursor: pointer; font-size: 13px; }
+.dlg-doc:hover { background: #e0e7ff; }
+.dd-name { font-weight: 700; color: #1f2937; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dd-topic { font-size: 11px; color: #6366f1; }
+.dd-sub { font-size: 11px; color: #8b5cf6; }
+.dlg-ent { display: inline-flex; align-items: center; gap: 6px; margin: 0 8px 6px 0; }
+.de-name { font-weight: 700; color: #1f2937; font-size: 12.5px; }
+.de-type { font-size: 10px; color: #4338ca; background: #e0e7ff; padding: 1px 7px; border-radius: 999px; font-weight: 700; }
+.dlg-rel { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 8px; background: #f8fafc; font-size: 13px; }
+.dr-src { font-weight: 700; color: #1d4ed8; }
+.dr-rel { font-size: 11px; color: #b45309; background: #fef3c7; padding: 1px 8px; border-radius: 999px; font-weight: 700; }
+.dr-tgt { font-weight: 700; color: #15803d; }
+
 </style>

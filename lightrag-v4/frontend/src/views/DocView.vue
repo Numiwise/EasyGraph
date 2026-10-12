@@ -218,11 +218,11 @@ const lastSourceLabel = ref('列表');  // 给徽章用：列表 / ES 检索
 
 // 分页状态（用户要求："一页 20 个文档，加页面跳转、下一页"）
 const page = ref(1);
-const pageSize = ref(20);
+const pageSize = ref(10);
 const total = ref(0);
 const totalPages = ref(1);
 // 可选每页大小（用户要求：可选 20,30,40 等，每 10 一跳，上限 100）
-const pageSizeOptions = [20, 30, 40, 50, 60, 70, 80, 90, 100];
+const pageSizeOptions = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
 
 const docs = ref([]);
 const selected = ref([]);
@@ -565,7 +565,7 @@ function toggleOne(id, v) {
 }
 
 async function delOne(d) {
-  if (!confirm('确认删除文档 "' + d.filename + '"？\n（软删，文件本体仍在对象存储）')) return;
+  if (!confirm('确认删除文档 "' + d.filename + '"？\n（如果该文档只归属一处，将彻底删除；如果多处引用，只移除当前映射）')) return;
   await fetch('/api/docs/' + d.id, { method: 'DELETE' });
   await loadList();
 }
@@ -687,8 +687,8 @@ onMounted(async () => {
   grid-template-columns:
     30px 30px               /* 序号 / 勾选 */
     minmax(0, 1.4fr)        /* 文档（可压缩，最多 2 行） */
-    minmax(0, 0.9fr)        /* 主题（可压缩，最多 2 行） */
-    minmax(0, 0.9fr)        /* 子主题（可压缩，最多 2 行） */
+    100px                     /* 主题（~10字宽，居中） */
+    100px                     /* 子主题（~10字宽，居中） */
     50px                     /* 格式 */
     76px                     /* 状态 */
     48px 48px 48px           /* 实体 / 关系 / 段落 */
@@ -696,6 +696,7 @@ onMounted(async () => {
     210px;                   /* 操作（概览/详情/下载/删除 一行） */
   align-items: center; gap: 8px;
   padding: 12px 16px;
+  text-align: center;        /* 全表居中（用户要求"整个表都是居中"） */
 }
 .c-cnt .cnt-row { display: flex; align-items: baseline; gap: 4px; line-height: 1.5; }
 .c-cnt .cnt-row b { font-size: 14px; color: #0f1a2a; }
@@ -720,6 +721,8 @@ onMounted(async () => {
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   word-break: break-all; line-height: 1.45;
 }
+/* 文档名左对齐（全表居中但文档名左对齐更易读） */
+.c-fn { text-align: left; }
 /* 更新时间：加宽后一行放下，不折行 */
 .c-time { white-space: nowrap; font-size: 13px; color: #34465c; }
 /* 操作列：强制单行 + 紧凑按钮间距（4 个 link 按钮一行放下） */

@@ -29,6 +29,7 @@ import com.lightrag.v4.client.Neo4jClient;
 import com.lightrag.v4.client.LightRagClient;
 import com.lightrag.v4.client.LightRagPgClient;
 import com.lightrag.v4.domain.IngestTrack;
+import com.lightrag.v4.domain.SubTopic;
 import com.lightrag.v4.domain.Topic;
 import com.lightrag.v4.domain.TopicFile;
 import com.lightrag.v4.repository.mapper.IngestTrackMapper;
@@ -574,7 +575,11 @@ public class DocController {
 //   by_share 视图保留（后端 / 其他模块仍可按文件编号查找跨主题引用）
 
     /**
-     * DELETE /api/docs/{id} —— 软删。
+     * DELETE /api/docs/{id} —— 删除文档映射。
+     *
+     * 用户要求的删除逻辑：
+     *   - 该文档只有 1 条 topic_file 映射 → 全删（topic_file 行 + lightrag PG/Neo4j/Qdrant 数据）
+     *   - 该文档有多条映射（被多个子主题/主题引用）→ 只删这一条映射（壳删除），lightrag 数据保留
      */
     @DeleteMapping("/{id}")
     public ResponseEntity<Map<String, Object>> delete(@PathVariable String id) {
@@ -585,10 +590,90 @@ public class DocController {
             resp.put("error", "file not found");
             return ResponseEntity.status(404).body(resp);
         }
-        topicFileMapper.softDeleteById(id);
+        String shareKey = tf.getShareKey();
+        // 统计该 shareKey 对应的活跃映射数（排除已软删的）
+        int activeCount = 0;
+        if (shareKey != null && !shareKey.isBlank()) {
+            activeCount = (int) topicFileMapper.selectByShareKey(shareKey).stream()
+                    .filter(f -> f.getDeletedAt() == null)
+                    .count();
+        }
+        if (activeCount <= 1) {
+            // 唯一映射 → 全删：删 topic_file 行 + 尝试删 lightrag 中的文档数据
+            topicFileMapper.deleteById(id);  // 硬删（不再软删）
+            if (shareKey != null && !shareKey.isBlank()) {
+                String docId = "doc-" + shareKey;
+                boolean lightragOk = lightragClient.deleteDocument(docId);
+                resp.put("lightragDeleted", lightragOk);
+            }
+            resp.put("mode", "full");
+        } else {
+            // 多条映射 → 壳删除：只删这条 topic_file 映射，lightrag 数据保留（其他子主题还在用）
+            topicFileMapper.softDeleteById(id);
+            resp.put("mode", "mapping");
+            resp.put("remainingMappings", activeCount - 1);
+        }
         resp.put("ok", true);
         resp.put("id", id);
         return ResponseEntity.ok(resp);
+    }
+
+    /**
+     * POST /api/docs/fix-mapping —— 批量修正子主题映射。
+     *
+     * 用户要求："有些怎么子主题是全部，正常应该都有子主题，请到 lightrag 原 V2.3 核实。
+     * 我希望整个映射都还原 V2.3 的正确映射。"
+     *
+     * 算法：
+     *   1) 找出所有 sub_topic_id=null 且未删除的文档
+     *   2) 对每篇文档，遍历其归属主题的所有子图 label，用 Neo4j 查询该 label 下
+     *      该文档贡献的实体数
+     *   3) 取实体数最多的那个子图 → 更新 topic_file.sub_topic_id
+     *   4) 如果所有子图都是 0 → 保持 null（确实无法确定归属）
+     */
+    @PostMapping("/fix-mapping")
+    public Map<String, Object> fixMapping() {
+        Map<String, Object> resp = new LinkedHashMap<>();
+        // 找所有 subTopicId=null、未删除的文档
+        List<TopicFile> orphans = topicFileMapper.listWithFilters(null, null, null, 1000, 0)
+                .stream().filter(f -> (f.getSubTopicId() == null || f.getSubTopicId().isBlank()) && f.getDeletedAt() == null)
+                .collect(java.util.stream.Collectors.toList());
+        int fixed = 0, skipped = 0;
+        for (TopicFile tf : orphans) {
+            String docId = "doc-" + tf.getShareKey();
+            // 该主题下所有子图 label
+            List<SubTopic> subs = subTopicMapper.selectByTopicId(tf.getTopicId());
+            if (subs == null || subs.isEmpty()) { skipped++; continue; }
+            // 找实体数最多的子图
+            String bestLabel = null;
+            int bestCount = 0;
+            for (SubTopic st : subs) {
+                if (st.getNeo4jLabel() == null) continue;
+                try {
+                    int cnt = neo4j.entitiesByDocId(st.getNeo4jLabel(), docId, 500).size();
+                    if (cnt > bestCount) { bestCount = cnt; bestLabel = st.getNeo4jLabel(); }
+                } catch (Exception ignored) {}
+            }
+            if (bestLabel != null && bestCount > 0) {
+                // 找到最佳子图 → 更新 sub_topic_id
+                final String matchedLabel = bestLabel;
+                SubTopic matched = subs.stream().filter(s -> matchedLabel.equals(s.getNeo4jLabel())).findFirst().orElse(null);
+                if (matched != null) {
+                    tf.setSubTopicId(matched.getId());
+                    topicFileMapper.updateById(tf);
+                    fixed++;
+                } else {
+                    skipped++;
+                }
+            } else {
+                skipped++;  // 所有子图都是 0 实体，确实无法确定
+            }
+        }
+        resp.put("ok", true);
+        resp.put("total", orphans.size());
+        resp.put("fixed", fixed);
+        resp.put("skipped", skipped);
+        return resp;
     }
 
     // ================ 私有 ================

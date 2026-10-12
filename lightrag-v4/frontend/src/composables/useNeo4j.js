@@ -72,6 +72,11 @@ export function wsMeta(id) {
  * 这里把每个端点包成一个函数，前端组件 `import { api } from ...` 后即可调用。
  * 地址统一走相对路径 `/api/...`，生产由 v4-frontend nginx 反代到 backend:11450。
  * ============================================================ */
+/** splitSep —— 按 '<SEP>' 分隔符拆分字符串（本地工具函数，避免循环引用） */
+function splitSep(s) {
+  if (!s) return [];
+  return String(s).split('<SEP>').map(x => x.trim()).filter(Boolean);
+}
 export const api = {
   /**
    * counts() —— 7 个 workspace 的节点数 / 关系数（首页三连数字）
@@ -185,17 +190,17 @@ export const api = {
     });
     const edges = (d.edges || []).map(e => ({
       // V2.3 GraphView 渲染边时用 s/t 当起止点，ds 是"关系描述数组"（title/label 都从 ds 取）
-      // V4 升级（用户要求"显示关系描述而不是 DIRECTED"）：
       //   后端现在返回 {source, rel, relDesc, relKw, target}：
       //     - relDesc：自然语言描述（如"杨贵妃喜爱食用"）
       //     - relKw：  关键词（如"喜爱,赐予"）
       //   ds 优先放 relDesc，kws 放关键词数组 → 前端 label 优先用关键词，没有就用描述。
+      //   V4 升级：边附带两端节点的 source_id / file_path → 前端"点连线→显示原文"用
       s: e.source,
       t: e.target,
       ds: [e.relDesc || e.rel || ''],
       kws: e.relKw ? String(e.relKw).split(/[,，;；、]/).map(x => x.trim()).filter(Boolean) : [],
-      srcs: [],            // 来源引用（V4 暂无 → 空数组）
-      fps: []              // 原文片段（V4 暂无 → 空数组）
+      srcs: splitSep(e.srcSrcId || ''),    // 源节点的 source_id 列表（<SEP>分隔）
+      fps:  splitSep(e.srcFp || '')        // 源节点的 file_path 列表
     }));
     // centerIds V4 后端没返回（V2.3 用于"按中心节点 + hops 隐藏远处节点"）
     // 这里返空数组兼容 V2.3 调用代码

@@ -668,8 +668,8 @@ onMounted(async () => {
   grid-template-columns:
     30px            /* # */
     minmax(0, 1.4fr) /* 文档（可压缩，最多 2 行） */
-    minmax(0, 0.9fr) /* 主题（可压缩，最多 2 行） */
-    minmax(0, 0.9fr) /* 子主题（可压缩，最多 2 行） */
+    100px            /* 主题（~10字宽，居中） */
+    100px            /* 子主题（~10字宽，居中） */
     50px             /* 格式 */
     76px             /* 状态 */
     48px 48px 48px   /* 实体/关系/段落 */
@@ -677,6 +677,7 @@ onMounted(async () => {
     210px;           /* 操作（概览/详情/下载/删除 四按钮一行） */
   align-items: center; gap: 8px;
   padding: 12px 16px; font-size: 14px;
+  text-align: center;
 }
 .doc-table .t-head {
   background: #f1f5f9; color: #475569; font-weight: 700; font-size: 13px;

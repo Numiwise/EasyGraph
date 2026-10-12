@@ -67,7 +67,7 @@
         <button class="isrc-open chunk-open" :class="{ disabled: !s.file }"
           v-show="i < 2 || s.expanded"
           :disabled="!s.file" @click.stop="emit('openOriginal', s.file)">
-          {{ s.file ? '查看原文网页' : '暂无原文链接' }}
+          {{ s.file ? '查看原文' : '暂无原文链接' }}
         </button>
       </div>
     </div>

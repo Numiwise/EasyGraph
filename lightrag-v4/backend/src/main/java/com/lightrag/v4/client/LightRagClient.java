@@ -265,6 +265,23 @@ public class LightRagClient {
                 .bodyToMono(Map.class);
     }
 
+    /** DELETE /documents/{doc_id} —— 删除 lightrag 中的文档（PG + Neo4j + Qdrant 级联清理）。 */
+    public boolean deleteDocument(String docId) {
+        try {
+            clientFor(singleBaseUrl)
+                    .method(org.springframework.http.HttpMethod.DELETE)
+                    .uri(uriBuilder -> uriBuilder.path("/documents/{id}").build(docId))
+                    .retrieve()
+                    .toBodilessEntity()
+                    .timeout(java.time.Duration.ofSeconds(30))
+                    .block();
+            return true;
+        } catch (Exception e) {
+            log.warn("[LightRagClient] deleteDocument 失败 (docId={}): {}", docId, e.getMessage());
+            return false;
+        }
+    }
+
     /** GET /track_status/{id} —— 抽取管道进度。 */
     public Mono<Map> pipelineStatus(String baseUrl, String workspace, String trackId) {
         // .uri(builder -> builder.path("/track_status/{id}").build(trackId))

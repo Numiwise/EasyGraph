@@ -466,19 +466,28 @@ async function onGraphChange(v) {
 }
 
 /* ============================================================
- * 溯源：点击 chunk 旁的"查看原文"按钮
+ * 溯源：点击 chunk 旁的"查看原文"按钮 → 跳转该 chunk 所在文档的详情页
+ * （用户要求"应该跳到块所在文档的文档详情，而不是文档列表"）
  * ============================================================ */
 async function openOriginalFile(fp) {
   if (!fp) return;
-  // openOriginal(fp, ws) 内部已经做了一站式（_origin/html/pdf 都能直开，docx 兜底返回 false）
-  const ok = await openOriginal(fp, ws.value);
-  if (!ok) openDoc(fp);   // 浏览器打不开（docx 等）→ 在 DocView 中预览
-}
-// 在新标签页打开 DocView 预览（浏览器原生打不开的 docx 等格式走这条路径）
-function openDoc(fp) {
-  if (!fp) return;
-  // 新页签打开 /doc?ws=...&file=... 路由（页面级跳转——用户要求）
-  openTab('/doc?ws=' + encodeURIComponent(ws.value) + '&file=' + encodeURIComponent(fp));
+  try {
+    // 用文件名查文档列表（pageSize=1 只取第一条匹配）
+    const params = new URLSearchParams({ search: fp, pageSize: '1' });
+    const r = await fetch('/api/docs?' + params.toString());
+    const j = await r.json();
+    const doc = j && j.files && j.files[0];
+    if (doc && doc.id) {
+      // 找到 → 跳文档详情页
+      openTab('/doc/' + encodeURIComponent(doc.id));
+    } else {
+      // 未找到文档记录 → 降级：用旧方式尝试打开原文
+      const ok = await openOriginal(fp, ws.value);
+      if (!ok) alert('未找到该文件对应的文档记录');
+    }
+  } catch (e) {
+    alert('查找文档失败：' + (e.message || e));
+  }
 }
 
 /* ============================================================

@@ -433,11 +433,13 @@ public class Neo4jClient {
                 "WHERE a.entity_id IS NOT NULL AND b.entity_id IS NOT NULL " +
                 "RETURN a.entity_id AS source, type(r) AS rel, " +
                 "       coalesce(r.description,'') AS relDesc, coalesce(r.keywords,'') AS relKw, " +
-                "       b.entity_id AS target " +
+                "       b.entity_id AS target, " +
+                "       coalesce(a.source_id,'') AS srcSrcId, coalesce(a.file_path,'') AS srcFp, " +
+                "       coalesce(b.source_id,'') AS tgtSrcId, coalesce(b.file_path,'') AS tgtFp " +
                 "LIMIT $limit",
                 java.util.Map.<String, Object>of("limit", limit * 6)
             );
-            // 边用轻量结构存（source/rel/relDesc/relKw/target），便于迭代剪枝时删除
+            // 边用轻量结构存（source/rel/relDesc/relKw/target + 两端节点的 source_id/file_path）
             List<String[]> edgeList = new ArrayList<>();
             while (eRes.hasNext()) {
                 var rec = eRes.next();
@@ -448,7 +450,9 @@ public class Neo4jClient {
                     edgeList.add(new String[]{
                             src, rec.get("rel").asString(),
                             rec.get("relDesc").asString(), rec.get("relKw").asString(),
-                            tgt});
+                            tgt,
+                            rec.get("srcSrcId").asString(), rec.get("srcFp").asString(),
+                            rec.get("tgtSrcId").asString(), rec.get("tgtFp").asString()});
                 }
             }
             int originalCount = nodeType.size();
@@ -508,6 +512,11 @@ public class Neo4jClient {
                 m.put("relDesc", e[2]);   // 自然语言关系描述（用户要求"显示关系描述而不是 DIRECTED"）
                 m.put("relKw", e[3]);     // 关键词（如"喜爱""赐予"）
                 m.put("target", e[4]);
+                // 两端节点的 source_id / file_path（前端"点连线→显示原文"用）
+                m.put("srcSrcId", e.length > 5 ? e[5] : "");
+                m.put("srcFp",    e.length > 6 ? e[6] : "");
+                m.put("tgtSrcId", e.length > 7 ? e[7] : "");
+                m.put("tgtFp",    e.length > 8 ? e[8] : "");
                 edges.add(m);
             }
             result.put("prunedCount", originalCount - nodeType.size());
@@ -575,7 +584,10 @@ public class Neo4jClient {
                     "WHERE a.entity_id IS NOT NULL AND b.entity_id IS NOT NULL " +
                     "RETURN a.entity_id AS source, type(r) AS rel, " +
                     "       coalesce(r.description,'') AS relDesc, coalesce(r.keywords,'') AS relKw, " +
-                    "       b.entity_id AS target LIMIT $limit",
+                    "       b.entity_id AS target, " +
+                    "       coalesce(a.source_id,'') AS srcSrcId, coalesce(a.file_path,'') AS srcFp, " +
+                    "       coalesce(b.source_id,'') AS tgtSrcId, coalesce(b.file_path,'') AS tgtFp " +
+                    "LIMIT $limit",
                     java.util.Map.<String, Object>of("limit", limitPerLabel * 6)
                 );
                 while (eRes.hasNext()) {
@@ -588,7 +600,9 @@ public class Neo4jClient {
                     if (!merged.containsKey(src) || !merged.containsKey(tgt)) continue;
                     String key = src + "|" + rel + "|" + tgt;
                     if (edgeKeys.add(key)) {                          // 去重：同一 (src,rel,tgt) 只留一条
-                        edgeList.add(new String[]{src, rel, relDesc, relKw, tgt});
+                        edgeList.add(new String[]{src, rel, relDesc, relKw, tgt,
+                                rec.get("srcSrcId").asString(), rec.get("srcFp").asString(),
+                                rec.get("tgtSrcId").asString(), rec.get("tgtFp").asString()});
                     }
                 }
             }
@@ -623,6 +637,11 @@ public class Neo4jClient {
             m.put("relDesc", e[2]);   // 自然语言关系描述（替代 DIRECTED 显示）
             m.put("relKw", e[3]);     // 关键词（如"喜爱""赐予"）
             m.put("target", e[4]);
+            // 两端节点的 source_id / file_path（前端"点连线→显示原文"用）
+            m.put("srcSrcId", e.length > 5 ? e[5] : "");
+            m.put("srcFp",    e.length > 6 ? e[6] : "");
+            m.put("tgtSrcId", e.length > 7 ? e[7] : "");
+            m.put("tgtFp",    e.length > 8 ? e[8] : "");
             edges.add(m);
         }
         result.put("nodes", nodes);
