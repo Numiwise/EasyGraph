@@ -1,0 +1,202 @@
+name: lightrag-v4-prod
+
+# ============================================================
+# LightRAG V4 —— 生产/本地双兼容 docker compose
+# ============================================================
+# 一句话：把 V4 整套（前端 + 后端 + Neo4j + Qdrant + Postgres + Redis +
+#        动态 LightRAG 池）一站跑起来。
+#
+# 谁用？
+#   - 本地 Windows Docker Desktop：直接 up
+#   - 腾讯云服务器（Ubuntu/Debian + Docker Engine）：同样文件，靠 .env 切端口
+#
+# 关键设计：
+#   1) 只对外暴露 11800 一个端口（nginx），其它全部走容器内网
+#   2) 数据卷命名统一带 prod_ 前缀，避免和现有 dev 化栈（v4_*）冲突
+#   3) 后端挂 docker.sock，由 application.yml 里的 DOCKER_HOST 决定走 npipe 还是 unix
+#   4) 所有可调参数走 .env（compose v4 的 env_file 自动加载）
+# ============================================================
+
+# ============================================================
+# 服务清单
+# ============================================================
+services:
+
+  # ===== 1. 知识图谱 =====
+  v4-neo4j:
+    image: neo4j:5.26
+    container_name: ${PROJECT_NAME:-lightrag-v4}-neo4j
+    restart: unless-stopped
+    # 不开宿主机端口：只走容器内网 v4-net
+    # 想暴露给本地浏览器调试 Neo4j Browser 时，把 .env 里 EXPOSE_NEO4J_HTTP=true
+    ports:
+      - "${EXPOSE_NEO4J_HTTP:-false}"
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD}
+      NEO4J_PLUGINS: "[]"
+      NEO4J_dbms_security_procedures_unrestricted: "apoc.*"
+      # 限制内存：4g；生产按机器调
+      NEO4J_dbms_memory_heap_max__size: 4G
+    volumes:
+      - ${DATA_ROOT:-./data}/neo4j/data:/data
+    networks:
+      - v4-net
+    healthcheck:
+      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "${NEO4J_PASSWORD}", "RETURN 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ===== 2. 向量库 =====
+  v4-qdrant:
+    image: qdrant/qdrant:latest
+    container_name: ${PROJECT_NAME:-lightrag-v4}-qdrant
+    restart: unless-stopped
+    ports:
+      - "${EXPOSE_QDRANT_HTTP:-false}"
+    volumes:
+      - ${DATA_ROOT:-./data}/qdrant/storage:/qdrant/storage
+    networks:
+      - v4-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:6333/ 2>&1 | grep -q 'qdrant' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ===== 3. Postgres（KV + DocStatus + Topic/SubTopic 业务表）=====
+  v4-postgres:
+    image: pgvector/pgvector:pg16
+    container_name: ${PROJECT_NAME:-lightrag-v4}-postgres
+    restart: unless-stopped
+    ports:
+      - "${EXPOSE_PG:-false}"
+    environment:
+      POSTGRES_USER: ${PG_USER}
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+      POSTGRES_DB: ${PG_DB}
+    volumes:
+      - ${DATA_ROOT:-./data}/postgres/data:/var/lib/postgresql/data
+    networks:
+      - v4-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER} -d ${PG_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ===== 4. Redis（缓存）=====
+  v4-redis:
+    image: redis:7-alpine
+    container_name: ${PROJECT_NAME:-lightrag-v4}-redis
+    restart: unless-stopped
+    ports:
+      - "${EXPOSE_REDIS:-false}"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - ${DATA_ROOT:-./data}/redis/data:/data
+    networks:
+      - v4-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ===== 5. 后端（bootJar 镜像）=====
+  v4-backend:
+    build:
+      context: ./backend        # 用 backend/Dockerfile build
+      dockerfile: Dockerfile
+    image: v4-lightrag-backend:${TAG:-local}
+    container_name: ${PROJECT_NAME:-lightrag-v4}-backend
+    restart: unless-stopped
+    # Spring Boot 端口：容器内 11450
+    expose:
+      - "11450"
+    # env_file 优先（.env.prod 里有完整变量），environment 兜底
+    env_file:
+      - path: ./.env.prod
+        required: false   # 没文件也不报错，fallback 到 environment
+    environment:
+      # === 容器内网络：服务名 + 端口 ===
+      NEO4J_URI: bolt://v4-neo4j:7687
+      ES_URL: http://v4-neo4j:9200     # ES 未启，留空即 ping=false
+      QDRANT_URL: http://v4-qdrant:6333
+      PG_HOST: v4-postgres
+      PG_PORT: 5432
+      REDIS_HOST: v4-redis
+      REDIS_PORT: 6379
+      # === Docker socket ===
+      # 本地 Docker Desktop Windows：DOCKER_HOST=npipe:////./pipe/docker_engine
+      # 腾讯云 Linux：           DOCKER_HOST=unix:///var/run/docker.sock
+      # 走环境变量，默认 npipe（本地）
+      DOCKER_HOST: ${DOCKER_HOST:-npipe:////./pipe/docker_engine}
+      LIGHTRAG_NETWORK: ${PROJECT_NAME:-lightrag-v4}-net
+      # === 文件存储目录（容器内）===
+      LIGHTRAG_STORAGE_DIR: /var/lightrag-v4/storage
+      # === JVM 参数：和 Dockerfile ENV 一致，可被 .env.prod 覆盖 ===
+      JAVA_OPTS: "-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -Dfile.encoding=UTF-8"
+      # === 时区 ===
+      TZ: Asia/Shanghai
+    volumes:
+      # === Docker socket 挂载（按平台切换）===
+      # 本地 Windows Docker Desktop：//./pipe/docker_engine
+      # 腾讯云 Linux：               /var/run/docker.sock
+      - ${DOCKER_SOCKET_SOURCE}:${DOCKER_SOCKET_TARGET}
+      # === LightRAG 上传文件存储 ===
+      - ${DATA_ROOT:-./data}/lightrag/storage:/var/lightrag-v4/storage
+      # === 上传文件临时目录（保留上传原始字节，重启用）===
+      - ${DATA_ROOT:-./data}/backend/uploads:/tmp/uploads
+    networks:
+      - v4-net
+    # depends_on + condition: service_healthy 让后端等中间件 OK 再起
+    depends_on:
+      v4-neo4j:
+        condition: service_healthy
+      v4-qdrant:
+        condition: service_healthy
+      v4-postgres:
+        condition: service_healthy
+      v4-redis:
+        condition: service_healthy
+    healthcheck:
+      # Spring Boot Actuator 端点（详见 P8）
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:11450/actuator/health/liveness || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s   # bootJar 启动慢，给 60s 起步
+
+  # ===== 6. 前端（nginx 静态 + /api 反代）=====
+  v4-frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: v4-lightrag-frontend:${TAG:-local}
+    container_name: ${PROJECT_NAME:-lightrag-v4}-frontend
+    restart: unless-stopped
+    expose:
+      - "80"
+    ports:
+      # 唯一对外暴露的端口：浏览器入口
+      - "${PUBLIC_PORT:-11800}:80"
+    networks:
+      - v4-net
+    depends_on:
+      v4-backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+# ============================================================
+# 网络：所有服务共享一个 bridge 网络（v4-net）
+# 容器间通过服务名互相 DNS 解析
+# ============================================================
+networks:
+  v4-net:
+    name: ${PROJECT_NAME:-lightrag-v4}-net
+    driver: bridge

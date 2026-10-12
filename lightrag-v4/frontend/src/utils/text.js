@@ -1,10 +1,13 @@
-﻿/**
+/**
  * text.js —— 文本处理小工具（v3 通用化分支）
  * --------------------------------------------------------------
  * 职责：纯字符串/路径相关的轻量工具函数。
  *
  *   - splitSep(s)         按 LightRAG 约定的 <SEP> 切多来源字符串
  */
+// SEP —— LightRAG 默认的多来源合并分隔符
+//   取值 '<SEP>'，详见 lightrag-config.js 里的 export const SEP
+//   本文件用来把 "a.md<SEP>b.md" 切成数组
 import { SEP } from './lightrag-config.js';
 
 

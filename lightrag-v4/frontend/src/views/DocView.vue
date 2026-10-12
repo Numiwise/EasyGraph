@@ -1,34 +1,864 @@
 <!--
-  ============================================================================
-  src/views/DocView.vue —— V4 占位（原文回看待补）
-  ============================================================================
-  V3 DocView 是"在浏览器打开原文 PDF/HTML"（依赖 /kb/_origin/ 静态目录）。
-  V4 改了：文件由 Spring Boot 后端管，原文回看通过 /api/documents/{id} 等端点（暂未实现）。
-  保留路由占位 + 简单提示。
-============================================================================
+  DocView.vue —— V4 文档管理页（ES 检索 + 详情）
+  ------------------------------------------------------------
+  路由：/doc
+  行为：
+    - 列所有 topic_file 记录（默认 list，可切到 search 结果）
+    - 过滤：主题 / 状态 / 文件编号（share_key）
+    - ES 多字段全文检索（文件名 / 实体标签 / 文件内容）
+    - 复选框批量操作（删除）
+    - 详情弹窗：主题 / 子主题 / 阶段 / 进度 / 事件流 / 跨主题共享列表
+    - 软删（不真删，MinIO 里的本体不动）
+
+  数据来源：
+    - GET    /api/docs?topicId=&status=&shareKey=     列文档
+    - GET    /api/docs/search?q=&topicId=&shareKey=    ES 多字段检索
+    - GET    /api/docs/{id}/info                       单文档详情（含 track / references）
+    - DELETE /api/docs/{id}                           软删
+    - /api/topics                                      主题列表（filter 下拉）
 -->
 <template>
-  <div class="empty-page">
-    <div class="empty-card">
-      <h2>原文回看（暂未实现）</h2>
-      <p>V4 上传的文件由 Spring Boot 后端管，原文浏览接口待补。</p>
-      <p>短期方案：在 TopicView「上传文件」tab 上传后，进入 LightRAG 容器
-        <code>/app/data/rag_storage/&#123;workspace&#125;/__parsed__/</code> 目录。</p>
-      <el-button @click="goBack">返回</el-button>
+  <div class="doc-page">
+    <!-- 顶部 -->
+    <div class="docbar">
+      <el-button size="small" @click="goBack">‹ 返回</el-button>
+      <span class="title">📁 文档管理</span>
+      <span class="hint">查看每个文档的所属、抽取进度、被哪些主题共享</span>
+      <span class="spacer"></span>
+      <!-- 来源徽章（已废弃：用户最新要求取消检索按钮，改"边输入边筛"后不再区分 mysql/es） -->
+<!-- <span class="source-badge" :class="'src-' + lastSource">{{ lastSourceLabel }}</span> -->
+      <el-button size="default" type="primary" plain @click="openUpload">＋ 新增文档</el-button>
+      <el-button size="small" type="primary" @click="refresh">🔄 刷新</el-button>
     </div>
+
+    <!-- 搜索 + 过滤器（合并到一行，节省一屏） -->
+    <div class="filter-bar">
+      <!-- ES 检索框：宽度固定 280（用户要求"留点给其他内容"） -->
+      <!-- 输入框边输入边筛选（debounce 300ms；用户最新要求"取消检索按钮，输入词边输入边筛选"） -->
+      <el-input v-model="q" placeholder="按文件名 / 内容 / 标签筛选（边输入边筛）" clearable size="small"
+                style="width: 300px" />
+      <el-select v-model="filterTopic" placeholder="全部主题" clearable size="small" style="width: 150px">
+        <el-option v-for="t in topics" :key="t.id" :value="t.id" :label="t.title" />
+      </el-select>
+      <!-- 子主题筛选（用户要求："增加一个筛选字主题的"） -->
+      <el-select v-model="filterSubTopic" placeholder="全部子主题" clearable size="small" style="width: 150px" :disabled="!subs.length">
+        <el-option v-for="s in subs" :key="s.id" :value="s.id" :label="s.name" />
+      </el-select>
+      <el-select v-model="filterStatus" placeholder="全部状态" clearable size="small" style="width: 110px">
+        <el-option label="待处理" value="pending" />
+        <el-option label="处理中" value="processing" />
+        <el-option label="已抽取" value="extracted" />
+        <el-option label="失败" value="failed" />
+      </el-select>
+      <span class="sort-label">排序</span>
+      <el-select v-model="sortBy" size="small" style="width: 150px" @change="applySort">
+        <el-option label="按更新时间（新→旧）" value="time_desc" />
+        <el-option label="按更新时间（旧→新）" value="time_asc" />
+        <el-option label="按文件名（A→Z）" value="name_asc" />
+        <el-option label="按主题" value="topic" />
+        <el-option label="按状态" value="status" />
+      </el-select>
+      <el-button size="small" type="danger" plain :disabled="!selected.length" @click="batchDelete">
+        🗑 删除（{{ selected.length }}）
+      </el-button>
+    </div>
+
+    <!-- 文档表 -->
+    <div v-if="loading" class="empty">加载中…</div>
+    <div v-else-if="docs.length === 0" class="empty">
+      <div class="empty-icon">📄</div>
+      <div class="empty-text">暂无文档</div>
+      <div class="empty-hint">去某个主题页上传文件，文档会出现在这里。</div>
+    </div>
+    <template v-else>
+      <div class="doc-table">
+      <div class="t-head">
+        <div class="c-idx">#</div>
+        <div class="c-check"><el-checkbox v-model="allSelected" @change="toggleAll" /></div>
+        <div class="c-fn">文档</div>
+        <div class="c-topic">主题</div>
+        <div class="c-sub">子主题</div>
+        <div class="c-fmt">格式</div>
+        <div class="c-status">状态</div>
+        <div class="c-ent">实体</div>
+        <div class="c-rel">关系</div>
+        <div class="c-cnt">段落</div>
+        <div class="c-time">更新</div>
+        <div class="c-act">操作</div>
+      </div>
+      <!-- 渲染的是 sortedDocs（按 sortBy 现排的副本），序号按当前顺序 -->
+      <div v-for="(d, i) in sortedDocs" :key="d.id" class="t-row" @click="openDetail(d)">
+        <div class="c-idx">{{ i + 1 }}</div>
+        <div class="c-check" @click.stop><el-checkbox :model-value="selected.includes(d.id)" @change="v => toggleOne(d.id, v)" /></div>
+        <div class="c-fn">
+          <span class="filename">{{ d.filename }}</span>
+        </div>
+        <!-- 主题和子主题是两个独立字段（主题 → 子主题 一对多）
+             用户最新要求："主题、子主题的值做成按钮，可跳转到那个主题的页" -->
+        <div class="c-topic">
+          <span class="t-title link" title="进入该主题" @click.stop="goTopic(d)">{{ d.topicTitle || d.topicId }}</span>
+        </div>
+        <div class="c-sub">
+          <!-- 优先用后端返回的 sub_topic.name（如"荔枝品种"）；点击 → 进入该子图 -->
+          <span v-if="d.subTopicName" class="sub link" title="进入该子图" @click.stop="goSub(d)">{{ d.subTopicName }}</span>
+          <!-- 兜底：subTopicName 缺失但有 id（兜底显示"未细分"） -->
+          <span v-else-if="d.subTopicId" class="sub dim">未细分</span>
+          <span v-else class="dim">全部</span>
+        </div>
+        <div class="c-fmt">
+          <span :class="['fmt', 'fmt-' + fileExt(d.filename)]">{{ fileExt(d.filename) }}</span>
+        </div>
+        <div class="c-status"><span :class="['status', 's-' + d.status]">{{ statusText(d.status) }}</span></div>
+        <div class="c-ent num" :class="{ 'is-na': d.entityCount == null }">
+          <template v-if="d.entityCount != null">{{ d.entityCount }}</template>
+          <template v-else><span class="na-tag">—</span></template>
+        </div>
+        <div class="c-rel num" :class="{ 'is-na': d.relationCount == null }">
+          <template v-if="d.relationCount != null">{{ d.relationCount }}</template>
+          <template v-else><span class="na-tag">—</span></template>
+        </div>
+        <div class="c-cnt num">{{ d.chunksCount || 0 }}</div>
+        <div class="c-time">{{ fmtTime(d.updatedAt) }}</div>
+        <!-- 操作列：4 个按钮必须一行放下（用户要求"删除按钮不能挤到第二行"）；
+             CSS 里给按钮减 padding + nowrap 保证单行 -->
+        <div class="c-act" @click.stop>
+          <el-button size="small" link @click="openInfo(d)">概览</el-button>
+          <el-button size="small" link @click="openDetail(d)">详情</el-button>
+          <el-button size="small" link @click="downloadOne(d)">下载</el-button>
+          <el-button size="small" link type="danger" @click="delOne(d)">删除</el-button>
+        </div>
+      </div>
+      </div>
+
+      <!-- 分页条（用户要求："加页面跳转、下一页"） -->
+      <div class="pagination-bar">
+        <span class="pg-info">共 <b>{{ total }}</b> 条</span>
+        <el-button size="small" :disabled="page <= 1" @click="goPage(1)">« 首页</el-button>
+        <el-button size="small" :disabled="page <= 1" @click="goPage(page - 1)">‹ 上一页</el-button>
+        <span class="pg-cur">{{ page }} / {{ totalPages }}</span>
+        <el-button size="small" :disabled="page >= totalPages" @click="goPage(page + 1)">下一页 ›</el-button>
+        <el-button size="small" :disabled="page >= totalPages" @click="goPage(totalPages)">末页 »</el-button>
+        <!-- 跳页 -->
+        <span class="pg-jump">跳到第</span>
+        <el-input-number v-model="page" :min="1" :max="totalPages" size="small" style="width: 90px" @change="goPage(page)" />
+        <span class="pg-jump">页</span>
+        <!-- 每页大小（用户要求：可选 20,30,40 等，每 10 一跳，上限 100） -->
+        <span class="pg-jump">每页</span>
+        <el-select v-model="pageSize" size="small" style="width: 90px" @change="(v) => { pageSize = v; page = 1; loadList(); }">
+          <el-option v-for="n in pageSizeOptions" :key="n" :value="n" :label="n + ' 条'" />
+        </el-select>
+      </div>
+    </template>
+
+    <!-- 单文档"概览"弹窗：抽成共享组件 DocInfoDialog（文档管理页 / 洞察页共用同一份美术） -->
+    <DocInfoDialog v-model="infoDialogOpen" :doc-id="infoDocId" />
+
+    <!-- 上传文档弹窗（用户要求："应该加个新增文档按钮"） -->
+    <el-dialog v-model="uploadOpen" title="新增文档" width="540px" :close-on-click-modal="false">
+      <div class="upload-form">
+        <div class="up-row">
+          <label class="up-lbl">主题</label>
+          <el-select v-model="uploadTopic" placeholder="选择主题" filterable style="width: 320px">
+            <el-option v-for="t in topics" :key="t.id" :value="t.id" :label="t.title" />
+          </el-select>
+        </div>
+        <div class="up-row">
+          <label class="up-lbl">子主题</label>
+          <el-select v-model="uploadSubTopic" placeholder="选择子主题（可选）" clearable filterable style="width: 320px" :disabled="!uploadTopic || !uploadSubs.length">
+            <el-option v-for="s in uploadSubs" :key="s.id" :value="s.id" :label="s.name" />
+          </el-select>
+          <el-button size="small" :loading="uploadSuggestLoading" :disabled="!uploadTopic || !uploadFile" @click="aiSuggestSubTopic">
+            ✨ AI 辅助定子主题
+          </el-button>
+        </div>
+        <!-- 拖拽上传区 -->
+        <div class="up-drop" @click="$refs.fileInput.click()" @drop="onDrop" @dragover="onDragOver">
+          <input ref="fileInput" type="file" style="display:none" @change="onFileChange" />
+          <div v-if="!uploadFile" class="up-empty">
+            <div class="up-icon">📤</div>
+            <div class="up-tip">拖拽文件到此处 或 点击选择</div>
+            <div class="up-sub">支持 .docx / .pdf / .md / .txt</div>
+          </div>
+          <div v-else class="up-file">
+            <div class="up-file-name">{{ uploadFile.name }}</div>
+            <div class="up-file-size">{{ Math.round(uploadFile.size / 1024) }} KB</div>
+            <el-button size="small" link @click.stop="uploadFile = null">重新选择</el-button>
+          </div>
+        </div>
+        <!-- AI 推荐提示 -->
+        <div v-if="uploadHint" class="up-hint">{{ uploadHint }}</div>
+      </div>
+      <template #footer>
+        <el-button size="small" @click="uploadOpen = false">取消</el-button>
+        <el-button size="small" type="primary" :loading="uploadSubmitting" @click="confirmUpload">开始上传</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { useRouter } from 'vue-router';
+import { ref, computed, onMounted, watch } from 'vue';
+import { useRouter, useRoute } from 'vue-router';
+import { listTopics, listSubTopics } from '../composables/useTopics.js';
+// 共享"概览"弹窗组件（文档管理页 / 洞察页共用同一份美术与逻辑）
+import DocInfoDialog from '../components/DocInfoDialog.vue';
+
 const router = useRouter();
-function goBack() { router.back(); }
+const route = useRoute();
+const loading = ref(true);
+const topics = ref([]);
+const subs = ref([]);   // 当前主题下的子主题（filter 下拉用）
+
+const q = ref('');
+const filterTopic = ref('');
+const filterSubTopic = ref('');
+const filterStatus = ref('');
+const lastSource = ref('mysql');   // mysql / elasticsearch
+const lastSourceLabel = ref('列表');  // 给徽章用：列表 / ES 检索
+
+// 分页状态（用户要求："一页 20 个文档，加页面跳转、下一页"）
+const page = ref(1);
+const pageSize = ref(20);
+const total = ref(0);
+const totalPages = ref(1);
+// 可选每页大小（用户要求：可选 20,30,40 等，每 10 一跳，上限 100）
+const pageSizeOptions = [20, 30, 40, 50, 60, 70, 80, 90, 100];
+
+const docs = ref([]);
+const selected = ref([]);
+const allSelected = ref(false);
+
+// 排序方式：默认按更新时间倒序（用户要求"按主题/按文件名等"）
+const sortBy = ref('time_desc');
+// 计算属性：根据 sortBy 对 docs 排序后的副本（不改原数组）
+const sortedDocs = computed(() => {
+  const arr = docs.value.slice();
+  // 状态优先级（排序里"按状态"按优先级排，未完成靠前）
+  const statusRank = { processing: 0, pending: 1, extracted: 2, failed: 3 };
+  const byName = (a, b) => String(a.filename || '').localeCompare(String(b.filename || ''), 'zh');
+  const byTopic = (a, b) => String(a.topicTitle || a.topicId || '').localeCompare(String(b.topicTitle || b.topicId || ''), 'zh');
+  const byTime = (a, b) => String(a.updatedAt || '').localeCompare(String(b.updatedAt || ''));
+  if (sortBy.value === 'time_asc')   arr.sort((a, b) => -byTime(b, a));      // 旧→新
+  else if (sortBy.value === 'name_asc') arr.sort(byName);
+  else if (sortBy.value === 'topic')   arr.sort(byTopic);
+  else if (sortBy.value === 'status')  arr.sort((a, b) => (statusRank[a.status] ?? 9) - (statusRank[b.status] ?? 9));
+  else                                   arr.sort(byTime);                     // time_desc 默认
+  return arr;
+});
+function applySort() { /* computed 自动重算；这里仅占位以便未来加埋点 */ }
+
+// 概览弹窗（共享组件 DocInfoDialog 自己管加载；这里只管开关 + 当前文档 id）
+const infoDialogOpen = ref(false);
+const infoDocId = ref('');
+
+// 上传弹窗（用户要求："现在文档管理列表页，应该加个新增文档按钮"）
+const uploadOpen = ref(false);
+const uploadFile = ref(null);           // 待上传的文件对象（input/drag 后设置）
+const uploadTopic = ref('');             // 预选主题
+const uploadSubTopic = ref('');          // 预选子主题
+const uploadSubs = ref([]);              // 当前主题的子主题列表
+const uploadSuggest = ref('');           // LLM 推荐的子主题 id
+const uploadHint = ref('');              // AI 推荐说明
+const uploadSuggestLoading = ref(false);
+const uploadSubmitting = ref(false);
+
+function goBack() { router.push('/'); }
+
+// 页面级跳转统一新开页签（用户要求：所有页面跳转开新页签）
+function openTab(path) {
+  window.open(window.location.origin + window.location.pathname + '#' + path, '_blank');
+}
+// 打开文档详情页（新页签；用户要求"点击某个文件，可以跳转到详情"）
+function openDetail(d) {
+  if (!d || !d.id) return;
+  openTab('/doc/' + encodeURIComponent(d.id));
+}
+
+// 点"主题"按钮 → 进入该主题页（用户最新要求："主题、子主题的值做成按钮，可跳转到那个主题的页"）
+function goTopic(d) {
+  if (!d || !d.topicId) return;
+  openTab('/topic/' + encodeURIComponent(d.topicId));
+}
+// 点"子主题"按钮 → 直接进入该子图（subTopicLabel = 子主题的图谱标识）
+function goSub(d) {
+  if (!d || !d.topicId) return;
+  if (d.subTopicLabel) {
+    openTab('/graph/' + encodeURIComponent(d.subTopicLabel) + '?topicId=' + encodeURIComponent(d.topicId));
+  } else {
+    openTab('/topic/' + encodeURIComponent(d.topicId));
+  }
+}
+
+function statusText(s) {
+  return s === 'extracted' ? '已抽取'
+       : s === 'processing' ? '处理中'
+       : s === 'pending' ? '待处理'
+       : s === 'failed' ? '失败' : (s || '未知');
+}
+
+// 从文件名取扩展名（不含点，统一大写）；无扩展名 → 'BIN'
+function fileExt(name) {
+  if (!name) return 'BIN';
+  const m = String(name).toLowerCase().match(/\.([a-z0-9]+)$/);
+  return m ? m[1].toUpperCase() : 'BIN';
+}
+
+// 阶段文本：UI 友好（不直接显示"uploading_to_lightrag"）
+function stageText(stage) {
+  if (!stage) return '未开始';
+  return ({
+    init: '初始化',
+    uploading: '上传中',
+    reading: '读文件',
+    classifying: '分类归属',
+    uploading_to_lightrag: '抽取中',
+    done: '完成',
+    failed: '失败'
+  })[stage] || stage;
+}
+
+// 把 g01_xxx → 用户语言（已废弃：后端现在直接返 sub_topic.name 中文）
+//   保留为空函数兼容旧调用（如有）；新代码请用 d.subTopicName。
+
+function fmtTime(iso) {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    const pad = n => (n < 10 ? '0' + n : '' + n);
+    return d.getFullYear() + '-' + pad(d.getMonth()+1) + '-' + pad(d.getDate())
+         + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  } catch (_) { return String(iso); }
+}
+
+function fmtClock(ms) {
+  if (!ms) return '';
+  try {
+    const d = new Date(ms);
+    const pad = n => (n < 10 ? '0' + n : '' + n);
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  } catch (_) { return ''; }
+}
+
+async function loadTopics() {
+  try {
+    const r = await listTopics();
+    topics.value = (r && r.topics) || [];
+  } catch (_) { topics.value = []; }
+}
+
+/**
+ * 加载某主题的子主题列表（filter 子主题下拉）。
+ * 用户要求："文档管理列表页增加一个筛选字主题的"。
+ */
+async function loadSubs() {
+  subs.value = [];
+  filterSubTopic.value = '';
+  if (!filterTopic.value) return;
+  try {
+    const r = await listSubTopics(filterTopic.value);
+    subs.value = (r && r.sub_topics) || [];
+  } catch (_) { subs.value = []; }
+}
+
+// 列表（不带搜索词 = 全表过滤 + 分页）
+async function loadList() {
+  loading.value = true;
+  lastSource.value = 'mysql';
+  lastSourceLabel.value = '列表';
+  try {
+    const params = new URLSearchParams();
+    if (filterTopic.value) params.set('topicId', filterTopic.value);
+    if (filterSubTopic.value) params.set('subTopicId', filterSubTopic.value);
+    if (filterStatus.value) params.set('status', filterStatus.value);
+    if (q.value && q.value.trim()) params.set('shareKey', q.value.trim());  // 文件编号搜索
+    params.set('page', String(page.value));
+    params.set('pageSize', String(pageSize.value));
+    const r = await fetch('/api/docs?' + params.toString());
+    const j = await r.json();
+    docs.value = (j && j.files) || [];
+    total.value = j.total || 0;
+    totalPages.value = j.totalPages || 1;
+    page.value = j.page || page.value;
+    pageSize.value = j.pageSize || pageSize.value;
+    selected.value = [];
+    allSelected.value = false;
+  } catch (e) {
+    console.error('[DocView] loadList failed:', e);
+    docs.value = [];
+  } finally {
+    loading.value = false;
+  }
+}
+
+// ES 检索（用户要求："搜索框关键词空了，应该自动跳转到全部列表"）
+async function doSearch() {
+  if (!q.value || !q.value.trim()) {
+    // 搜索框为空 → 回退到列表
+    return loadList();
+  }
+  loading.value = true;
+  lastSource.value = 'elasticsearch';
+  lastSourceLabel.value = 'ES 检索';
+  try {
+    const params = new URLSearchParams({ q: q.value.trim() });
+    if (filterTopic.value) params.set('topicId', filterTopic.value);
+    if (filterStatus.value) params.set('status', filterStatus.value);
+    params.set('limit', '100');
+    const r = await fetch('/api/docs/search?' + params.toString());
+    const j = await r.json();
+    docs.value = (j && j.hits) || [];
+    total.value = docs.value.length;
+    totalPages.value = 1;
+    selected.value = [];
+    allSelected.value = false;
+  } catch (e) {
+    console.error('[DocView] search failed:', e);
+    docs.value = [];
+  } finally {
+    loading.value = false;
+  }
+}
+
+// 监听筛选变化（用户要求：切换主题/子主题/状态自动重拉）
+watch(filterTopic, () => { loadSubs(); page.value = 1; loadList(); });
+watch(filterSubTopic, () => { page.value = 1; loadList(); });
+watch(filterStatus, () => { page.value = 1; loadList(); });
+
+// 搜索框边输入边筛选（debounce 300ms；用户最新要求"取消检索按钮，输入词边输入边筛选，清空也跳"）
+let _searchTimer = null;
+watch(q, () => {
+  if (_searchTimer) clearTimeout(_searchTimer);
+  _searchTimer = setTimeout(() => {
+    page.value = 1;
+    loadList();   // 空 q → loadList 走 mysql 全表（满足"清空自动跳"）
+  }, 300);
+});
+
+function refresh() { loadList(); }
+
+// 分页动作（用户要求："加页面跳转、下一页"）
+function goPage(n) {
+  if (!n || n < 1 || n > totalPages.value) return;
+  page.value = n;
+  loadList();
+}
+
+// 上传弹窗逻辑
+async function openUpload() {
+  uploadOpen.value = true;
+  uploadFile.value = null;
+  uploadTopic.value = filterTopic.value || '';
+  uploadSubTopic.value = '';
+  uploadSuggest.value = '';
+  uploadHint.value = '';
+  // 拉子主题列表
+  uploadSubs.value = [];
+  if (uploadTopic.value) {
+    try {
+      const r = await listSubTopics(uploadTopic.value);
+      uploadSubs.value = (r && r.sub_topics) || [];
+    } catch (_) {}
+  }
+}
+
+// 监听上传弹窗里的主题切换
+watch(uploadTopic, async (nv) => {
+  uploadSubTopic.value = '';
+  uploadSuggest.value = '';
+  uploadSubs.value = [];
+  if (nv) {
+    try {
+      const r = await listSubTopics(nv);
+      uploadSubs.value = (r && r.sub_topics) || [];
+    } catch (_) {}
+  }
+});
+
+// 拖拽上传支持（用户要求："弹窗可以上传文档，或者拖拽上传"）
+function onDrop(e) {
+  e.preventDefault();
+  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) {
+    uploadFile.value = f;
+  }
+}
+function onDragOver(e) { e.preventDefault(); }
+function onFileChange(e) {
+  const f = e.target.files && e.target.files[0];
+  if (f) uploadFile.value = f;
+}
+
+// AI 辅助决定子主题（用户要求："子主题可以 AI 辅助定"）
+async function aiSuggestSubTopic() {
+  if (!uploadTopic.value || !uploadFile.value) {
+    uploadHint.value = '请先选择主题并上传文件';
+    return;
+  }
+  uploadSuggestLoading.value = true;
+  uploadSuggest.value = '';
+  try {
+    const params = new URLSearchParams({
+      topicId: uploadTopic.value,
+      filename: uploadFile.value.name
+    });
+    const r = await fetch('/api/docs/suggest-subtopic?' + params.toString());
+    const j = await r.json();
+    uploadSuggest.value = j.suggested || '';
+    uploadHint.value = j.reason || '';
+  } catch (e) {
+    uploadHint.value = 'AI 推荐失败：' + (e.message || e);
+  } finally {
+    uploadSuggestLoading.value = false;
+  }
+}
+
+// 确认上传
+async function confirmUpload() {
+  if (!uploadTopic.value) { uploadHint.value = '请选择主题'; return; }
+  if (!uploadFile.value) { uploadHint.value = '请选择文件'; return; }
+  // 格式校验
+  const name = uploadFile.value.name.toLowerCase();
+  if (!name.endsWith('.docx') && !name.endsWith('.pdf') && !name.endsWith('.md') && !name.endsWith('.txt')) {
+    uploadHint.value = '暂不支持的格式，仅支持 .docx/.pdf/.md/.txt';
+    return;
+  }
+  uploadSubmitting.value = true;
+  try {
+    const fd = new FormData();
+    fd.append('file', uploadFile.value);
+    fd.append('topicId', uploadTopic.value);
+    if (uploadSubTopic.value) fd.append('subTopicId', uploadSubTopic.value);
+    const r = await fetch('/api/docs/upload', { method: 'POST', body: fd });
+    const j = await r.json();
+    if (!j.ok) {
+      uploadHint.value = '上传失败：' + (j.error || '');
+      return;
+    }
+    if (j.note && j.note.indexOf('已存在') >= 0) {
+      // 用户要求："如果该子主题已有该文，应该弹出提示"
+      alert('已提示：该文档在「' + (j.subTopicId || '所选主题') + '」中已存在，已为你跳过重复入库。\n（不会重复抽取、也不会重复占用存储）');
+    } else {
+      uploadHint.value = '上传成功，LightRAG 正在抽取';
+    }
+    uploadOpen.value = false;
+    page.value = 1;
+    await loadList();
+  } catch (e) {
+    uploadHint.value = '上传失败：' + (e.message || e);
+  } finally {
+    uploadSubmitting.value = false;
+  }
+}
+
+function toggleAll(v) {
+  allSelected.value = !!v;
+  if (v) selected.value = docs.value.map(d => d.id);
+  else selected.value = [];
+}
+function toggleOne(id, v) {
+  if (v) {
+    if (!selected.value.includes(id)) selected.value.push(id);
+  } else {
+    selected.value = selected.value.filter(x => x !== id);
+  }
+  allSelected.value = selected.value.length === docs.value.length;
+}
+
+async function delOne(d) {
+  if (!confirm('确认删除文档 "' + d.filename + '"？\n（软删，文件本体仍在对象存储）')) return;
+  await fetch('/api/docs/' + d.id, { method: 'DELETE' });
+  await loadList();
+}
+async function batchDelete() {
+  if (!confirm('确认删除选中的 ' + selected.value.length + ' 条文档？')) return;
+  for (const id of selected.value) {
+    await fetch('/api/docs/' + id, { method: 'DELETE' });
+  }
+  selected.value = [];
+  await loadList();
+}
+
+/**
+ * 批量下载（用户要求："在文档列表页也有批量勾选下载的功能"）。
+ *
+ * 限制（V4 现状）：
+ *   - lightrag-internal/ 路径下的文档（荔枝这套）当前不开放下载接口（详情页 download 端点 404）
+ *   - 对 V4 暂存实现：在新页签逐条点 /api/docs/{id}/download；
+ *     对返回成功的（200 + 文件流）浏览器自动开始下载；返回 404 + JSON 的就跳到一个提示页。
+ *
+ * 因为单 LightRAG 暂未开放文件透传，这里弹一个汇总提示：哪些文件"暂不可下载"。
+ */
+async function batchDownload() {
+  if (!selected.value.length) return;
+  let okCount = 0, failCount = 0;
+  for (const id of selected.value) {
+    const r = await fetch('/api/docs/' + encodeURIComponent(id) + '/download');
+    if (r.ok) {
+      // 拿到 blob → 触发下载
+      const blob = await r.blob();
+      const d = (docs.value.find(d => d.id === id) || {}).filename || (id + '.bin');
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = d;
+      document.body.appendChild(a); a.click(); a.remove();
+      URL.revokeObjectURL(url);
+      okCount++;
+    } else {
+      failCount++;
+    }
+  }
+  alert('批量下载完成：\n成功 ' + okCount + ' 条，失败 ' + failCount + ' 条（V4 暂未透传 LightRAG 内部文件下载）');
+}
+
+// 单击行某行的下载（用户要求："应该有文档下载的功能"）
+async function downloadOne(d) {
+  const r = await fetch('/api/docs/' + encodeURIComponent(d.id) + '/download');
+  if (r.ok) {
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = d.filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  } else {
+    let msg = '下载失败';
+    try { const j = await r.json(); msg = j.error || msg; } catch (_) {}
+    alert(msg);
+  }
+}
+
+// 概览弹窗：把文档 id 交给共享组件 DocInfoDialog（它自己负责拉取 /api/docs/{id}/info）
+function openInfo(d) {
+  infoDocId.value = d.id;
+  infoDialogOpen.value = true;
+}
+
+onMounted(async () => {
+  await loadTopics();
+  // 接受 URL 参数预选主题/子主题（从 TopicView "文档管理" 按钮带过来的）
+  const rq = route.query;
+  if (rq.topicId) filterTopic.value = String(rq.topicId);
+  await loadSubs();
+  if (rq.subTopicId) filterSubTopic.value = String(rq.subTopicId);
+  await loadList();
+});
 </script>
 
 <style scoped>
-.empty-page { display: flex; justify-content: center; align-items: center; height: 100%; background: #f7f8fa; }
-.empty-card { background: #fff; border-radius: 10px; padding: 32px 40px; max-width: 540px; box-shadow: 0 4px 14px rgba(20, 30, 55, .08); }
-.empty-card h2 { margin: 0 0 12px 0; color: #2a4365; }
-.empty-card p { color: #555; line-height: 1.6; }
-.empty-card code { background: #f1f3f7; padding: 1px 6px; border-radius: 3px; }
+.doc-page { padding: 14px 20px 22px; height: 100%; overflow: auto; box-sizing: border-box; font-size: 14px; }
+.docbar {
+  display: flex; align-items: center; gap: 12px;
+  margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid #e5e7eb;
+}
+.docbar .title { font-size: 20px; font-weight: 800; color: #0f1a2a; }
+.docbar .hint { font-size: 14px; color: #475569; }
+.docbar .spacer { flex: 1; }
+.source-badge {
+  font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 700;
+  background: #f1f5f9; color: #64748b;
+}
+.source-badge.src-elasticsearch { background: #dbeafe; color: #1d4ed8; }
+.source-badge.src-mysql { background: #f1f5f9; color: #475569; }
+
+.filter-bar {
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.empty {
+  text-align: center; padding: 60px 0; color: #64748b;
+}
+.empty-icon { font-size: 48px; margin-bottom: 8px; }
+.empty-text { font-size: 14px; margin-bottom: 6px; }
+.empty-hint { font-size: 12px; color: #94a3b8; }
+
+.doc-table {
+  background: #fff; border-radius: 10px;
+  border: 1px solid #e5e7eb; overflow: hidden;
+}
+.t-head, .t-row {
+  display: grid;
+  /* 12 列：序号 + 勾选 + 文档 + 主题 + 子主题 + 格式 + 状态 + 实体 + 关系 + 段落 + 更新 + 操作
+     用户最新要求"操作等字段靠右到屏幕边，整体充满；空间有多适当放给三个名称"：
+       - 三个名称（文档/主题/子主题）按可用空间 flex 自适应，最少各 80px，多余空间分给文档
+       - 操作列固定 200px 容纳 4 个按钮（始终在屏幕右边，不换行）
+       - 其余字段固定 */
+  grid-template-columns:
+    36px 36px       /* 序号 / 勾选（扩大一点点更舒适） */
+    minmax(120px, 1.7fr)  /* 文档（多占空间） */
+    minmax(90px,  0.9fr)  /* 主题 */
+    minmax(90px,  0.9fr)  /* 子主题 */
+    56px             /* 格式 */
+    76px             /* 状态 */
+    56px 56px 56px   /* 实体 / 关系 / 段落 */
+    120px            /* 更新 */
+    200px;           /* 操作（固定 → 永远靠右边） */
+  align-items: center; gap: 6px;
+  padding: 10px 10px;
+}
+.c-cnt .cnt-row { display: flex; align-items: baseline; gap: 4px; line-height: 1.5; }
+.c-cnt .cnt-row b { font-size: 14px; color: #0f1a2a; }
+.c-cnt .cnt-row span { font-size: 12px; color: #64748b; }
+.num { font-size: 14px; font-weight: 700; color: #0f1a2a; text-align: center; font-variant-numeric: tabular-nums; }
+.num.is-na { color: #94a3b8; font-weight: 500; }
+.na-tag { font-size: 14px; color: #94a3b8; font-weight: 500; }
+.c-fmt { display: flex; justify-content: center; }
+.fmt {
+  display: inline-block; min-width: 28px; padding: 1px 6px; border-radius: 4px;
+  font-size: 11px; font-weight: 800; letter-spacing: .3px; text-align: center;
+  background: #f1f5f9; color: #475569; text-transform: uppercase;
+}
+.fmt-md   { background: #dbeafe; color: #1d4ed8; }
+.fmt-pdf  { background: #fee2e2; color: #b91c1c; }
+.fmt-docx { background: #dcfce7; color: #15803d; }
+.fmt-txt  { background: #fef3c7; color: #b45309; }
+.c-idx { color: #94a3b8; font-size: 12px; text-align: center; font-weight: 600; }
+/* 名称类列：超长省略号截断（不撑宽列，保证操作列不换行） */
+.c-fn, .c-topic, .c-sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 操作列：强制单行 + 紧凑按钮间距（4 个 link 按钮一行放下） */
+.c-act { display: flex; flex-wrap: nowrap; align-items: center; gap: 0; white-space: nowrap; }
+.c-act :deep(.el-button) { padding: 0 4px; margin-left: 0; font-size: 12px; }
+.t-head {
+  background: #f1f5f9; color: #475569; font-weight: 700; font-size: 13px;
+}
+.t-row { border-top: 1px solid #f1f5f9; font-size: 14px; cursor: pointer; }
+.t-row:hover { background: #f8fafc; }
+.filename { font-weight: 700; color: #0f1a2a; font-size: 14px; }
+.t-title { color: #1f6feb; font-weight: 700; font-size: 14px; }
+.sub   { color: #1f6feb; font-weight: 700; font-size: 14px; }
+/* 可跳转的主题/子主题按钮样式：蓝色 + hover 加下划线（行业实践：链接都带颜色） */
+.link { cursor: pointer; transition: color .15s; }
+.link:hover { color: #1857c0 !important; text-decoration: underline; }
+.c-sub .dim { font-size: 11px; color: #94a3b8; }
+
+.status {
+  display: inline-block; padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 700; background: #f1f5f9; color: #475569;
+}
+.status.s-extracted { background: #dcfce7; color: #15803d; }
+.status.s-processing { background: #fef3c7; color: #b45309; }
+.status.s-pending { background: #e0e7ff; color: #4338ca; }
+.status.s-failed { background: #fee2e2; color: #b91c1c; }
+
+/* ============== 详情弹窗（用户最新要求：去 IT 词，5 字段+子主题描述，美术友好） ============== */
+.info-loading { text-align: center; padding: 40px 0; color: #64748b; font-size: 14px; }
+.info-body { padding: 4px 0; }
+.info-head {
+  display: flex; align-items: center; gap: 12px;
+  padding-bottom: 12px; border-bottom: 1px solid #e5e7eb; margin-bottom: 14px;
+}
+.info-name { font-size: 17px; font-weight: 800; color: #0f1a2a; flex: 1;
+                  word-break: break-all; line-height: 1.4; }
+
+.info-main-grid { display: block; }
+.info-cells {
+  display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px;
+  margin-bottom: 14px;
+}
+.ic-cell {
+  background: linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%);
+  border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px;
+  position: relative; overflow: hidden;
+}
+/* 顶部 3px 渐变色带，按列 index 变化 */
+.ic-cell::before {
+  content: ''; position: absolute; top: 0; left: 0; right: 0; height: 3px;
+  background: linear-gradient(90deg, #6366f1, #8b5cf6);
+}
+.info-cells .ic-cell:nth-child(2)::before { background: linear-gradient(90deg, #3ecf6a, #4dd0c4); }
+.info-cells .ic-cell:nth-child(3)::before { background: linear-gradient(90deg, #ff9f43, #ffd257); }
+.info-cells .ic-cell:nth-child(4)::before { background: linear-gradient(90deg, #1f6feb, #7dd3fc); }
+.info-cells .ic-cell:nth-child(5)::before { background: linear-gradient(90deg, #f43f5e, #fb7185); }
+.info-cells .ic-cell:nth-child(6)::before { background: linear-gradient(90deg, #0ea5e9, #38bdf8); }
+.ic-lbl { font-size: 13px; color: #475569; font-weight: 700; margin-bottom: 6px; }
+.ic-val { font-size: 15px; font-weight: 800; color: #0f1a2a; line-height: 1.4;
+          word-break: break-word; }
+.ic-val .dim { color: #94a3b8; font-weight: 500; }
+.ic-val.big { font-size: 28px; line-height: 1.2; color: #1f6feb; font-variant-numeric: tabular-nums; }
+.ic-sub { font-size: 12px; color: #64748b; margin-top: 4px; line-height: 1.5; }
+
+.bar { height: 4px; background: #e5e7eb; border-radius: 2px; margin-top: 6px; overflow: hidden; }
+.bar-fill { height: 100%; background: linear-gradient(90deg, #6366f1, #8b5cf6); transition: width 0.3s; }
+
+.info-section { margin-top: 12px; }
+.s-lbl { font-size: 12px; color: #475569; font-weight: 700; margin-bottom: 6px; }
+
+.events {
+  max-height: 180px; overflow-y: auto;
+  background: #f8fafc; border-radius: 8px; padding: 8px 10px;
+  font-size: 12px;
+}
+.event {
+  display: flex; gap: 8px; padding: 3px 0; border-bottom: 1px dashed #e5e7eb;
+}
+.event:last-child { border-bottom: none; }
+.ev-time { font-family: ui-monospace, Menlo, Consolas, monospace; color: #64748b; min-width: 56px; }
+.ev-stage { color: #6366f1; font-weight: 700; min-width: 80px; }
+.ev-note { color: #334155; flex: 1; }
+
+.refs {
+  background: #f8fafc; border-radius: 8px; padding: 8px 10px;
+}
+.ref-item {
+  display: flex; align-items: center; gap: 8px; padding: 4px 0;
+  border-bottom: 1px dashed #e5e7eb; font-size: 13px;
+}
+.ref-item:last-child { border-bottom: none; }
+.ref-item.self { background: #fef3c7; margin: 0 -10px; padding: 4px 10px; border-radius: 4px; }
+.ref-topic { font-weight: 600; color: #1f2937; }
+.ref-sub { font-size: 11px; color: #6366f1; }
+.ref-self { font-size: 11px; color: #b45309; font-weight: 700; }
+.ref-hint { font-size: 11px; color: #94a3b8; margin-top: 4px; }
+
+.store { font-size: 12px; }
+.store > div { display: flex; gap: 12px; padding: 4px 0; }
+.st-lbl { color: #94a3b8; min-width: 120px; }
+.mono { font-family: ui-monospace, Menlo, Consolas, monospace; color: #1f2937; }
+.mono.small { font-size: 11px; color: #64748b; word-break: break-all; }
+
+/* ===== 分页条（用户要求："加页面跳转、下一页等"） ===== */
+.pagination-bar {
+  display: flex; align-items: center; gap: 10px;
+  margin-top: 14px; padding: 10px 14px;
+  background: #fff; border: 1px solid #e5e7eb; border-radius: 10px;
+  font-size: 13px; color: #475569;
+}
+.pagination-bar .pg-info b { color: #1f6feb; font-size: 15px; }
+.pagination-bar .pg-cur {
+  display: inline-block; min-width: 60px; text-align: center;
+  background: linear-gradient(180deg, #6366f1, #4f46e5); color: #fff;
+  border-radius: 999px; padding: 4px 10px; font-weight: 700;
+}
+.pagination-bar .pg-jump { font-size: 12px; color: #64748b; }
+.spacer2 { flex: 1; }
+
+/* 排序 label（让用户知道这是控制排序的） */
+.sort-label {
+  font-size: 12px; color: #475569; font-weight: 700;
+  padding: 0 4px;
+}
+
+/* ===== 上传弹窗 ===== */
+.upload-form { display: flex; flex-direction: column; gap: 14px; padding: 4px 0; }
+.up-row { display: flex; align-items: center; gap: 8px; }
+.up-lbl { width: 70px; text-align: right; font-size: 13px; color: #475569; font-weight: 600; }
+.up-drop {
+  border: 2px dashed #c5d4e8; border-radius: 10px;
+  background: #f8fafc; padding: 24px; text-align: center; cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.up-drop:hover { background: #eef2f8; border-color: #6366f1; }
+.up-icon { font-size: 32px; margin-bottom: 6px; }
+.up-tip { font-size: 14px; color: #1f2937; font-weight: 600; }
+.up-sub { font-size: 11px; color: #94a3b8; margin-top: 4px; }
+.up-file {
+  display: flex; align-items: center; gap: 14px; justify-content: center;
+  font-size: 13px;
+}
+.up-file-name { font-weight: 700; color: #1f2937; }
+.up-file-size { color: #64748b; font-size: 11px; }
+.up-hint {
+  font-size: 12px; color: #1f6feb; background: #dbeafe;
+  border-radius: 6px; padding: 8px 12px; line-height: 1.5;
+}
 </style>

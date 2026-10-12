@@ -1,0 +1,101 @@
+# ============================================================
+# application-prod.yml —— 生产环境 profile
+# ============================================================
+# 一句话：profile=prod 时覆盖 application.yml 默认配置：
+#   - datasource 切到 MySQL（外部 docker-compose 里的 v4-mysql）
+#   - 启用 Flyway 自动跑 db/migration/V*.sql 建表
+#   - 关闭 spring.sql.init（不让 schema.sql 干扰）
+#
+# 谁触发？
+#   - docker-compose 注入 SPRING_PROFILES_ACTIVE=prod 环境变量
+#
+# 关键概念（给初学者看）
+#
+# (1) Spring profile 多文档
+#     约定：application-<name>.yml 在 application.yml 旁边，profile 激活时合并。
+#     合并规则：同名 key 后面覆盖前面；list 是替换不是追加。
+#
+# (2) Flyway
+#     - spring.flyway.enabled=true      启用
+#     - spring.flyway.locations         迁移文件目录（默认 classpath:db/migration）
+#     - spring.flyway.baseline-on-migrate=true 允许在已有空库上 baseline（生产首次部署）
+#
+# (3) HikariCP 生产调优
+#     生产 profile 把池子从 dev 默认 10 提到 20。
+#
+# (4) spring.sql.init.mode=never
+#     dev 默认用 always（跑 schema.sql 自动建 H2 表）；prod 切到 never，让 Flyway 接管。
+#
+# ============================================================
+
+spring:
+  # ===== 数据源：MySQL（外部 v4-mysql 容器）=====
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:33307}/${MYSQL_DB:lightrag_v4}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    username: ${MYSQL_USER:lightrag}
+    password: ${MYSQL_PASSWORD:LightRAG2026v4mysql}
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 4
+      connection-timeout: 30000
+      # MySQL 默认 wait_timeout 8h；保守设 30min 防止服务端单方面断连接
+      idle-timeout: 1800000
+      max-lifetime: 1800000
+      pool-name: v4-lightrag-pool
+
+  # ===== 关闭 dev 的 schema.sql 自动跑 =====
+  sql:
+    init:
+      mode: never    # Flyway 接管；schema.sql 不再执行
+
+  # ===== Flyway 自动迁移 =====
+  flyway:
+    enabled: true
+    # 迁移文件路径（默认就是这个，写出来做文档）
+    locations: classpath:db/migration
+    # 允许在已有非空库上 baseline（生产首次部署时 DB 已经存在但没 flyway_schema_history）
+    baseline-on-migrate: true
+    # baseline 版本号（首次跑 baseline 时记的版本）
+    baseline-version: 0
+    # 表名前缀（默认 flyway_schema_history；多服务共用一库时建议加前缀）
+    table: flyway_schema_history
+    # 校验：开启后会校验 migration 脚本是否被改过；生产建议开
+    validate-on-migrate: true
+
+# ===== 业务配置：prod profile 切到容器内网地址 =====
+lightrag:
+  # 容器内访问 v4-neo4j 用服务名（docker-compose.prod.yml 会把 NEO4J_HOST 覆盖成 v4-neo4j）
+  # 本机 gradle bootRun 直跑用 127.0.0.1:7689 连宿主映射端口
+  neo4j:
+    uri: bolt://${NEO4J_HOST:127.0.0.1}:${NEO4J_PORT:7689}
+    user: ${NEO4J_USER:neo4j}
+    password: ${NEO4J_PASSWORD:LightRAG2026neo4j}
+  qdrant:
+    url: http://${QDRANT_HOST:v4-qdrant}:${QDRANT_PORT:6333}
+    collection: ${QDRANT_COLLECTION:lightrag_v4}
+  # ===== Redis 缓存（Neo4j 查询结果缓存到这里，避免每次渲染都打 Neo4j）=====
+  redis:
+    host: ${REDIS_HOST:v4-redis}
+    port: ${REDIS_PORT:6379}
+    password: ${REDIS_PASSWORD:}
+    database: ${REDIS_DB:0}
+    # Neo4j 图渲染结果缓存的默认 TTL（秒）。文件入库后会被 invalidate。
+    cache-ttl-seconds: ${REDIS_CACHE_TTL:600}
+  # ===== 对象存储：LocalStack（S3 兼容）=====
+  # 用 LocalStack 在本地模拟成熟的对象存储；生产换 AWS S3 / 阿里 OSS 只改 endpoint 即可。
+  s3:
+    # LocalStack S3 endpoint（注意 LocalStack 默认端口是 4566；docker-compose 已把 9000:4566 映射出去）
+    endpoint: ${S3_ENDPOINT:http://127.0.0.1:9000}
+    region: ${S3_REGION:us-east-1}
+    access-key: ${S3_ACCESS_KEY:lightrag}
+    secret-key: ${S3_SECRET_KEY:LightRAG2026v4s3}
+    bucket: ${S3_BUCKET:lightrag-v4}
+    # 启用 path-style access（LocalStack 必须用 path style，不能用 virtual-host）
+    path-style-access: true
+
+# ===== Actuator：prod 显示更详细的健康组件 =====
+  endpoint:
+    health:
+      show-details: always
+      show-components: always

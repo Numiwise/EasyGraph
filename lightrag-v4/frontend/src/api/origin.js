@@ -21,39 +21,100 @@
  * ============================================================================
  */
 
+// 浏览器能直接打开的图片/PDF/HTML 文件后缀白名单
 const OPENABLE_EXT = ['html', 'htm', 'pdf', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'];
 
+// V3 时缓存 _origin_manifest.json（每个文件 _origin 路径），V4 不再需要
 let _originManifest = null;
 
+/**
+ * kbUrl —— 拼"转写版文件"的 URL（V3 用法）
+ *
+ * V4 不再支持；为兼容老视图调用，这里直接返空字符串。
+ *
+ * @param {string} ws       workspace 标签（V4 已无意义）
+ * @param {string} filePath  文件相对路径（V4 已无意义）
+ * @returns {string}         V4 永远返 ''
+ */
 export function kbUrl(ws, filePath) {
-  // V4 不再支持：返空字符串
-  return '';
+    // V4 不再支持：返空字符串
+    return '';
 }
 
+/**
+ * baseKey —— 从 filePath 抽短键名
+ *
+ * 例：
+ *   baseKey('/a/b/c/d.md') → 'd'
+ *   baseKey('foo.docx')    → 'foo'
+ *
+ * 注意：保留这个工具函数实现，V4 之后如果想从 filePath 抽短名可以复用。
+ *
+ * @param {string} filePath  路径或文件名
+ * @returns {string}         去掉目录前缀和扩展名的短名
+ */
 export function baseKey(filePath) {
-  // 仍保留工具函数（V4 之后如果想从 filePath 抽短名可以复用）
-  let b = String(filePath || '');
-  b = b.replace(/\\/g, '/');
-  b = b.split('/').pop();
-  return b.replace(/\.[^./]+$/, '');
+    // 转成字符串（null/undefined 兜底成 ''）
+    let b = String(filePath || '');
+    // 把 Windows 反斜杠 \ 替换成正斜杠 /（统一分隔符）
+    b = b.replace(/\\/g, '/');
+    // 取最后一段（pop() 取数组最后一个，split 后是数组）
+    b = b.split('/').pop();
+    // 把最后一个 .xxx 扩展名删掉（regex: \.[^./]+$ 匹配最后一个点+非点斜杠字符）
+    return b.replace(/\.[^./]+$/, '');
 }
 
+/**
+ * loadOriginManifest —— V3 读 /kb/_origin_manifest.json 的函数（V4 不再支持）
+ *
+ * V4 改返空对象，让老代码 fallback 到"无原始文件"分支不报错。
+ *
+ * @returns {Promise<object>} V4 永远返 {}
+ */
 export function loadOriginManifest() {
-  // V4 不再支持：返空对象
-  return Promise.resolve({});
+    // V4 不再支持：返空对象
+    return Promise.resolve({});
 }
 
+/**
+ * originUrl —— 拼"_origin 命中后"的 URL（V3 用法）
+ *
+ * V4 不再支持；为兼容老视图调用，这里直接返空字符串。
+ *
+ * @param {string} filePath  原文相对路径（V4 已无意义）
+ * @returns {string}         V4 永远返 ''
+ */
 export function originUrl(filePath) {
-  return '';
+    return '';
 }
 
+/**
+ * isBrowserOpenable —— 浏览器能不能直接打开这个文件？
+ *
+ * 判断逻辑：取出 filePath 的扩展名（小写），查 OPENABLE_EXT 白名单。
+ *
+ * @param {string} filePath  文件路径
+ * @returns {boolean}        true 表示浏览器能渲染（图片 / PDF / HTML）
+ */
 export function isBrowserOpenable(filePath) {
-  const name = baseKey(filePath);
-  const ext = String(name).split('.').pop().toLowerCase();
-  return OPENABLE_EXT.indexOf(ext) >= 0;
+    // 先取短名（去掉目录前缀），再取最后一段后的扩展名
+    const name = baseKey(filePath);
+    // split('.').pop() 取最后一段（如 'd.tar.gz' → 'gz'）
+    const ext = String(name).split('.').pop().toLowerCase();
+    // indexOf(ext) >= 0 表示扩展名在白名单里
+    return OPENABLE_EXT.indexOf(ext) >= 0;
 }
 
+/**
+ * openOriginal —— 一站式打开原文（V3 用法）
+ *
+ * V4 不再支持：返 false 让上层跳 DocView 占位页（docUrl 给一个友好提示）。
+ *
+ * @param {string} filePath  原文相对路径（V4 已无意义）
+ * @param {string} ws        workspace 标签（V4 已无意义）
+ * @returns {Promise<boolean>} V4 永远返 false
+ */
 export async function openOriginal(filePath, ws) {
-  // V4 不再支持：返 false 让上层跳 DocView 占位页
-  return false;
+    // V4 不再支持：返 false 让上层跳 DocView 占位页
+    return false;
 }

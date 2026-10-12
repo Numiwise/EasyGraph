@@ -50,8 +50,9 @@ CREATE TABLE IF NOT EXISTS sub_topic (
                                                               -- 'pending' / 'extracted'
     prompt_profile        VARCHAR(64),                       -- 抽取模板
     finalized_at          TIMESTAMP    NULL,                -- 锁死时间（V4 未启用，预留）
-    created_at            TIMESTAMP    NOT NULL,
-    updated_at            TIMESTAMP    NOT NULL
+    -- DEFAULT now() 兜底：实体没映射 createdAt 时让 DB 自动填
+    created_at            TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at            TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_sub_topic_topic ON sub_topic(topic_id);

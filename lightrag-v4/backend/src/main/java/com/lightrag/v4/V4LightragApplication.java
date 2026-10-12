@@ -98,9 +98,15 @@ package com.lightrag.v4;
  * ============================================================================
  */
 
+// MapperScan —— MyBatis 扫描 Mapper 接口（com.lightrag.v4.repository.mapper.*），
+//   自动把这些接口注册成 Spring Bean，不用每个接口都加 @Mapper
 import org.mybatis.spring.annotation.MapperScan;
+// SpringApplication —— Spring Boot 启动器，调用 .run(...) 拉起整个应用
 import org.springframework.boot.SpringApplication;
+// SpringBootApplication —— 三注解组合（@Configuration + @EnableAutoConfiguration + @ComponentScan）
+//   本类用它标记为"启动类"，告诉 Spring 从这个包开始扫所有 @Component
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+// EnableAsync —— 开启 @Async 异步执行支持（IngestService 上传流水线在异步线程跑）
 import org.springframework.scheduling.annotation.EnableAsync;
 
 /**

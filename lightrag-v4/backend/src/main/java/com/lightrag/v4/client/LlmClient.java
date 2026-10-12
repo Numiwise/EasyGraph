@@ -43,19 +43,32 @@ package com.lightrag.v4.client;
  * ============================================================================
  */
 
+// TypeReference —— Jackson 工具，绕过泛型擦除把 JSON 反序列化成 List<Map<String,Object>>
 import com.fasterxml.jackson.core.type.TypeReference;
+// ObjectMapper —— Jackson 的 JSON ↔ Java 对象互转工具
 import com.fasterxml.jackson.databind.ObjectMapper;
+// ChatLanguageModel —— langchain4j 的 chat 模型接口（generate / generate 同步 / 流式）
 import dev.langchain4j.model.chat.ChatLanguageModel;
+// ChatRequest —— langchain4j 的 chat 请求对象（messages[] + parameters）
 import dev.langchain4j.model.chat.request.ChatRequest;
+// Logger —— SLF4J 日志接口
 import org.slf4j.Logger;
+// LoggerFactory —— SLF4J 的日志工厂
 import org.slf4j.LoggerFactory;
+// Component —— 标记本类是 @Component
 import org.springframework.stereotype.Component;
 
+// ArrayList —— 动态数组实现
 import java.util.ArrayList;
+// LinkedHashMap —— 保留插入顺序的 HashMap（构造 langchain4j messages 列表）
 import java.util.LinkedHashMap;
+// List —— java.util.List 接口
 import java.util.List;
+// Map —— 键值对映射
 import java.util.Map;
+// Matcher —— 正则匹配结果对象（用来"贪婪匹配"提取 LLM 返回 JSON 块）
 import java.util.regex.Matcher;
+// Pattern —— 编译后的正则表达式（提高反复匹配性能）
 import java.util.regex.Pattern;
 
 /**
@@ -99,6 +112,24 @@ public class LlmClient {
     }
 
     /**
+     * 探活：发一个最小 prompt 问 LLM，能拿到非空响应就说明 OK。
+     *
+     * 用法：HealthController.components() 调用，看 LLM 端点通不通。
+     * 失败兜底：catch Throwable，返 false（不抛）。
+     */
+    public boolean ping() {
+        try {
+            // 最小 prompt："ping" 让 LLM 返任何短文本
+            String ans = chat("", "ping");
+            // 任何非空响应都算 OK（不校验内容）
+            return ans != null && !ans.isBlank();
+        } catch (Throwable t) {
+            // 网络断 / 限流 / 401 等都算失败
+            return false;
+        }
+    }
+
+    /**
      * 一次问答，返 LLM 完整回复的纯文本。
      *
      * @param systemPrompt 角色设定（"你是一个文档分类助手" 等）
@@ -131,6 +162,16 @@ public class LlmClient {
         // ===== 阻塞调用，等 LLM 完整回复 =====
         // chat(req) 返 ChatResponse；aiMessage() 拿 AiMessage；.text() 拿纯文本
         return chatModel.chat(req).aiMessage().text();
+    }
+
+    /**
+     * 简化版 chat：无 system prompt，单条 user 提问。
+     *
+     * 谁用？
+     *   - PromptProfileService —— 提炼"重点实体类型"等抽取建议
+     * */
+    public String quickChat(String userPrompt) {
+        return chat(null, userPrompt);
     }
 
     /**

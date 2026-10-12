@@ -2,100 +2,103 @@ package com.lightrag.v4.domain;
 
 /*
  * ============================================================================
- * SubTopic —— 子主题实体
+ * SubTopic —— 子主题表（sub_topic）对应的实体类
  * ============================================================================
  *
- * 一个 Topic 被 LLM 拆成多个 SubTopic，每个 SubTopic 绑：
- *   - 一个 neo4j_label（g01_xxx / g02_xxx ...）—— Neo4j 图谱按这个 label 分
- *   - 一个 lightragInstanceId（LightRAG Docker 容器名）
- *   - 一个 status（pending → extracted）
+ * 一句话：本类 = 数据库 sub_topic 表的实体。每个 topic 可拆出 3-6 个 SubTopic。
  *
- * SubTopic 是 V4 的"最小业务单元"：
- *   当用户上传一份文件时，IngestService 会先用 LLM 判断它属于哪个 sub_topic，
- *   然后推到对应 LightRAG 容器做实体抽取。
- *
- * ----------------------------------------------------------------------------
- * 字段解释
- * ----------------------------------------------------------------------------
- *
- *   id                      主键 UUID
- *   topicId                 父 topic 的 id（FK，逻辑外键）
- *   name                    "苏轼贬谪惠州" 这种
- *   description             LLM 给出的子主题说明
- *   orderIdx                0,1,2,3... 给前端列表排序用
- *   lightragInstanceId      容器名（g0X_<topicId>），provision 时按这个起容器
- *   neo4jLabel              Neo4j label（g0X_<topicId>），后续 Neo4j 写入用
- *   status                  "pending"（未起容器） / "extracted"（已抽取过至少一文件）
- *   promptProfile           抽取模板（继承自父 topic）
- *   finalizedAt             子主题"锁死"时间戳（一旦 finalize 就不能再合并/拆分）
- *                           V4 暂未用 final 机制，但字段先留好
- *   createdAt / updatedAt   时间戳
+ * 关键字段：
+ *   topicId             - 父主题 id
+ *   orderIdx            - 子主题的"第几个"
+ *   lightragInstanceId  - LightRAG 容器实例 id（"g01_<topicId>"）
+ *   neo4jLabel          - Neo4j label（= lightragInstanceId）
+ *   status              - pending / provisioning / ready / extracted
  *
  * ============================================================================
  */
 
+// IdType —— MyBatis-Plus 主键策略枚举
 import com.baomidou.mybatisplus.annotation.IdType;
+// TableField —— 标记实体字段对应的数据库列名
 import com.baomidou.mybatisplus.annotation.TableField;
+// TableId —— 标记实体主键字段
 import com.baomidou.mybatisplus.annotation.TableId;
+// TableName —— 标记实体对应的数据库表名（@TableName("sub_topic")）
 import com.baomidou.mybatisplus.annotation.TableName;
+// AllArgsConstructor —— Lombok 注解，编译期生成"全字段构造器"
 import lombok.AllArgsConstructor;
+// Data —— Lombok 注解，编译期生成 getter/setter/toString/equals/hashCode
 import lombok.Data;
+// NoArgsConstructor —— Lombok 注解，编译期生成"无参构造器"
 import lombok.NoArgsConstructor;
 
+// Serializable —— Java 序列化接口
+import java.io.Serializable;
+// Instant —— Java 8 时间戳（写入 createdAt / updatedAt 字段）
 import java.time.Instant;
 
 /**
- * 子主题实体（映射 H2 "sub_topic" 表）。
+ * SubTopic 实体（映射数据库 sub_topic 表）。
  *
- * 一个 Topic 拥有 N 个 SubTopic。每个 SubTopic 都对应一个独立的 LightRAG 容器
- * 和 Neo4j label，文件上传时 LLM 会自动判断归到哪个 sub_topic。
+ * 每个 topic 可拆出 3-6 个 SubTopic，每个绑定一个独立 LightRAG 容器。
  */
 @Data
 @NoArgsConstructor
 @AllArgsConstructor
 @TableName("sub_topic")
-public class SubTopic {
+public class SubTopic implements Serializable {
 
-    /** 主键 UUID。 */
+    private static final long serialVersionUID = 1L;
+
+    /** 主键。前缀 "st_" 让 id 一看就知道是 sub_topic。 */
+    // 注：MP 3.5.7 没有 prefix 字段；3.5.9+ 才有。这里只设 type。
     @TableId(type = IdType.ASSIGN_UUID)
     private String id;
 
-    /** 父主题 id（来自 topic.id）。 */
+    /** 父主题 id（指向 topic.id）。 */
     @TableField("topic_id")
     private String topicId;
 
-    /** 子主题名，比如 "苏轼贬谪惠州"。 */
+    /** 子主题名（LLM 拆出来的，比如"苏轼《惠州一绝》原文解析"）。 */
+    @TableField("name")
     private String name;
 
-    /** LLM 自动生成的一段说明（简短描述）。 */
+    /** 子主题描述。 */
+    @TableField("description")
     private String description;
 
-    /** 排序字段，0-based。前面一行 / 卡片位置用。 */
+    /** 排序号（0..N-1）。前端按这个排序。 */
     @TableField("order_idx")
-    private int orderIdx;
+    private Integer orderIdx;
 
-    /** LightRAG 容器名约定：g0X_<topicId>，docker-java provision 时按这个起。 */
+    /**
+     * LightRAG 实例 id。
+     * 约定：g01_<topicId> / g02_<topicId> / ...
+     * V4 demo 里直接当容器名用（v4-lightrag-<lightragInstanceId>）。
+     */
     @TableField("lightrag_instance_id")
     private String lightragInstanceId;
 
-    /** Neo4j label 约定：g0X_<topicId>，Neo4jClient 写入实体时挂这个 label。 */
+    /** Neo4j label（= lightragInstanceId）。Neo4j 上按这个分库。 */
     @TableField("neo4j_label")
     private String neo4jLabel;
 
-    /** 状态：pending（刚建，还没起容器）/ extracted（已上传过文件，LightRAG 抽过实体）。 */
+    /**
+     * 状态。
+     *   "pending"      - 等用户起容器
+     *   "provisioning" - docker-java 拉容器中
+     *   "ready"        - 容器跑起来了
+     *   "extracted"    - 已有文件被抽取
+     *   "failed"       - 起容器失败
+     */
+    @TableField("status")
     private String status;
 
-    /** 抽取 prompt 模板（默认继承父 topic）。 */
-    @TableField("prompt_profile")
-    private String promptProfile;
-
-    /** 子主题锁死时间戳（V4 当前未启用 final 化但字段保留）。 */
-    @TableField("finalized_at")
-    private Instant finalizedAt;
-
-    @TableField("created_at")
-    private Instant createdAt;
-
+    /** 最后更新时间。 */
     @TableField("updated_at")
     private Instant updatedAt;
+
+    /** 软删时间（暂未启用）。 */
+    @TableField("deleted_at")
+    private Instant deletedAt;
 }

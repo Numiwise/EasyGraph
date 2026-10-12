@@ -48,19 +48,32 @@ package com.lightrag.v4.service.topic;
  * ============================================================================
  */
 
+// LlmClient —— 调 LLM（拆子主题 / 兜底回答）
 import com.lightrag.v4.client.LlmClient;
+// SubTopic —— 子主题实体
 import com.lightrag.v4.domain.SubTopic;
+// Topic —— 主题实体
 import com.lightrag.v4.domain.Topic;
+// SubTopicMapper —— MyBatis-Plus 的子主题 DAO
 import com.lightrag.v4.repository.mapper.SubTopicMapper;
+// TopicMapper —— MyBatis-Plus 的主题 DAO
 import com.lightrag.v4.repository.mapper.TopicMapper;
+// Logger —— SLF4J 日志接口
 import org.slf4j.Logger;
+// LoggerFactory —— SLF4J 的日志工厂
 import org.slf4j.LoggerFactory;
+// Service —— 标记本类是 @Service（业务层），启动时自动实例化放进 IOC 容器
 import org.springframework.stereotype.Service;
+// Transactional —— 标记方法启用数据库事务（异常时自动回滚）
 import org.springframework.transaction.annotation.Transactional;
 
+// Instant —— Java 8 时间戳（写入 createdAt / updatedAt 字段）
 import java.time.Instant;
+// Comparator —— 集合排序工具（按 updatedAt 倒序排子主题）
 import java.util.Comparator;
+// List —— java.util.List 接口
 import java.util.List;
+// Map —— 键值对映射（LLM 返回 JSON 解析用）
 import java.util.Map;
 
 /**

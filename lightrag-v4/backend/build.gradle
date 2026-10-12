@@ -2,87 +2,128 @@
 // v4-lightrag Spring Boot 后端 — Gradle 构建脚本
 // ============================================================
 // 目标：
-//   - Spring Boot 3.3.x + Java 17
-//   - MyBatis-Plus 3.5.x + MySQL 8
+//   - Spring Boot 3.3.x + Java 23
+//   - MyBatis-Plus 3.5.x + H2 in-memory（本地 demo）
 //   - langchain4j 0.36.x + OpenAI 兼容 LLM
 //   - Neo4j Java Driver 5.x
 //   - Elasticsearch Java Client 8.x
 //   - docker-java 3.x（编排 LightRAG 容器）
 // ============================================================
 
+// ========= plugins 块 =========
+// Gradle 用"插件"机制加载功能。
+// - id 'java'                              Java 编译插件
+// - id 'org.springframework.boot' v3.3.5    Spring Boot 插件 + 给出 bootJar / bootRun 等任务
+// - id 'io.spring.dependency-management'    帮我们把 spring 生态依赖的版本自动对齐
 plugins {
     id 'java'
     id 'org.springframework.boot' version '3.3.5'
     id 'io.spring.dependency-management' version '1.1.6'
 }
 
+// Maven group / version（最终 jar 包名 lightrag-v4-backend-0.1.0.jar）
 group = 'com.lightrag'
 version = '0.1.0'
 
+// ========= java.toolchain =========
+// 强制用 Java 23 编译。如果本机没装 23，Gradle 会自动下载 JDK 23（首次运行慢）
 java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(23)
     }
 }
 
+// ========= repositories 块 =========
+// 拉取依赖的仓库。先阿里云（国内快），再 mavenCentral（兜底）
 repositories {
     mavenCentral()
     maven { url 'https://maven.aliyun.com/repository/public' }
 }
 
+// ========= dependencies 块 =========
+// runtimeOnly / testImplementation / annotationProcessor 区分用途，避免污染主类路径。
 dependencies {
     // ===== Spring Boot 核心 =====
+    // starter-web    包含 Spring MVC + Tomcat，处理 @RestController
+    // starter-webflux 提供 WebClient，用于 LLM/Neo4j 等下游 HTTP 调用
+    // starter-validation 让 @NotNull/@Size 等注解生效（POST 参数校验）
+    // starter-actuator 提供 /actuator/health 等健康检查端点
+    // PostgreSQL JDBC 驱动（直连 LightRAG 的 PG 用，详情页"块文本"需要）
+    implementation 'org.postgresql:postgresql:42.7.4'
     implementation 'org.springframework.boot:spring-boot-starter-web'
     implementation 'org.springframework.boot:spring-boot-starter-webflux'
     implementation 'org.springframework.boot:spring-boot-starter-validation'
     implementation 'org.springframework.boot:spring-boot-starter-actuator'
 
+    // ===== Prometheus 指标导出（P8） =====
+    // micrometer-registry-prometheus 把 Spring metrics 转成 /actuator/prometheus 端点
+    // 云端用 Prometheus + Grafana 抓这个端点做监控
+    implementation 'io.micrometer:micrometer-registry-prometheus'
+
     // ===== MyBatis-Plus =====
+    // 在 MyBatis 之上封装了 BaseMapper / LambdaQueryWrapper / 分页插件
     implementation 'com.baomidou:mybatis-plus-spring-boot3-starter:3.5.7'
 
-    // ===== H2 (内嵌 DB，v1.0 demo 用；之后切换为 MySQL) =====
+    // ===== H2 (内嵌 DB，V4 本地 demo 用；schema.sql 自动建表) =====
+    // 内存数据库，免装；重启数据丢失（适合 dev），生产换 MySQL
     runtimeOnly 'com.h2database:h2:2.3.232'
 
-    // ===== MySQL JDBC（v1.1 接生产用） =====
+    // ===== MySQL JDBC（生产用）=====
+    // application-prod.yml profile 激活时连 v4-mysql；dev/local profile 仍走 H2
     runtimeOnly 'com.mysql:mysql-connector-j:8.4.0'
 
+    // ===== Flyway（数据库 schema migration；P6 上线后改 Flyway 管） =====
+    implementation 'org.flywaydb:flyway-core:10.20.1'
+    // MySQL 适配器（Flyway 10+ 必须显式加）
+    implementation 'org.flywaydb:flyway-mysql:10.20.1'
+
     // ===== LLM (langchain4j) =====
+    // langchain4j 是 LangChain 的 Java 生态，提供 ChatModel、PromptTemplate、Tool 等
+    // open-ai-spring-boot-starter 把 OpenAI 兼容协议注入 Spring Boot（自动读 openai.* 配置）
     implementation 'dev.langchain4j:langchain4j:0.36.2'
     implementation 'dev.langchain4j:langchain4j-open-ai-spring-boot-starter:0.36.2'
 
     // ===== Neo4j =====
+    // 官方 Bolt 协议 Java Driver；用 GraphDatabase.driver(uri, AuthTokens.basic(...))
     implementation 'org.neo4j.driver:neo4j-java-driver:5.26.0'
 
     // ===== Elasticsearch (官方 Java Client 8.x) =====
+    // esClient 用 HTTP REST 自己写更轻，所以这一段当前 V4 不直接 import（保留以备扩展）
     implementation 'co.elastic.clients:elasticsearch-java:8.15.2'
     implementation 'jakarta.json:jakarta.json-api:2.1.3'
     implementation 'org.eclipse.parsson:parsson:1.1.6'
 
     // ===== Docker SDK（编排 LightRAG 容器）=====
+    // docker-java-core 是 SDK 本体；transport-httpclient5 是用 Apache HttpClient5 做 HTTP 通信
     implementation 'com.github.docker-java:docker-java-core:3.4.0'
     implementation 'com.github.docker-java:docker-java-transport-httpclient5:3.4.0'
 
     // ===== Redis（缓存）=====
+    // starter-data-redis 默认走 Lettuce 客户端（非阻塞）；RedisCacheClient 手搓连接池
     implementation 'org.springframework.boot:spring-boot-starter-data-redis'
 
     // ===== Qdrant（向量库，走 HTTP REST API 简化）=====
-    // （不需要额外依赖，原生 WebClient 已可用）
+    // （不需要额外依赖，WebClient 已可用）
 
-    // ===== PG（KV + DocStatus；其实 Spring Boot JDBC 已经够用）=====
+    // ===== PG（KV + DocStatus；Spring Boot JDBC 已够用）=====
     implementation 'org.springframework.boot:spring-boot-starter-jdbc'
-    runtimeOnly 'org.postgresql:postgresql:42.7.3'
+
+    // ===== AWS S3 SDK v2（对象存储）=====
+    // LocalStack 提供 S3 兼容接口，所以后端用官方 AWS SDK v2 写。
+    // 不依赖 spring-cloud-aws-starter，避免拉一堆不需要的依赖。
+    implementation 'software.amazon.awssdk:s3:2.28.16'
+    implementation 'software.amazon.awssdk:auth:2.28.16'
 
     // ===== 工具类 =====
+    // Lombok：编译期生成 getter/setter/builder/日志注解
     implementation 'org.projectlombok:lombok:1.18.34'
     annotationProcessor 'org.projectlombok:lombok:1.18.34'
     compileOnly 'org.projectlombok:lombok:1.18.34'
 
     // ===== JSON / YAML =====
+    // Jackson 拓展：支持 @JsonProperty / Java 8 时间类型
     implementation 'com.fasterxml.jackson.module:jackson-module-parameter-names'
     implementation 'com.fasterxml.jackson.datatype:jackson-datatype-jsr310'
-
-    // ===== SSE / 流式响应 =====
-    implementation 'org.springframework.boot:spring-boot-starter-webflux'
 
     // ===== 测试 =====
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
@@ -90,11 +131,14 @@ dependencies {
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
+// ========= test 任务配置 =========
+// 指定 JUnit 5 作为测试平台
 tasks.named('test') {
     useJUnitPlatform()
 }
 
-// 让 build 也 bootRun 任务跳过测试，加快本地启动
+// ========= bootRun 任务配置 =========
+// 让 bootRun 任务把本机 system properties 传给 JVM（Docker 客户端 SDK 会读 DOCKER_HOST 等）
 bootRun {
     systemProperties = System.properties
 }

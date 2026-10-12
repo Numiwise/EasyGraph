@@ -1,6 +1,16 @@
-# 前端解读 —— 目录结构 + 用户操作全流程
+# 前端解读 —— V4 单页路由结构（HomeView + TopicView + GraphView + QueryView）
 
 > **目标**：让你看到 `.vue` 文件时一眼能认"这是哪一层"，并跟着一个用户的真实操作走一遍请求链路。
+
+V4 前端是 Vue 3 + Element Plus + Vue Router 单页应用。
+**唯一对外端口：11800**（v4-frontend 容器的 80 端口）。
+构建产物由 nginx 直接 serve，所有 `/api/*` 反代到 v4-backend:11450。
+
+**最新设计（V4 重构版）**：
+- 首页（HomeView）极简化——只展示主题卡片墙 + "+ 创建新主题"按钮卡
+- 主题详情（TopicView）按 V2 风格——紫色"总图谱"大宽条 + 紫色子图网格
+- 点总图/子图 → 跳 GraphView（带 label 参数）
+- 点 AI 问答 → 跳 QueryView（带 topicId 参数）
 
 ---
 
@@ -8,325 +18,207 @@
 
 ```
 lightrag-v4/frontend/
-├── package.json                  ← 依赖 + npm scripts
-├── vite.config.js                ← Vite 配置（dev server + /api proxy）
-├── index.html                    ← 入口 HTML（含 <div id="app">）
+├── package.json                  # 依赖 + npm scripts
+├── vite.config.js                # Vite 配置（dev 用，prod 不需要）
+├── index.html                    # 入口 HTML（含 <div id="app">）
+├── Dockerfile                    # 多阶段：node build → nginx serve
+├── nginx.conf                    # nginx 配置（静态 + /api/* 反代）
 └── src/
-    ├── main.js                   ← 启动器：createApp + 装 ElementPlus + 装 router
-    ├── router.js                 ← 路由表（path → 哪个 view 组件）
-    ├── App.vue                    ← 根组件：顶部栏 + <router-view/>
+    ├── main.js                   # 启动器：createApp + 装 ElementPlus + 装 router
+    ├── router.js                 # 路由表（path → 哪个 view 组件）
+    ├── App.vue                   # 根组件：顶部栏 + <router-view/>
     │
-    ├── api/                       ← "和后端说话"的统一出口
-    │   ├── chat.js                ← 调 /api/chat 与 /api/chat/stream（SSE 解析）
-    │   ├── chunks.js              ← V4 占位（V3 时调 /api/chunk 拿 Qdrant 数据）
-    │   └── origin.js              ← V4 占位（V3 时拼 /kb/ 静态 URL）
+    ├── api/                       # "和后端说话"的统一出口
+    │   ├── chat.js                # 调 /api/chat 与 /api/chat/stream（SSE 解析）
+    │   ├── chunks.js              # 文档片段辅助（V4 no-op 兼容层）
+    │   └── origin.js              # 原文 URL 工具（V4 no-op 兼容层）
     │
-    ├── composables/               ← "跨组件共享状态 + 通用 API 客户端"
-    │   ├── useTopics.js           ← 主题 CRUD（调 /api/topics 系列）
-    │   ├── useCurrentTopic.js     ← 全局单例：当前主题 + 它的 sub_topics
-    │   ├── useNeo4j.js            ← 图谱 API 客户端（workspaces / entities）
-    │   ├── useConversations.js    ← V3 留的 localStorage 会话历史（V4 不真用）
-    │   └── useLightragApi.js      ← V3 barrel re-export（保持兼容）
+    ├── composables/               # 共享逻辑（ref + 函数；module-scope = 单例）
+    │   ├── useCurrentTopic.js     # 全局当前主题（localStorage 持久化）
+    │   ├── useTopics.js           # 主题 CRUD wrapper
+    │   ├── useConversations.js    # AI 问答会话（V3 兼容层）
+    │   ├── useNeo4j.js            # 图谱 API wrapper（listWorkspaces / sampleEntities / searchEntities）
+    │   └── useLightragApi.js      # barrel re-export（兼容老代码）
     │
-    ├── components/                ← 可复用小组件（V3 留的，V4 大多没直接用）
-    │   ├── AttrTable.vue / ChunkPanel.vue / CiteHoverBubble.vue
-    │   ├── HistoryDrawer.vue / ProgressSteps.vue
-    │   ├── SectionHead.vue / TypeLegend.vue
-    │   └── WorkspaceBadge.vue / WorkspaceSelect.vue
+    ├── components/                # 可复用 Vue 组件（11 个）
+    │   ├── SubTopicCard.vue       # ★ V4 新增：紫色横向长方形子图卡（HomeView + TopicView 复用）
+    │   ├── AttrTable.vue          # 属性表
+    │   ├── ChunkPanel.vue         # 文档片段面板
+    │   ├── CiteHoverBubble.vue    # 引用悬浮气泡
+    │   ├── GraphCanvas.vue        # ★ V4 新增：纯 SVG 力导向图组件
+    │   ├── HistoryDrawer.vue      # 历史问答抽屉
+    │   ├── ProgressSteps.vue      # 抽取进度步骤条
+    │   ├── SectionHead.vue        # 段落标题
+    │   ├── TypeLegend.vue         # 实体类型图例
+    │   ├── WorkspaceBadge.vue     # workspace 角标
+    │   └── WorkspaceSelect.vue    # workspace 选择器
     │
-    ├── views/                     ← 路由 → 视图（一页 = 一个 .vue）
-    │   ├── HomeView.vue           ← /             主题列表 + 新建
-    │   ├── TopicView.vue          ← /topic/:id    单主题 4 tab
-    │   ├── QueryView.vue          ← /query?topicId 流式聊天（备用）
-    │   ├── GraphView.vue          ← /graph         Neo4j 浏览
-    │   ├── InitView.vue           ← /init          V4 占位（跳首页）
-    │   ├── SettingsView.vue       ← /settings      系统状态
-    │   └── DocView.vue            ← /doc           V4 占位（待补）
+    ├── views/                     # 路由页面（核心 6 个）
+    │   ├── HomeView.vue           # ★ V4 简化：主题卡片墙（hero + 主题网格 + "+创建新主题"卡）
+    │   ├── TopicView.vue          # ★ V4 V2 风格：紫色总图谱大宽条 + 紫色子图网格 + 底部上传/文件 tab
+    │   ├── TopicNewView.vue       # 专门页面式"新建主题"（表单 + 实时 prompt 预览）
+    │   ├── GraphView.vue          # V2 原版：vis-network 力导向图（CDN 引入，无需 npm install）
+    │   ├── QueryView.vue          # V2 原版：流式 SSE 问答 + localStorage 历史
+    │   └── DocView.vue            # 文档管理（topic_file 列表 + 状态标签）
     │
-    ├── utils/                     ← 工具函数
-    │   ├── lightrag-config.js     ← API_BASE 常量 + apiJson() 通用 fetch
-    │   ├── ndjsonStream.js        ← V3 留的 NDJSON 解析（V4 用 SSE 替代）
-    │   ├── markdown.js            ← V3 留的 markdown 渲染
-    │   └── text.js                ← V3 留的文本工具
-    │
-    └── styles/
-        └── main.css               ← 全局 CSS 变量、scrollbar 样式
+    ├── styles/main.css            # 全局样式（CSS 变量 + Element Plus 主题微调）
+    └── utils/                     # 工具
+        ├── lightrag-config.js     # API_BASE + apiJson 通用 fetch
+        ├── markdown.js            # 迷你 Markdown 渲染（mdToHtml / waitingHtml）
+        ├── ndjsonStream.js        # NDJSON 流式解析（V3 兼容）
+        └── text.js                # 文本工具（splitSep 按多来源分隔符切）
 ```
 
 ---
 
-## 二、每个目录/文件的"作用一句话"
+## 二、路由表（`src/router.js`）
 
-### 1. `main.js` —— **整个 SPA 启动器**
+| 路径 | 视图 | 用途 |
+| --- | --- | --- |
+| `/` | HomeView | ★ V4 极简：主题卡片墙（每张是 SubTopicCard 复用）+ "+ 创建新主题"按钮卡 |
+| `/topic/new` | TopicNewView | 专门页面式新建主题（表单 + prompt 预览） |
+| `/topic/:id` | TopicView | ★ V2 风格：紫色总图谱大宽条 + 紫色子图网格 + 底部上传/文件 tab |
+| `/graph` | GraphView | V2 原版：vis-network 力导向图（支持 `?label=g01_xxx&from=topic`） |
+| `/query` | QueryView | V2 原版：流式 SSE 问答（支持 `?topicId=xxx&from=topic`） |
+| `/doc` | DocView | 文档管理（按主题列文件 + 状态标签） |
 
-```js
-const app = createApp(App);       // 用根组件造一个 Vue app
-app.use(router);                    // 装路由
-app.use(ElementPlus, { zIndex: 3000 });  // 装 UI 库
-app.mount('#app');                  // 渲染到 <div id="app">
-```
-
-### 2. `router.js` —— **URL 路径 → 视图组件的映射表**
-
-```js
-{ path: '/',          component: HomeView }
-{ path: '/topic/:id', component: TopicView }
-{ path: '/graph',     component: GraphView }
-{ path: '/settings',  component: SettingsView }
-```
-
-URL 变化时，vue-router 自动卸载/挂载对应的 view 组件。
-
-### 3. `App.vue` —— **根组件：永远在外壳**
-
-结构固定（所有路由都共享）：
-```
-<header>  ← 品牌 + 当前主题下拉 + 跳转按钮
-<main>    ← <router-view />  ← vue-router 在这渲染当前 view
-```
-
-### 4. `api/` —— **"和后端说话"的 HTTP 客户端层**
-
-业务组件**不直接** fetch，统一调这里。理由：
-- 改 baseUrl 只动一个文件
-- 统一错误处理（throw + log）
-- 改请求协议（JSON→SSE）只动一个文件
-
-### 5. `composables/` —— **共享状态 + 通用客户端**
-
-Vue 3 的 composable 模式 = 任何 .js 文件导出的 ref / function。
-- `useTopics.js`：CRUD 函数（listTopics / createTopic / ...）
-- `useCurrentTopic.js`：**单例**。所有视图 import 同一份 ref（topics / currentTopic / currentSubs）。用户切主题、点首页，所有视图都自动更新。
-- `useNeo4j.js`：图谱 API 客户端（listWorkspaces / sampleEntities）
-
-### 6. `views/` —— **路由 → 一页 = 一个 .vue**
-
-每个 .vue 是"路由级"组件：一个文件管一个 URL。
-
-| view | 路由 | 用户进来做什么 |
-|---|---|---|
-| HomeView | / | 看主题列表；点"新建" |
-| TopicView | /topic/:id | 看子主题；起容器；上传；聊天；看图谱 |
-| QueryView | /query | 备用流式聊天（V4 主要在 TopicView 里用） |
-| GraphView | /graph | 列 Neo4j workspace + 采样实体 |
-| SettingsView | /settings | 看系统状态 |
-| InitView / DocView | /init / /doc | V4 占位（V3 拆出来的功能已合并到首页） |
-
-### 7. `utils/` —— **杂项工具**
-
-- `lightrag-config.js`：API_BASE + 通用 fetch 包装 `apiJson()`
-- `ndjsonStream.js` / `markdown.js` / `text.js`：V3 残留的辅助函数，V4 大多不用但保留 import 不报错
-
-### 8. `components/` —— **可复用小组件库**
-
-V3 留下的（AttrTable / ChunkPanel / CiteHoverBubble / HistoryDrawer / ProgressSteps / SectionHead / TypeLegend / WorkspaceBadge / WorkspaceSelect）。V4 暂未直接使用，但代码留着，将来可拆 TopicView 的长模板时复用。
-
-### 9. `styles/main.css` —— **全局样式**
-
-CSS 变量（品牌色）、scrollbar 微调。
+**hash 模式**（`#/topic/xxx`）—— 避免 nginx 反代 SPA 路由 404。
 
 ---
 
-## 三、用户操作 → 请求 → 后端 → 响应 全流程
+## 三、用户操作全流程（示例）
 
-### 场景 1：用户**新建主题**
+### 「用户问 AI：杨贵妃最爱哪种荔枝」
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│  浏览器（HomeView.vue）                                       │
-│  用户点"新建主题" → 弹出 el-dialog                              │
-│  填表 → 点"创建"                                                │
-└─────────────────┬────────────────────────────────────────────┘
-                  │ createTopic() —— 调 composables/useTopics.js
-                  ▼
-┌──────────────────────────────────────────────────────────────┐
-│  api/chat.js... 不直接用这个！                                 │
-│  用的是 composables/useTopics.js: createTopic(body)            │
-│  fetch('/api/topics', { method: 'POST', body: ... })          │
-└─────────────────┬────────────────────────────────────────────┘
-                  │ HTTP POST
-                  ▼
-┌──────────────────────────────────────────────────────────────┐
-│  Vite dev proxy（vite.config.js）                              │
-│  /api/* → http://127.0.0.1:11450                              │
-└─────────────────┬────────────────────────────────────────────┘
-                  │ 转发
-                  ▼
-┌──────────────────────────────────────────────────────────────┐
-│  Spring Boot（后端 11450）                                     │
-│  controller/TopicController.java: @PostMapping create()        │
-│    → service/topic/TopicService.java: create()                 │
-│       → topicMapper.insert(t)                                 │
-│       → llmClient.splitSubTopics(...)                          │
-│         （调硅基流动 LLM）                                      │
-│       → subTopicMapper.insert(st) ...                          │
-│    → 返 {ok, topic, sub_topics}                                │
-└─────────────────┬────────────────────────────────────────────┘
-                  │ JSON 响应
-                  ▼
-┌──────────────────────────────────────────────────────────────┐
-│  useTopics.js createTopic() 返回                              │
-│  HomeView 拿到 → ElMessage.success()                          │
-│  refresh() 重新拉主题列表                                     │
-│  → topics 数组更新 → 模板自动重渲染（v-for 把新卡片加上去）   │
-└──────────────────────────────────────────────────────────────┘
-```
+1. **浏览器** 在 `/query` 页（默认示范主题）输入问题，按 Ctrl+Enter
+2. **QueryView.sendQuery()**
+   - `messages.push({role:'user', text:q})` —— 立即显示用户气泡
+   - `await queryData(topicId, q, {mode:'rag'})` 调 `/api/chat` 拿实体 + 引用
+   - `streamRag(topicId, q, {mode:'rag'}, onDelta)` 流式调 `/api/chat/stream`
+   - onDelta 每收到一帧 SSE → 更新 ai 消息 text + 滚到底
+3. **api/chat.js.streamRag()**
+   - `fetch(POST /api/chat/stream?topicId=...)`
+   - 通过 nginx 反代 → `v4-backend:11450/api/chat/stream`
+   - 后端流式返回 → 前端用 `consumeSse()` async 迭代器按 `data:` 帧解析
+4. **历史问答** 写 localStorage（最多 50 条）
 
-**关键文件**（按处理顺序）：
-- `views/HomeView.vue`（UI 触发）
-- `composables/useTopics.js`（HTTP 调用）
-- 后端 `TopicController.java`（接收）
-- 后端 `TopicService.java`（业务）
-- 后端 `LlmClient.java`（调 LLM）
-- 后端 `SubTopicMapper.java`（写表）
+### 「用户新建主题」
 
-### 场景 2：用户**进入主题，点"上传"**
+1. HomeView 点 "+ 创建新主题" → `/topic/new`
+2. **TopicNewView** 表单（标题 / 描述 / 子图数量 / 重点实体 / 抽取风格）+ 实时 prompt 预览
+3. 提交 → `POST /api/topics` → 后端占用锁 + LLM 拆子主题 + 写 prompt + 返回 topic
+4. 跳 `/topic/{id}?tab=overview`（实际不消费 tab，新版 TopicView 默认 overview）
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│  views/TopicView.vue （路由 /topic/:id）                       │
-│  onMounted → reload() → fetch /api/topics/{id} 拉主题+子主题  │
-│  用户点"上传文件" tab → 选文件                                │
-│  el-upload :http-request="uploadFile"                          │
-│  uploadFile() 调 fetch POST /api/upload?topicId=...            │
-└─────────────────┬────────────────────────────────────────────┘
-                  │ HTTP POST multipart
-                  ▼
-┌──────────────────────────────────────────────────────────────┐
-│  后端 controller/UploadController.java: @PostMapping /api/upload│
-│    拿 MultipartFile                                              │
-│    tracker.newTrackId() + tracker.init(...)                   │
-│    ingestService.runAsync(trackId, topicId, file, content)   │
-│      → @Async 立刻返（不让 HTTP 阻塞）                        │
-│    HTTP 立刻返 {trackIds: [...]}                              │
-└──────────────────────────────────────────────────────────────┘
-                  │
-                  │ 浏览器收到 trackId
-                  ▼
-┌──────────────────────────────────────────────────────────────┐
-│  浏览器（TopicView.vue）                                       │
-│  tracks.push({trackId, filename, stage:'init', progress:0})  │
-│  pollTrack(trackId) → 每 2s 调 GET /api/ingest/{trackId}     │
-│  进度条更新                                                     │
-└─────────────────┬────────────────────────────────────────────┘
-                  │ 轮询
-                  ▼
-┌──────────────────────────────────────────────────────────────┐
-│  后端 controller/UploadController.java: @GetMapping /api/ingest/{id}│
-│    tracker.get(trackId) → 内存快照                            │
-│  返 {stage, progress, events[]}                                │
-└─────────────────┬────────────────────────────────────────────┘
-                  │
-                  ▼ 浏览器进度条更新
-┌──────────────────────────────────────────────────────────────┐
-│  （另开线程）                                                   │
-│  service/ingest/IngestService.java: runAsync 跑：             │
-│    1. topicMapper.selectById(topicId)                          │
-│    2. subTopicMapper.selectByTopicId(...)                      │
-│    3. llmClient.classifySubTopic(...)                          │
-│    4. lightRagClient.uploadFile(label, content)                 │
-│    5. subTopicMapper.updateById(st)  // status='extracted'    │
-│    6. tracker.stage(trackId, 'done', 100, ...)                 │
-└──────────────────────────────────────────────────────────────┘
-```
+### 「用户在 TopicView 点子图卡」
 
-### 场景 3：用户**在聊天 tab 发问**
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│  views/TopicView.vue 聊天 tab                                 │
-│  用户输入问题 → Ctrl+Enter → send()                          │
-│  streamRag(topicId, query, {mode}, onDelta)                    │
-│  ↑ api/chat.js: streamRag                                    │
-└─────────────────┬────────────────────────────────────────────┘
-                  │ fetch POST /api/chat/stream?topicId=...&subTopicId=...
-                  │ produces: text/event-stream
-                  ▼
-┌──────────────────────────────────────────────────────────────┐
-│  后端 controller/ChatController.java: @PostMapping /chat/stream │
-│    解析 topicId / subTopicId                                   │
-│    resolveTarget() 找到 LightRAG label                        │
-│    llmClient.chat(...) 或 lightRagClient.queryStream(label, q)│
-│    → Flux<Map> emit 帧（SSE data: 行）                         │
-└─────────────────┬────────────────────────────────────────────┘
-                  │ SSE 流
-                  ▼
-┌──────────────────────────────────────────────────────────────┐
-│  api/chat.js 的 streamRag                                     │
-│    for await (const frame of consumeSse(res))                 │
-│    每收到一帧就 onDelta(delta, full)                          │
-│    aiMsg.text = full                                           │
-│  Vue 自动重新渲染（ref 改了）                                   │
-│  聊天框出现打字机效果                                          │
-└──────────────────────────────────────────────────────────────┘
-```
+1. TopicView `goGraph(sub)` → `router.push('/graph?topicId=xxx&label=g01_xxx&from=topic')`
+2. **GraphView.onMounted** 检测 URL `?label` → 自动 `inspect(label)` 切到节点详情 Tab + 渲染 vis-network
 
 ---
 
-## 四、跨组件共享状态：composables 模式
+## 四、视图组件设计
 
-V4 的"当前主题"需要在 4 个地方同步（顶部下拉、HomeView 卡片、TopicView 内容、App.vue 标题）。
-**不能每个组件各 fetch 一次**。用 composable 单例：
+### HomeView（★ V4 简化）
 
-```js
-// composables/useCurrentTopic.js
-const topics = ref([]);          // ← 模块级 ref，整个应用只有这一份
-const currentTopicId = ref(...);
-const currentTopic = ref(null);
-const currentSubs = ref([]);
+- 顶部极简 hero：标题"知识图谱问答" + 4 块统计（专题/子图/实体/关系）
+- 主题卡片网格：每个主题一张 SubTopicCard，第 1 张用 SUB_COLOR['00']（深蓝 + "荔"图标）
+- 最后一张卡是 "+ 创建新主题"（虚线边框 + 紫色"+"图标，点击跳 `/topic/new`）
+- 屏幕 3 列 → 2 列 → 1 列自适应（1100px / 720px 断点）
 
-export { topics, currentTopicId, currentTopic, currentSubs, refresh, setCurrentTopic };
+### TopicView（★ V2 风格）
+
+- 顶部 header（深蓝渐变）：
+  - [‹ 首页] 按钮 + 标题 + 描述 + 实体/关系/文档统计
+  - 右上 3 个操作按钮：💬AI问答 / 🌐查看图谱 / ➕新建专题
+- "总图谱"大宽条（紫色渐变）：点击 → GraphView（不带 label → 显示全节点）
+- "专题子图"标题 + 紫色子图网格（每张 SubTopicCard）：点击 → GraphView（带 label 参数）
+- 底部 tabs：上传文档（el-upload + 进度列表）+ 文件列表（el-table）
+
+### GraphView（V2 原版）
+
+- 顶部条：[‹ 首页] + 标题 + 🔄刷新
+- Tab 1："所有图谱"——workspace 表格 + 查看节点按钮
+- Tab 2：节点 + 力导向图（左节点列表 + 右 vis-network）
+- URL `?label=...&from=topic` 自动触发 inspect
+
+### QueryView（V2 原版）
+
+- 顶部条：[‹ 首页] + 标题 + 主题下拉（默认第一个）+ 🔄刷新
+- 左：问答历史（localStorage / 50 条）
+- 右：聊天区（用户气泡 / AI 气泡 + 引用 + 命中实体）+ 输入框
+- URL `?topicId=...&from=topic` 自动选中该主题
+
+---
+
+## 五、状态共享（`composables/`）
+
+- **`useCurrentTopic.js`**：所有视图共享"当前主题"状态（localStorage 持久化）
+  - `topics.value` — 主题列表
+  - `loading.value` — 列表是否正在拉
+  - `currentTopicId.value` — 当前选中的 id
+  - `refresh()` — 拉 `/api/topics`
+  - `setCurrentTopic(id)` — 切换并写 localStorage
+- **`useTopics.js`**：主题 CRUD wrapper（createTopic / listTopics / getTopic / deleteTopic / listSubTopics）
+- **`useNeo4j.js`**：图谱 API wrapper，导出 `neo4jApi` 对象（`listWorkspaces / sampleEntities / debugEntities / searchEntities`）
+- **`api/chat.js`**：streamRag / queryData / streamLlm（SSE 解析）
+- **`api/origin.js`**：V3 兼容层（kbUrl / originUrl / baseKey / isBrowserOpenable — V4 都返 no-op）
+
+---
+
+## 六、与后端的请求协议
+
+V4 前端**不直接调 LightRAG**，只通过 `/api/*`：
+
+| 前端路径 | 后端端点 | 用途 |
+| --- | --- | --- |
+| `GET /api/topics` | TopicController.list() | 列主题 |
+| `POST /api/topics` | TopicController.create() | 建主题（占用 + prompt + 重启） |
+| `GET /api/topics/{id}` | TopicController.getTopic() | 单主题详情 |
+| `GET /api/topics/{id}/stats` | StatsController.stats() | 主题统计（Redis 缓存） |
+| `GET /api/topics/{id}/sub_topics` | TopicController.listSubTopics() | 子主题列表 |
+| `GET /api/files/{topicId}` | UploadController.listFiles() | 文件列表（含 status） |
+| `POST /api/upload?topicId=...` | UploadController.upload() | 上传（占用时拒绝 + MinIO） |
+| `POST /api/chat` | ChatController.doChat() | 同步问答 |
+| `POST /api/chat/stream` | ChatController.chatStream() | 流式问答（SSE） |
+| `GET /api/graph/workspaces` | GraphController.listWorkspaces() | 列 workspace |
+| `GET /api/graph/sample?label=...&limit=...` | GraphController.sampleGraph() | 节点 + 边（给 SVG/vis-network 画） |
+| `GET /api/graph/entities?label=...&limit=...` | GraphController.entities() | 节点列表 |
+| `GET /api/ingest/{trackId}` | UploadController.status() | 文件抽取进度 |
+
+---
+
+## 七、V4 vs V2/V3 前端区别
+
+| 维度 | V2/V3 | V4 |
+| --- | --- | --- |
+| 入口 | Vite dev server (5173) | nginx 静态 serve（prod） |
+| 端口 | 5173（vite） + 9621-9627（lightrag） | **只有 11800**（nginx） |
+| 视图文件 | 10+ 个（含 InitView/GraphView/QueryView/DocView/SettingsView） | 6 个（精简） |
+| 状态管理 | Vuex 或 localStorage | 全部用 composables（共享 ref） |
+| 图渲染 | vis-network 重依赖 | 纯 SVG 自实现 + 可选 vis-network CDN |
+| 首页 | V2 = "荔枝主页"（单主题子图网格） | V4 = 多主题切换墙 + 进入具体主题 |
+| 主题详情 | V2 homeview = 子图网格 | V4 TopicView = V2 风格（总图谱 + 子图网格） |
+
+---
+
+## 八、改前端后发布（重要）
+
+由于前端走 nginx 静态 serve，**改完 .vue 文件后必须重 build 镜像**：
+
+```powershell
+cd e:\Trae_coding\lightRAG_agent\lightrag-deploy\lightrag-v4\frontend
+docker build -t v4-lightrag-frontend:dev .
+docker restart v4-frontend
 ```
 
-任何 .vue 里 `import { topics } from '...useCurrentTopic.js'` 拿到的都是同一份。
-**这就是 Vue 3 版本的"全局 store"**（比 Pinia / Vuex 轻得多）。
+Dockerfile 有缓存层（先拷 package.json 再装 npm 依赖），改代码不重装包，build 约 1-2 分钟。
+
+> **不建议**绕开 nginx 走 vite dev server（5173），那样会有两个对外端口，违背"统一对外"原则。
 
 ---
 
-## 五、代理（很重要的一行）
+## 九、逐行注释约定
 
-`vite.config.js` 里：
-
-```js
-proxy: {
-  '/api': {
-    target: 'http://127.0.0.1:11450',
-    changeOrigin: true,
-  },
-}
-```
-
-**作用**：浏览器请求 `/api/*` 时，Vite 拦截并转发到 Spring Boot。
-**好处**：
-1. 浏览器不会触发 CORS（跨源）错误
-2. 前端代码用相对路径 `/api`，不用写绝对地址
-3. 后端不用配 CORS allow-origin
-
-生产时这条 proxy 改成 nginx 反代（见 `lightrag-v4/v4-nginx.conf`，结构一样）。
-
----
-
-## 六、Vue 3 新人 5 个最关键概念
-
-| 概念 | 一句话 | 文件里出现的形态 |
-|---|---|---|
-| `<script setup>` | 组合式 API 语法糖，所有 import / function 写顶层 | 每个 .vue |
-| `ref(initialValue)` | 响应式对象。改 `.value` 触发模板更新 | `const x = ref([])` |
-| `reactive({...})` | 响应式对象本身（无 .value 前缀） | 不在 V4 用 |
-| `v-model` | 双向绑定。`<el-input v-model="x">` 等同 `:value` + `@input` | 表单类 |
-| `v-for / :key` | 列表渲染 + 唯一键 | `v-for="t in topics" :key="t.id"` |
-| `<template #default="{row}">` | el-table-column 的作用域插槽 | el-table 用 |
-| `onMounted` | 组件挂载完跑一次 | 各 view 拉数据 |
-| `onBeforeUnmount` | 组件卸载前跑一次 | 清理 setInterval |
-| `watch(() => route.params.id, ...)` | 监听路由参数变化 | TopicView |
-| `nextTick` | DOM 更新完之后再跑 | 聊天滚到底部 |
-
----
-
-## 七、几件"放在眼里"的事
-
-1. **Vite 5173 / Spring 11450 都要在跑** — 浏览器先打 5173，Vite 自动 proxy 到 11450。
-2. **不要在 view 里直接 fetch** — 走 `api/` 或 `composables/`，便于切换协议 / 改 baseUrl。
-3. **ref 是单例** — 改 `useCurrentTopic.js` 里的 ref 一次，所有 import 它的视图都更新。
-4. **localStorage 持久化"当前主题 id"** — `composables/useCurrentTopic.js` 里的 `getCurrentTopicId` / `setCurrentTopicId`。
-5. **不要急着删 `composables/useConversations.js`** — 它是 V3 的 localStorage 会话历史，V4 暂时不依赖但 import 路径保留以防外部引用。
+- 所有 `.vue` 文件的 `<template>` / `<script setup>` / `<style scoped>` 都有完整中文注释
+- 注释重点说明"为什么这么写 / 业务背景 / 设计选择"，不是简单翻译代码
+- 改完某个文件后顺手加注释，不要批量回头补

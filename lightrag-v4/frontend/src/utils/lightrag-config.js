@@ -1,76 +1,54 @@
-/*
- * ============================================================================
- * src/utils/lightrag-config.js —— V4 API 路由配置
- * ============================================================================
+/* ============================================================
+ * utils/lightrag-config.js —— LightRAG 工作区 / 端口 / 分隔符 配置
+ * ------------------------------------------------------------
+ * 文件作用：
+ *   集中放"配置常量"，composables/useLightragApi.js 会从这里
+ *   import 这些常量来拼请求 URL。
+ *   这样以后端口变了只需要改这一处，不用满项目替换。
  *
- * V3 时每个 workspace 一个端口（9621-9627），前端直接 fetch 端口。
- * V4 改成"统一走 Spring Boot 后端 11450，按 topicId/subTopicId
- *   由后端内部转发到对应 LightRAG 实例"。
- *
- *   这样前端只需要知道：
- *     - Vite dev 期间，/api/* 通过 vite.config.js 代理到 11450
- *     - 不需要关心每个 sub_topic 容器的端口
- *
- * ----------------------------------------------------------------------------
- * 端点约定（Spring Boot V4）
- * ----------------------------------------------------------------------------
- *   POST   /api/topics                              创建主题
- *   GET    /api/topics                              主题列表
- *   GET    /api/topics/{id}                         主题详情（含子主题）
- *   DELETE /api/topics/{id}                       软删
- *
- *   POST   /api/upload?topicId=xxx                  上传文件
- *   GET    /api/ingest/{trackId}                    抽取进度
- *
- *   POST   /api/chat?topicId=xxx&subTopicId=yyy     同步回答（rag/llm）
- *   POST   /api/chat/stream?...                      流式 SSE
- *
- *   GET    /api/graph/workspaces                    所有 workspace label
- *   GET    /api/graph/entities?label=xxx&limit=10   采样实体
- *
- *   GET    /api/orch/status                         docker / es / qdrant / redis / pg 状态
- *   POST   /api/orch/provision?subTopicId=xxx      动态起 LightRAG 容器
- *   DELETE /api/orch/{subTopicId}                 销毁容器
- *
- *   GET    /api/orch/es/search?keyword=xxx&index=yy  ES 关键词 demo
- * ============================================================================
- */
+ * 关于端口映射：
+ *   本项目同时跑 7 个 LightRAG 实例（每个 workspace 一个进程），
+ *   每个进程监听一个端口，从 9621 开始递增。这种"端口法"非常适合
+ *   在一台机器上用 Nginx 反代多服务。
+ * ============================================================ */
 
-// API 基址（Vite dev 下走 proxy；生产 nginx 反代也可）
-export const API_BASE = '/api';
-
-// LightRAG 抽取管道返回的多来源分隔符（与 V3 保持一致）
-export const SEP = '<SEP>';
+// 工作区 → LightRAG 实例端口映射表
+//   g00_master_all          → 9621    (总图谱)
+//   g01_people_literature   → 9622    (人物与文献)
+//   g02_places_routes       → 9623    (地点与交通)
+//   g03_varieties           → 9624    (荔枝品种)
+//   g04_history_institutions→ 9625    (历史与制度)
+//   g05_lingnan_liwan       → 9626    (岭南文化与荔湾)
+//   g06_industry_tech       → 9627    (现代产业与科技)
+export const PORT_BY_WS = {
+  g00_master_all: 9621,
+  g01_people_literature: 9622,
+  g02_places_routes: 9623,
+  g03_varieties: 9624,
+  g04_history_institutions: 9625,
+  g05_lingnan_liwan: 9626,
+  g06_industry_tech: 9627
+};
 
 /**
- * 简单 fetch 包装：统一 JSON / 错误处理。
+ * portOf(ws) —— 根据 workspace 名查端口号
  *
- * 用法：
- *   const data = await apiJson('/topics');
- *   const created = await apiJson('/topics', { method: 'POST', body: { ... } });
+ * @param {string} ws workspace id（如 'g01_people_literature'）
+ * @returns {number} 端口号；找不到时兜底返回 9621（总图谱端口，便于排查）
  *
- * 行为：
- *   - path 以 http 开头 → 当成绝对 URL（不拼 API_BASE）
- *   - 其它 → 自动加 API_BASE 前缀
- *   - 自动加 Content-Type: application/json
- *   - 4xx / 5xx → throw Error('HTTP 500: <body前200字>')
- *   - 204 No Content → 返 null
- *   - application/json → 返 JSON.parse 结果
- *   - 其它 content-type → 返文本
+ * 用法示例（来自 composables/useLightragApi.js）：
+ *   fetch('http://127.0.0.1:' + portOf(ws) + '/query', ...)
+ *
+ * 语法点（初学者）：
+ *   - 对象取值：PORT_BY_WS[ws] 等价于 Python 的 PORT_BY_WS.get(ws, 9621)。
+ *   - ||       短路或：左边 falsy 时返回右边的兜底值。
  */
-export async function apiJson(path, opts = {}) {
-  const url = path.startsWith('http') ? path : API_BASE + path;
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
-    ...opts,
-  });
-  if (!res.ok) {
-    let body = '';
-    try { body = await res.text(); } catch {}
-    throw new Error(`HTTP ${res.status}: ${body.slice(0, 200)}`);
-  }
-  if (res.status === 204) return null;
-  const ct = res.headers.get('content-type') || '';
-  if (ct.includes('application/json')) return res.json();
-  return res.text();
+export function portOf(ws) {
+  return PORT_BY_WS[ws] || 9621;
 }
+
+// 数据源中多个来源的分隔符（LightRAG 约定）
+// 后端把多个 chunk path 拼起来时，就用 '<SEP>' 隔开，
+// 前端要拆分时直接 String.split(SEP)。
+// 大写常量 = 业务上固定不变；放这里让"魔法字符串"集中可见。
+export const SEP = '<SEP>';

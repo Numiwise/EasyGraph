@@ -1,0 +1,45 @@
+# ============================================================
+# V4 项目级 .dockerignore —— 让 docker build 不拷无用文件
+# ============================================================
+# 一句话：放在 lightrag-v4/ 根目录。build 上下文是 lightrag-v4/ 时生效，
+#        两个 Dockerfile 里 build context 都会用到。
+#
+# 谁用？
+#   - backend/Dockerfile  build context = backend/，这个文件不起作用
+#   - frontend/Dockerfile build context = frontend/，同样不起作用
+# 但 docker compose 用 image build 时 context 通常指 .（项目根），
+# 这个时候这文件能省一层 mirror。
+#
+# 关键概念（给初学者看）
+#
+# (1) .dockerignore 和 .gitignore 语法相同。
+#
+# (2) 忽略 docs/ README 等避免进镜像。
+#
+# (3) 忽略 build/ dist/ .gradle/ node_modules/ 等构建产物，
+#     因为 Dockerfile 自己在容器里重新跑 build。
+# ============================================================
+
+# 构建产物（容器里自己 build）
+backend/build/
+backend/.gradle/
+backend/gradle-8.10.2/
+frontend/dist/
+frontend/node_modules/
+
+# IDE / 版本控制
+.git/
+.gitignore
+.idea/
+.vscode/
+*.iml
+
+# 文档
+docs/
+README.md
+
+# docker 相关（防止 self-include）
+Dockerfile
+docker-compose*.yml
+.dockerignore
+*.conf

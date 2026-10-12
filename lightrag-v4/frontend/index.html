@@ -1,12 +1,28 @@
 <!DOCTYPE html>
+<!--
+  index.html —— V4 前端唯一入口 HTML。
+
+  工作原理：
+    1. 浏览器请求 / 时，Vite/服务器返回本文件；
+    2. <div id="app"></div> 是空的容器，等 JS 把它填满；
+    3. <script type="module" src="/src/main.js"></script> 加载主入口；
+    4. main.js 里 createApp(App).mount('#app') 把 Vue 根组件渲染到 #app。
+
+  业务无关 —— 仅做"挂载点 + 字符集"。
+-->
 <html lang="zh-CN">
 <head>
+  <!-- 字符集：UTF-8 才能正确显示中文 -->
   <meta charset="UTF-8" />
+  <!-- 视口：移动端 / 自适应宽度，width=device-width -->
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LightRAG V4 - 主题机器人</title>
+  <!-- 浏览器标签页标题 -->
+  <title>EasyGraph V2.3 · 知识图谱问答</title>
 </head>
 <body>
+  <!-- Vue app 挂载点：main.js 会找到这个 div，把整个应用塞进去 -->
   <div id="app"></div>
+  <!-- 入口脚本：type="module" 让浏览器按 ES Module 解析（import/export） -->
   <script type="module" src="/src/main.js"></script>
 </body>
 </html>

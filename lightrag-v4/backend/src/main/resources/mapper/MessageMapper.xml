@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  MessageMapper.xml —— MessageMapper 的 SQL 实现
+-->
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.lightrag.v4.repository.mapper.MessageMapper">
+
+    <select id="selectByConversationId" resultType="com.lightrag.v4.domain.Message">
+        SELECT id, conversation_id, role, content_text, content_html,
+               mode, source, refs_json, position, created_at
+        FROM message
+        WHERE conversation_id = #{conversationId} AND deleted_at IS NULL
+        ORDER BY position ASC
+    </select>
+
+    <select id="selectByConvFromPosition" resultType="com.lightrag.v4.domain.Message">
+        SELECT id, conversation_id, role, content_text, content_html,
+               mode, source, refs_json, position, created_at
+        FROM message
+        WHERE conversation_id = #{conversationId} AND position >= #{fromPosition}
+              AND deleted_at IS NULL
+        ORDER BY position ASC
+    </select>
+
+    <select id="countByConversationId" resultType="java.lang.Long">
+        SELECT count(*) FROM message
+        WHERE conversation_id = #{conversationId} AND role IN ('user','ai') AND deleted_at IS NULL
+    </select>
+
+    <select id="maxPosition" resultType="java.lang.Integer">
+        SELECT COALESCE(MAX(position), -1) FROM message
+        WHERE conversation_id = #{conversationId} AND deleted_at IS NULL
+    </select>
+</mapper>

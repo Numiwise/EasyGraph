@@ -1,4 +1,4 @@
-﻿/* ============================================================
+/* ============================================================
  * main.css —— 全局基础 + 跨视图共性组件
  *   - CSS 变量、reset、Element Plus 主题微调
  *   - 跨视图共性样式：.chunk（节点原文片段）、.section-head / .descr / .attrs
@@ -84,12 +84,31 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { width: 100%; height: 100%; overflow: hidden;
   font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+  /* 全站基础字号 16px / 行高 1.75（用户最新要求"全站按行业好实践再调大一点"） */
+  font-size: 16px; line-height: 1.75;
   background:
     radial-gradient(1200px 700px at 12% -10%, #d4dff2 0%, rgba(212,223,242,0) 60%),
     radial-gradient(1100px 720px at 100% 110%, #d8c8ec 0%, rgba(216,200,236,0) 58%),
     linear-gradient(135deg, #e7ecf5 0%, #e3e9f5 50%, #e8e2f1 100%);
   color: var(--text-1); }
-#app { width: 100%; height: 100%; }
+#app { width: 100%; height: 100%; font-size: inherit; }
+
+/* 全站 Element Plus 控件默认字号统一抬到 15px（用户最新要求"再调大一点"） */
+.el-button, .el-input__inner, .el-select, .el-select__placeholder, .el-textarea__inner,
+.el-checkbox__label, .el-radio__label, .el-menu-item, .el-submenu__title, .el-tabs__item,
+.el-table th, .el-table td, .el-pagination, .el-dialog__title, .el-form-item__label,
+.el-tag, .el-dropdown-menu__item, .el-message-box__content {
+  font-size: 15px !important;
+  line-height: 1.7 !important;
+}
+.el-button { padding: 10px 18px !important; }
+.el-input { font-size: 15px !important; }
+.el-table th { font-weight: 700 !important; color: var(--text-1) !important; font-size: 15px !important; }
+.el-table td { padding: 12px 0 !important; }
+.el-table .cell { line-height: 1.7; }
+
+/* 表头、行更大更友好（文档/实体/关系/块列表） */
+.el-table .el-table__header-wrapper th { background: #f4f7fc !important; color: var(--text-1) !important; }
 
 /* ============================================================
  * 跨视图共性：置顶栏徽标 / 标签 / 图例复选框

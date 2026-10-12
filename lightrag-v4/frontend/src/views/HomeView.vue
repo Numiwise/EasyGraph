@@ -1,298 +1,320 @@
-﻿<!--
+<!--
   ============================================================================
-  src/views/HomeView.vue —— V4 主题列表页（路由 /）
+  HomeView.vue —— V4 首页（主题卡片墙）
   ============================================================================
-  这是 V4 的"首页"。用户进来看到这个页面：
-    1. 看到所有已存在的主题卡片
-    2. 顶部一个"新建主题"按钮（点开对话框）
-    3. 刷新按钮
-
-  ----------------------------------------------------------------------------
-  Vue 3 / Element Plus 关键概念（给初学者看）
-  ----------------------------------------------------------------------------
-
-  (1) <el-button>
-      Element Plus 的按钮。type 决定颜色：primary 蓝、success 绿、warning 黄
-      @click="fn" 绑事件；size="large" "small"；round = 圆角
-
-  (2) <el-dialog> + v-model
-      弹出框。v-model="showCreate" 双向绑定：true=显示 / false=隐藏
-      <template #footer> 是具名插槽：弹窗底部按钮区
-
-  (3) <el-form> + <el-form-item>
-      表单。:model 绑数据对象（响应式）；label-width 标签宽度
-      el-form-item 内放输入控件：<el-input>、<el-radio-group>、<el-radio>
-
-  (4) <el-input> v-model
-      文本输入。type="textarea" 是多行；:rows="3" 给 3 行高
-      placeholder 是灰提示文字
-
-  (5) <el-radio-group> v-model + <el-radio label="...">
-      单选组。v-model 绑当前选中的 label
-
-  (6) v-for + :key
-      列表渲染。v-for="t in topics" 循环 topics 数组；
-      :key="t.id" 给 Vue 唯一标识，节点复用/删除高效
-
-  (7) v-if / v-else
-      条件渲染。这里 v-if="!topics.length" 时显示"尚无主题"
-      v-else 紧跟 v-if，显示主题列表网格
-
-  (8) @click.stop
-      事件修饰符 .stop = stopPropagation，阻止事件冒泡
-      （点子按钮时不让外层 card 的 @click="goTopic" 触发）
-
-  (9) useRouter() / router.push(url)
-      编程式路由跳转。push 之后 URL 变化，router.js 渲对应 view
-============================================================================
+  路由：/
+  视觉（用户要求）：与主题详情页（TopicView）完全统一 —— 都用 V2 的美术：
+    - 三层径向渐变背景
+    - 顶部 HeroPanel（大标题 + CTA + 数字块 + 快速开始）
+    - 主题卡 = TopicCard 组件（深紫渐变 + 左侧光条 + 右上徽标 + 底部统计）
+  数据来源：
+    - /api/topics                  主题列表
+    - /api/topics/{id}/stats       单主题统计（含 subTopics 数组；文档数已修）
+  ============================================================================
 -->
 <template>
   <div class="home">
-
-    <div class="home-hero">
-      <h1 class="hero-title">📚 主题机器人</h1>
-      <p class="hero-sub">
-        为任意学科创建专属主题，上传资料，几分钟生成可向 AI 提问的知识库。
-      </p>
-      <div class="hero-actions">
-        <el-button type="primary" size="large" round @click="showCreate = true">
-          ➕ 新建主题
-        </el-button>
-        <el-button size="large" round @click="refresh" :loading="loading">
-          🔄 刷新
-        </el-button>
-      </div>
-    </div>
-
-    <div v-if="!topics.length" class="empty-block">
-      <p style="font-size: 16px; color: #888;">尚无主题，点击"新建主题"开始</p>
-    </div>
-
-    <div v-else class="topic-grid">
-      <div
-        v-for="t in topics"
-        :key="t.id"
-        class="topic-card"
-        @click="goTopic(t)">
-        <div class="topic-card-h">
-          <h3>{{ t.title || t.id }}</h3>
-          <el-tag size="small" :type="statusType(t.status)">{{ t.status }}</el-tag>
-        </div>
-        <p class="topic-card-desc">{{ t.description || '—' }}</p>
-        <div class="topic-card-meta">
-          <span>📂 {{ t.subTopicCount || 0 }} 个子主题</span>
-          <span v-if="t.createdAt">· {{ fmtDate(t.createdAt) }}</span>
-        </div>
-        <div class="topic-card-actions" @click.stop>
-          <el-button size="small" link @click="goTopic(t, 'graph')">图谱</el-button>
-          <el-button size="small" link @click="goTopic(t, 'upload')">上传</el-button>
-          <el-button size="small" link type="primary" @click="goTopic(t, 'chat')">聊天</el-button>
-        </div>
-      </div>
-    </div>
-
-    <el-dialog v-model="showCreate" title="新建主题" width="480">
-      <el-form :model="form" label-width="80px">
-        <el-form-item label="标题">
-          <el-input v-model="form.title" placeholder="如：苏轼《惠州一绝》与荔枝文化" />
-        </el-form-item>
-        <el-form-item label="描述">
-          <el-input
-            v-model="form.description"
-            type="textarea"
-            :rows="3"
-            placeholder="简单描述这个主题的范围与目标" />
-        </el-form-item>
-        <el-form-item label="拆分子主题">
-          <el-radio-group v-model="form.sub_topic_strategy">
-            <el-radio label="llm_auto">LLM 自动拆（推荐）</el-radio>
-            <el-radio label="user_defined">手动定义</el-radio>
-          </el-radio-group>
-          <div style="font-size: 12px; color: #888; margin-top: 6px;">
-            LLM 会基于标题+描述拆出 3-6 个子主题，每个子主题绑定一个独立的 LightRAG 容器
-          </div>
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="showCreate = false">取消</el-button>
-        <el-button type="primary" @click="onCreate" :loading="creating">创建</el-button>
+    <!-- 顶部 Hero：复用 HeroPanel 组件（与主题页同款） -->
+    <HeroPanel
+      title="EasyGraph · 知识图谱问答"
+      subtitle="V2.3 升级版 · 多主题知识图谱平台 · 浏览关系网络 · 向 AI 提问 · 答案溯源到原文"
+      hint="选主题 → 看图谱 → 问 AI → 引用可点开溯源"
+      :stats="heroStats"
+      :steps="heroSteps"
+      @statClick="onStatClick">
+      <!-- CTA 按钮区（插槽） -->
+      <template #actions>
+        <el-button type="primary" round @click="goNew">➕ 创建新主题</el-button>
+        <el-button round @click="goDoc">📁 文档管理</el-button>
+        <el-button round @click="goQuery">向 AI 提问 →</el-button>
       </template>
-    </el-dialog>
+    </HeroPanel>
+
+    <!-- 主题卡片区 -->
+    <div class="cards">
+      <!-- 小标题：主题卡片（点选查看详情） -->
+      <div class="sub-title">主题卡片<span>点击卡片进入主题，或用「文档管理」直达该主题的文档</span></div>
+
+      <!-- 加载 / 空态 -->
+      <div v-if="loading" class="empty">加载中…</div>
+      <div v-else-if="topics.length === 0" class="empty">
+        <div class="empty-icon">🪴</div>
+        <div class="empty-text">还没有主题</div>
+        <el-button type="primary" round @click="goNew">创建第一个主题</el-button>
+      </div>
+
+      <!-- 卡片网格：列数按数量自适应（c1..c4） -->
+      <div v-else class="card-grid" :class="'c' + colsForGrid">
+        <!-- 已存在的主题卡（TopicCard 组件） -->
+        <TopicCard
+          v-for="t in topics" :key="t.id"
+          variant="normal"
+          :title="t.title"
+          :desc="t.description"
+          :badge="badgeFor(t.id)"
+          :accent="colorFor(t.id)"
+          :stats="cardStats(t)"
+          :show-docs-btn="true"
+          go-text="进入主题"
+          @select="enter(t.id)"
+          @docs="goDocsOf(t)"
+          @stat="onCardStat" />
+
+        <!-- "创建新主题"占位卡（同一组件的 ghost 变体） -->
+        <TopicCard
+          variant="normal" ghost
+          title="创建新主题"
+          desc="开始一个全新的知识图谱方向，自动拆分子主题，让 AI 帮你规划"
+          badge="+"
+          accent="#8b5cf6"
+          :stats="[]"
+          go-text="立即创建"
+          @select="goNew" />
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup>
-/* ============ Imports ============ */
-import { ref, onMounted } from 'vue';
-import { useRouter } from 'vue-router';
-import { ElMessage } from 'element-plus';
+/* ============================================================
+ * 导入区
+ * ============================================================ */
+// Vue 组合式 API
+import { ref, computed, onMounted } from 'vue';
+// 主题 API（列主题）
+import { listTopics } from '../composables/useTopics.js';
+// 共享组件：HeroPanel（顶部 hero）+ TopicCard（主题卡）
+import HeroPanel from '../components/HeroPanel.vue';
+import TopicCard from '../components/TopicCard.vue';
 
-import {
-  topics,
-  refresh,
-  loading,
-} from '../composables/useCurrentTopic.js';
-import { createTopic } from '../composables/useTopics.js';
+/* ============================================================
+ * 响应式状态
+ * ============================================================ */
+const loading = ref(true);
+// 主题列表（ enrich 过：带 subTopicCount / fileCount / convCount）
+const topics = ref([]);
+// Hero 数字块（主题 / 子图 / 文档 三个总数）
+const displayTopics = ref(0);
+const displaySubs = ref(0);
+const displayFiles = ref(0);
 
-const router = useRouter();
+/* ============================================================
+ * Hero 数据（计算属性：数字块 + 快速开始步骤）
+ * ============================================================ */
+const heroStats = computed(() => [
+  { value: displayTopics.value, label: '主题', key: 'topics' },
+  { value: displaySubs.value,   label: '子图', key: 'subs' },
+  { value: displayFiles.value,  label: '文档', key: 'files' }
+]);
+const heroSteps = [
+  { text: '创建主题', note: '描述你想做的知识图谱方向' },
+  { text: '上传文档', note: '子主题会自动归属' },
+  { text: '点击主题卡片', note: '看图谱、问 AI' }
+];
 
-/* ============ 本地状态（只在这个组件里用） ============ */
-// ref(initial) = 响应式对象，模板里直接读 form.value.title
-const showCreate = ref(false);          // 弹窗显隐
-const creating = ref(false);            // "创建"按钮 loading
-const form = ref({                       // 表单数据对象
-  title: '',
-  description: '',
-  sub_topic_strategy: 'llm_auto'        // 默认 LLM 自动拆
+/* ============================================================
+ * 主题卡配色 / 徽标（按 id 哈希取色，8 色轮转）
+ * ------------------------------------------------------------
+ * PALETTE：与主题页子图卡同一批金色/彩色系
+ * BADGE_FALLBACK：徽标单字（总/人/路/荔/史/岭/产/文）
+ * ============================================================ */
+const PALETTE = ['#ffd257', '#4fa3ff', '#3ecf6a', '#ff7eb6', '#b28dff', '#ff9f43', '#4dd0c4', '#e57373'];
+const BADGE_FALLBACK = ['总', '人', '路', '荔', '史', '岭', '产', '文'];
+function hashOf(id) {
+  return String(id || '').split('').reduce((a, c) => a + c.charCodeAt(0), 0);
+}
+function colorFor(id) { return PALETTE[hashOf(id) % PALETTE.length]; }
+function badgeFor(id) { return BADGE_FALLBACK[hashOf(id) % BADGE_FALLBACK.length]; }
+
+/* 卡片统计胶囊：子图 / 文档 / 会话 / 实体 / 关系（五个数字全部可点击跳转）
+   用户最新要求："实体/关系做成按钮跳洞察页" + "会话/文档/子图"也支持跳转
+   各 key：
+     subs   → 该主题主题页（滚动聚焦子图区）
+     docs   → 文档管理（预选该主题）
+     convs  → 问答页（带 topicId）
+     ents   → 洞察页实体 tab
+     rels   → 洞察页关系 tab
+*/
+function cardStats(t) {
+  return [
+    { value: t.subTopicCount || 0, label: '子图', key: 'subs',  tId: t.id },
+    { value: t.fileCount || 0,     label: '文档', key: 'docs',  tId: t.id },
+    { value: t.convCount || 0,     label: '会话', key: 'convs', tId: t.id },
+    { value: t.entityCount || 0,   label: '实体', key: 'ents',  tId: t.id },
+    { value: t.relationCount || 0, label: '关系', key: 'rels',  tId: t.id }
+  ];
+}
+
+/* 列数自适应：n 主题 + 1 占位卡 = n+1；≤3 → 3 列；>3 → 4 列 */
+const colsForGrid = computed(() => {
+  const total = topics.value.length + 1;
+  return total <= 3 ? 3 : 4;
 });
 
-/* ============ 工具方法 ============ */
-// 状态字符串 → el-tag 的 type 颜色
-function statusType(s) {
-  return {
-    ready: 'success',     // 就绪 = 绿
-    building: 'warning',  // 建图中 = 黄
-    draft: 'info',        // 草稿 = 灰
-    deleted: 'danger'     // 已删 = 红
-  }[s] || 'info';
+/* ============================================================
+ * 动作（页面级跳转统一新开页签——用户明确要求）
+ * ============================================================ */
+function openTab(path) {
+  window.open(window.location.origin + window.location.pathname + '#' + path, '_blank');
 }
-
-// ISO 时间戳（"2026-10-08T..."）→ 中文日期（"2026/10/8"）
-// try-catch 兜底：万一格式怪不让页面崩
-function fmtDate(s) {
-  try { return new Date(s).toLocaleDateString('zh-CN'); } catch { return ''; }
+function goNew() { openTab('/topic/new'); }
+function goDoc() { openTab('/doc'); }
+/* "向 AI 提问"：默认进第一个主题的总图；问答页内可随时切换 */
+function goQuery() {
+  if (topics.value.length > 0) {
+    openTab('/query?topicId=' + topics.value[0].id + '&ws=g00_master_all&expandHistory=1');
+  } else {
+    openTab('/query?expandHistory=1');
+  }
 }
+/* 点主题卡 → 新页签打开主题详情 */
+function enter(id) { openTab('/topic/' + id); }
+/* 点卡上的"文档管理" → 新页签打开文档管理并预选该主题 */
+function goDocsOf(t) { openTab('/doc?topicId=' + encodeURIComponent(t.id)); }
 
 /**
- * 跳到 TopicView。tab 参数（'graph' | 'upload' | 'chat'）会作为 ?tab=xxx
- * 传给 TopicView，让 TopicView 打开时直接定位到那个 tab。
- *
- * @param {object} t    主题对象（来自 topics 数组）
- * @param {string} tab 可选 tab 名
+ * 卡片统计胶囊点击分发：
+ *   subs   → 主题页（hash=focusSub，TopicView 自动滚动聚焦下方子图）
+ *   docs   → 文档管理（预选该主题）
+ *   convs  → 问答页（带 topicId + expandHistory=1 展开左侧历史）
+ *   ents   → 洞察页（实体 tab）
+ *   rels   → 洞察页（关系 tab）
  */
-function goTopic(t, tab = '') {
-  const url = '/topic/' + t.id + (tab ? '?tab=' + tab : '');
-  router.push(url);                  // 路由跳转
+function onCardStat(s) {
+  if (!s || !s.key) return;
+  const tid = s.tId;
+  switch (s.key) {
+    case 'subs': openTab('/topic/' + encodeURIComponent(tid) + '?focusSub=1'); break;
+    case 'docs': openTab('/doc?topicId=' + encodeURIComponent(tid)); break;
+    case 'convs': openTab('/query?topicId=' + encodeURIComponent(tid) + '&ws=g00_master_all&expandHistory=1'); break;
+    case 'ents':  openTab('/topic/' + encodeURIComponent(tid) + '/insights?tab=entities'); break;
+    case 'rels':  openTab('/topic/' + encodeURIComponent(tid) + '/insights?tab=relations'); break;
+  }
+}
+/* 点 Hero 数字块（首页顶部 hero）：
+ *   主题数 → 子图总览页（/subtopics-overview）；
+ *   子图数 → 同上（用户最新要求："首页主题数统计点击没反应，应该跟点击子主题数统计的效果一样"）；
+ *   其余 → 文档管理 */
+function onStatClick(s) {
+  if (!s || !s.key) return;
+  switch (s.key) {
+    case 'subs':
+    case 'topics': openTab('/subtopics-overview'); break;
+    default: goDoc(); break;
+  }
 }
 
-/* ============ 新建主题 ============ */
-async function onCreate() {
-  // 1) 简单校验：标题不能为空
-  if (!form.value.title.trim()) {
-    ElMessage.warning('请填写标题');
-    return;
-  }
-  // 2) 按钮变转圈（防止用户连点）
-  creating.value = true;
+/* ============================================================
+ * 数据加载：列主题 + 逐主题补统计（并发 Promise.all）
+ * ============================================================ */
+async function loadAll() {
+  loading.value = true;
   try {
-    // 3) 调后端 POST /api/topics
-    const r = await createTopic({
-      title: form.value.title.trim(),
-      description: form.value.description.trim(),
-      sub_topic_strategy: form.value.sub_topic_strategy
-    });
-    if (!r.ok) throw new Error('创建失败');
-
-    // 4) 成功提示 + 弹窗关 + 表单清空 + 刷新列表
-    ElMessage.success(`已创建 ${(r.sub_topics || []).length} 个子主题`);
-    showCreate.value = false;
-    form.value = { title: '', description: '', sub_topic_strategy: 'llm_auto' };
-    // 5) 重新拉主题列表（让新主题立刻出现在卡片网格里）
-    await refresh();
+    const list = await listTopics();
+    const base = list.topics || [];
+    // 每个主题并发拉：stats（实体/关系/文档数）+ 会话数
+    const enriched = await Promise.all(base.map(async (t) => {
+      // stats：后端已把文档数从 topic_file 统计（不再是 0）
+      let subTopicCount = t.subTopicCount || 0;
+      let fileCount = 0;
+      let entityCount = 0;
+      let relationCount = 0;
+      try {
+        const r = await fetch('/api/topics/' + encodeURIComponent(t.id) + '/stats');
+        const s = await r.json();
+        if (s && s.ok) {
+          subTopicCount = (s.subTopics || []).length || subTopicCount;
+          // totalDocs = 各子图文档 + 未归类文档（与文档管理页一致）
+          fileCount = s.totalDocs || 0;
+          // 实体/关系数（累加各子图 = 主题总图范围内实数）
+          entityCount = s.totalEntities || 0;
+          relationCount = s.totalRelations || 0;
+        }
+      } catch (_) {}
+      // 会话数
+      let convCount = 0;
+      try {
+        const r = await fetch('/api/conversations?topicId=' + encodeURIComponent(t.id));
+        const d = await r.json();
+        convCount = (d && d.count) || 0;
+      } catch (_) {}
+      return {
+        id: t.id, title: t.title, description: t.description, status: t.status,
+        subTopicCount, fileCount, convCount,
+        entityCount, relationCount,
+        createdAt: t.createdAt
+      };
+    }));
+    topics.value = enriched;
+    // Hero 数字块 = 各主题累加
+    displayTopics.value = enriched.length;
+    displaySubs.value = enriched.reduce((a, t) => a + (t.subTopicCount || 0), 0);
+    displayFiles.value = enriched.reduce((a, t) => a + (t.fileCount || 0), 0);
   } catch (e) {
-    // 6) 错误提示
-    ElMessage.error(e.message || String(e));
+    console.error('[HomeView] loadAll 失败:', e);
+    topics.value = [];
   } finally {
-    // 7) 无论如何都恢复按钮（即使抛错）
-    creating.value = false;
+    loading.value = false;
   }
 }
 
-/* ============ 生命周期 ============ */
-// 组件挂载完跑一次 refresh()：把主题列表拉回来
-onMounted(refresh);
+/* 进入页面立刻拉数据 */
+onMounted(loadAll);
 </script>
 
 <style scoped>
+/* ============================================================
+ * 页面根容器：三层径向渐变 + 线性渐变背景（V2 主题页同款）
+ * ============================================================ */
 .home {
-  height: 100%;
-  overflow: auto;        /* 内容超出滚动 */
-  padding: 28px 32px;
-  background: #f7f8fa;
+  width: 100%; height: 100%;
+  overflow: auto;
+  background:
+    radial-gradient(1200px 600px at 50% -6%, #c9dcf2 0%, rgba(201, 220, 242, 0) 68%),
+    radial-gradient(900px 680px at 100% 104%, #c9e2d3 0%, rgba(201, 226, 211, 0) 62%),
+    radial-gradient(840px 560px at 0% 102%, #dccdf0 0%, rgba(220, 205, 240, 0) 60%),
+    linear-gradient(135deg, #e6edf7 0%, #e4e2f3 48%, #ece5f0 100%);
 }
 
-/* Hero 顶部区域：深色渐变背景 */
-.home-hero {
-  background: linear-gradient(135deg, #2a4365 0%, #1f2d3d 100%);
-  color: #fff;
-  border-radius: 14px;
-  padding: 32px 36px;
-  margin-bottom: 28px;
-  box-shadow: 0 8px 24px rgba(20, 30, 55, .18);  /* 阴影 */
+/* ============ 卡片区容器（居中 + 最大宽） ============ */
+.cards {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 4px 28px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
 }
-.hero-title { margin: 0 0 8px 0; font-size: 28px; }
-.hero-sub { margin: 0 0 20px 0; opacity: .9; font-size: 14px; }
-.hero-actions { display: flex; gap: 12px; }
 
-/* 空态 */
-.empty-block { text-align: center; padding: 80px 0; }
+/* "主题卡片"小标题：左侧渐变竖条 + 标题 + 灰色副标 */
+.sub-title {
+  display: flex; align-items: baseline; gap: 10px;
+  font-size: 14px; font-weight: 800;
+  color: #0f1a2a;
+  letter-spacing: .5px; padding-left: 6px; margin-top: 4px;
+}
+.sub-title span { font-size: 12px; font-weight: 500; color: #6b7a8f; }
+.sub-title::before {
+  content: ''; display: inline-block;
+  width: 4px; height: 14px; border-radius: 2px;
+  background: linear-gradient(180deg, #1f6feb, #9333ea);
+  align-self: center;
+}
 
-/* 主题卡片网格：auto-fill + minmax = 屏宽自动算列数 */
-.topic-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-  gap: 18px;
-}
-.topic-card {
-  background: #fff;
-  border-radius: 10px;
-  padding: 18px 20px;
-  cursor: pointer;          /* 鼠标变手型 */
-  border: 1px solid #e6e8eb;
-  transition: all .2s;       /* hover 时丝滑过渡 */
-  box-shadow: 0 1px 3px rgba(20, 30, 55, .05);
-}
-.topic-card:hover {
-  border-color: #2a4365;
-  box-shadow: 0 6px 16px rgba(20, 30, 55, .12);
-  transform: translateY(-2px);  /* 浮起 2px */
-}
-.topic-card-h {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
-}
-.topic-card-h h3 {
-  margin: 0;
-  font-size: 16px;
-  color: #2a4365;
-  white-space: nowrap;       /* 不换行 */
-  overflow: hidden;
-  text-overflow: ellipsis;   /* 超长省略号 */
-}
-.topic-card-desc {
-  margin: 0 0 10px 0;
-  font-size: 13px;
-  color: #555;
-  line-height: 1.5;
-  /* 2 行截断（webkit 私有属性） */
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-.topic-card-meta {
-  font-size: 12px;
-  color: #888;
-  margin-bottom: 12px;
-  display: flex;
-  gap: 6px;
-}
-.topic-card-actions {
-  display: flex;
-  gap: 4px;
-  border-top: 1px solid #f0f2f5;
-  padding-top: 10px;
+/* ============ 卡片网格：动态列数（c1..c4） ============ */
+.card-grid { display: grid; gap: 12px; margin: 0; }
+.card-grid.c1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+.card-grid.c2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.card-grid.c3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.card-grid.c4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+
+/* 加载 / 空态 */
+.empty { text-align: center; padding: 48px 0; color: #64748b; }
+.empty-icon { font-size: 48px; margin-bottom: 10px; }
+.empty-text { font-size: 14px; margin-bottom: 12px; }
+
+/* 窄屏响应式 */
+@media (max-width: 900px) {
+  .card-grid.c3, .card-grid.c4 { grid-template-columns: repeat(2, 1fr); }
 }
 </style>

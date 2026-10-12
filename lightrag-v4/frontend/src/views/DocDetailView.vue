@@ -1,0 +1,485 @@
+<!--
+  DocDetailView.vue —— V4 文档详情页（新页签打开）
+  ------------------------------------------------------------
+  路由：/doc/:id（:id = topic_file 主键）
+  数据：GET /api/docs/{id}/detail
+  用途（用户要求）：点文档管理中某行后新开页签进入，能看到
+    - 文档元数据（主题 / 子主题 / 阶段 / 进度）
+    - 该文档在克隆图中产生的 实体列表 / 关系列表
+    - 该文档涵盖的 块 列表（chunk id）
+    - 块的正文文本（用户要求"应该是块文本而不是块名称"）
+  设计：3 个并列 el-tabs（块 / 实体 / 关系），节省一屏、便于横向对比
+-->
+<template>
+  <div class="dd-page">
+    <!-- 第一行：菜单工具栏（筛选 + 按钮），所有可操作元素都在一行 -->
+    <div class="dd-toolbar">
+      <el-button size="default" @click="goBack">‹ 返回文档管理</el-button>
+      <div class="lbl">主题</div>
+      <el-select v-model="filter.topicId" placeholder="全部主题" clearable filterable size="default" style="width:180px" @change="onTopicChange">
+        <el-option v-for="t in topics" :key="t.id" :label="t.title" :value="t.id" />
+      </el-select>
+      <div class="lbl">子主题</div>
+      <el-select v-model="filter.subTopicId" placeholder="全部子主题" clearable :disabled="!filter.topicId" size="default" style="width:180px">
+        <el-option v-for="s in subTopics" :key="s.id" :label="s.name" :value="s.id" />
+      </el-select>
+      <div class="lbl">文档</div>
+      <el-select :model-value="props.id" placeholder="切换文档" filterable size="default" style="width:320px" @change="switchDoc">
+        <el-option v-for="d in docsForSwitch" :key="d.id" :label="d.filename" :value="d.id" />
+      </el-select>
+      <span class="spacer"></span>
+      <el-button size="default" type="primary" @click="download">⬇ 下载原文</el-button>
+      <el-button size="default" @click="loadDetail">🔄 刷新</el-button>
+    </div>
+
+    <!-- 第二行：文档名 + 文件格式 + 关键摘要 -->
+    <div v-if="data && data.file" class="dd-titlebar">
+      <span class="title-icon">📄</span>
+      <span class="title-name">{{ data.file.filename }}</span>
+      <span v-if="data.file && data.file.filename" :class="['fmt', 'fmt-' + fileExt(data.file.filename)]">{{ fileExt(data.file) }}</span>
+    </div>
+
+    <!-- 加载 / 错误 -->
+    <div v-if="loading" class="empty">加载中…</div>
+    <div v-else-if="!data" class="empty">
+      <div class="empty-icon">📄</div>
+      <div class="empty-text">未找到该文档</div>
+      <div class="empty-hint">它可能已被删除，或文档 id 不正确</div>
+    </div>
+
+    <template v-else>
+
+      <!-- 顶部摘要卡（主题 / 子主题 / 状态 / 段落 / 阶段 / 进度） -->
+      <div class="dd-summary">
+        <div class="s-cell">
+          <div class="s-lbl">文档</div>
+          <div class="s-val">{{ data.file.filename }}</div>
+          <div class="s-sub">{{ fmtTime(data.file.updatedAt) }}</div>
+        </div>
+        <div class="s-cell">
+          <div class="s-lbl">主题</div>
+          <div class="s-val"><span class="link" title="进入该主题" @click="goTopic">{{ data.topic && data.topic.title || data.file.topicId }}</span></div>
+          <div class="s-sub">{{ data.topic && data.topic.description || '（无描述）' }}</div>
+        </div>
+        <div class="s-cell">
+          <div class="s-lbl">子主题</div>
+          <div class="s-val">
+            <span v-if="data.subTopicName" class="link" title="进入该子图" @click="goSubGraph">{{ data.subTopicName }}</span>
+            <span v-else class="dim">未细分（主题总图）</span>
+          </div>
+          <div class="s-sub">{{ data.subTopicName ? '已归属该子主题（点击查看图谱）' : '并集（所有子图）' }}</div>
+        </div>
+        <div class="s-cell">
+          <div class="s-lbl">抽取段落</div>
+          <div class="s-val">{{ data.chunkCount || 0 }} 段</div>
+          <div class="s-sub">{{ data.entityCount || 0 }} 个实体 · {{ data.relationCount || 0 }} 条关系</div>
+        </div>
+      </div>
+
+      <!-- 三大块：块 / 实体 / 关系 各自一个 tab -->
+      <div class="dd-tabs">
+        <div
+          v-for="t in tabs"
+          :key="t.key"
+          :class="['tab', { active: activeTab === t.key }]"
+          @click="activeTab = t.key">
+          {{ t.label }}（{{ t.count }}）
+        </div>
+      </div>
+
+      <div class="dd-body">
+        <!-- 块（带原文文本；用户要求"看的块只是块名称，而不是块具体文本，请修正"） -->
+        <!-- V4 升级：与洞察页用同一布局——固定三列 matrix（用户最新要求"两个页面的布局设计一致"） -->
+        <div v-if="activeTab === 'chunks'">
+          <ChunkList :items="data.chunkItems" layout="matrix" empty-text="该文档没有块" />
+        </div>
+
+        <!-- 实体列表 -->
+        <div v-else-if="activeTab === 'entities'">
+          <EntityList :items="data.entities" layout="matrix" empty-text="没有实体" />
+        </div>
+
+        <!-- 关系列表（用户要求："连线写着 directed 的关系，不对，应该给出具体文本讲的关系名称"） -->
+        <div v-else-if="activeTab === 'relations'">
+          <RelationGrid :items="data.relations" layout="matrix" empty-text="没有关系" />
+        </div>
+      </div>
+    </template>
+  </div>
+</template>
+
+<script setup>
+/* ============================================================
+ * 导入区
+ * ============================================================ */
+// 从 vue 引入组合式 API
+import { ref, computed, onMounted, watch } from 'vue';
+// vue-router 4：路由 props（id 由路由 :id 注入）+ router 原地返回
+import { useRouter } from 'vue-router';
+// 跨视图共享组件：实体/关系/块列表（用户要求 DocDetailView + TopicInsightsView 统一布局）
+import ChunkList from '../components/ChunkList.vue';
+import EntityList from '../components/EntityList.vue';
+import RelationGrid from '../components/RelationGrid.vue';
+
+const router = useRouter();
+
+// 路由 props 注入的 id（topic_file 主键）
+const props = defineProps({ id: { type: String, default: '' } });
+
+// 详情原始响应（file/topic/subTopicId/subTopicLabel/chunks/chunkItems/entities/relations + *_count）
+const data = ref(null);
+// 加载态 / 错误态
+const loading = ref(true);
+// 当前激活的 tab
+const activeTab = ref('chunks');
+// 块"展开 / 收起"状态：key = chunkId
+const expanded = ref({});
+
+// ============== 文档切换器数据（主题 / 子主题 / 候选文档） ==============
+// 主题列表（用于顶部下拉）
+const topics = ref([]);
+// 当前筛选的 主题 / 子主题
+const filter = ref({ topicId: '', subTopicId: '' });
+// 当前主题下的子主题列表
+const subTopics = ref([]);
+// 候选文档列表（按筛选条件过滤）
+const docsForSwitch = ref([]);
+
+// 进入页面后立刻取一次主题列表（默认全主题）
+async function loadTopics() {
+  try {
+    const r = await fetch('/api/topics');
+    const j = await r.json();
+    if (j && j.ok) topics.value = j.topics || j.items || j.list || [];
+  } catch (_) {}
+}
+// 主题切换 → 拉子主题 + 默认把当前 doc 主题设置上
+async function onTopicChange(val) {
+  filter.value.subTopicId = '';
+  subTopics.value = [];
+  if (!val) { docsForSwitch.value = []; return; }
+  try {
+    const r = await fetch('/api/topics/' + encodeURIComponent(val) + '/sub-topics');
+    const j = await r.json();
+    if (j && j.ok) subTopics.value = j.subTopics || j.items || j.list || [];
+  } catch (_) {}
+  refreshDocSwitch();
+}
+// 子主题或文子过滤变化时刷新文档下拉
+function refreshDocSwitch() {
+  const qs = new URLSearchParams();
+  if (filter.value.topicId) qs.set('topicId', filter.value.topicId);
+  if (filter.value.subTopicId) qs.set('subTopicId', filter.value.subTopicId);
+  qs.set('pageSize', '100');
+  fetch('/api/docs?' + qs.toString())
+    .then(r => r.json())
+    .then(j => { docsForSwitch.value = (j && j.files) || []; })
+    .catch(() => { docsForSwitch.value = []; });
+}
+// 切换文档（关掉原页 → 开新页签）
+function switchDoc(newId) {
+  if (!newId || newId === props.id) return;
+  // 用 window.open 走 hash 路由（新页签）
+  const u = new URL(window.location.href);
+  u.hash = '#/doc/' + encodeURIComponent(newId);
+  window.open(u.toString(), '_blank');
+}
+
+// tab 列表（label + 数据 key + 当前计数）
+const tabs = computed(() => [
+  { key: 'chunks',    label: '块',     count: data.value?.chunkCount    || (data.value?.chunks    || []).length },
+  { key: 'entities',  label: '实体',   count: data.value?.entityCount  || (data.value?.entities  || []).length },
+  { key: 'relations', label: '关系',   count: data.value?.relationCount|| (data.value?.relations || []).length }
+]);
+
+// "返回"是页面内的"‹ 返回"按钮，原地跳回文档管理
+function goBack() { router.push('/doc'); }
+
+// 点"主题"值 → 进入该主题页（新页签；用户要求"复杂各个页面，主题、子主题的值都可以调到那个主题的页面"）
+function goTopic() {
+  const tid = data.value && data.value.file && data.value.file.topicId;
+  if (!tid) return;
+  const u = new URL(window.location.href);
+  u.hash = '#/topic/' + encodeURIComponent(tid);
+  window.open(u.toString(), '_blank');
+}
+// 点"子主题"值 → 直接进入该子图（subTopicLabel 来自后端 enrich）
+function goSubGraph() {
+  const f = data.value && data.value.file;
+  if (!f || !f.topicId) return;
+  const u = new URL(window.location.href);
+  if (f.subTopicLabel) {
+    u.hash = '#/graph/' + encodeURIComponent(f.subTopicLabel) + '?topicId=' + encodeURIComponent(f.topicId);
+  } else {
+    u.hash = '#/topic/' + encodeURIComponent(f.topicId);
+  }
+  window.open(u.toString(), '_blank');
+}
+
+// 从文件名取后缀（无扩展名 → 'BIN'）
+function fileExt(nameOrFile) {
+  if (!nameOrFile) return 'BIN';
+  const n = (nameOrFile && nameOrFile.filename) ? nameOrFile.filename : nameOrFile;
+  const m = String(n).toLowerCase().match(/\.([a-z0-9]+)$/);
+  return m ? m[1].toUpperCase() : 'BIN';
+}
+
+// 下载原文（用户最新要求："下载文件是我提供的 Markdown 文件"）
+//   - 后端 Content-Disposition 已带 UTF-8 filename，这里再读一遍 response headers 优先用后端给的。
+//   - 兜底用 data.file.filename（用户主动选择）。
+async function download() {
+  if (!props.id) return;
+  const r = await fetch('/api/docs/' + encodeURIComponent(props.id) + '/download');
+  if (r.ok) {
+    const blob = await r.blob();
+    // 优先用 Content-Disposition 头里的文件名；否则用详情页上的 filename
+    let fileName = (data.value && data.value.file && data.value.file.filename) || (props.id + '.bin');
+    const cd = r.headers.get('Content-Disposition') || '';
+    const m = cd.match(/filename\*=UTF-8''([^;]+)/i) || cd.match(/filename="?([^";]+)"?/i);
+    if (m && m[1]) {
+      try { fileName = decodeURIComponent(m[1]); } catch (_) { fileName = m[1]; }
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = fileName;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  } else {
+    let msg = '下载失败';
+    try { const j = await r.json(); msg = j.error || msg; } catch (_) {}
+    alert(msg);
+  }
+}
+
+// 友好的子主题 id 显示（"G01_xxx_people" 截成"xxx·people"）
+function subLabel(subId) {
+  if (!subId) return '';
+  return subId.split('_').slice(1).join('·').slice(0, 16) || '子主题';
+}
+
+// 时间格式化（YYYY-MM-DD HH:mm）
+function fmtTime(iso) {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    const pad = n => (n < 10 ? '0' + n : '' + n);
+    return d.getFullYear() + '-' + pad(d.getMonth()+1) + '-' + pad(d.getDate())
+         + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  } catch (_) { return String(iso); }
+}
+
+// 拉详情（/api/docs/{id}/detail）
+async function loadDetail() {
+  if (!props.id) { loading.value = false; return; }
+  loading.value = true;
+  try {
+    const r = await fetch('/api/docs/' + encodeURIComponent(props.id) + '/detail');
+    const j = await r.json();
+    data.value = j && j.ok ? j : null;
+    // 进入详情后：把当前主题 / 子主题填到切换器（仅在还没设置时）
+    if (data.value && data.value.file) {
+      if (!filter.value.topicId && data.value.file.topicId) {
+        filter.value.topicId = data.value.file.topicId;
+      }
+      // 拉子主题
+      if (filter.value.topicId && subTopics.value.length === 0) {
+        await onTopicChange(filter.value.topicId);
+        if (data.value.file.subTopicId) filter.value.subTopicId = data.value.file.subTopicId;
+      }
+      // 拉候选文档
+      refreshDocSwitch();
+    }
+  } catch (e) {
+    console.error('[DocDetailView] loadDetail failed:', e);
+    data.value = null;
+  } finally {
+    loading.value = false;
+  }
+}
+
+// 路由 id 变化（极少触发）也重拉
+watch(() => props.id, (v) => { if (v) loadDetail(); });
+
+// 进入页面立刻拉
+onMounted(() => { loadTopics(); loadDetail(); });
+
+// 子主题下拉变化时刷新候选文档
+watch(() => filter.value.subTopicId, () => refreshDocSwitch());
+</script>
+
+<style scoped>
+/* ============================================================
+ * 样式区：科技感设计（用户要求"太素太白，要有科技感，与 topic 页配色协调"）
+ * 页面背景与首页/主题页同款三层渐变；卡片带彩色描边/光晕。
+ * ============================================================ */
+.dd-page {
+  padding: 14px 20px 22px; height: 100%; overflow: auto; box-sizing: border-box;
+  /* 与首页/主题页统一的三层渐变背景（风格协调） */
+  background:
+    radial-gradient(1200px 600px at 50% -6%, #c9dcf2 0%, rgba(201, 220, 242, 0) 68%),
+    radial-gradient(900px 680px at 100% 104%, #c9e2d3 0%, rgba(201, 226, 211, 0) 62%),
+    radial-gradient(840px 560px at 0% 102%, #dccdf0 0%, rgba(220, 205, 240, 0) 60%),
+    linear-gradient(135deg, #e6edf7 0%, #e4e2f3 48%, #ece5f0 100%);
+}
+/* ===== 第一行：菜单工具栏（图谱页同款深色 chrome 风格，用户要求"bar 做好，参考图谱页"） ===== */
+.dd-toolbar {
+  display: flex; align-items: center; gap: 10px;
+  margin-bottom: 0; padding: 10px 16px;
+  background: linear-gradient(95deg, #1c2742 0%, #2c3e6b 60%, #354a7d 100%);
+  border-radius: 14px 14px 0 0;
+  color: #f4f7fc;
+}
+.dd-toolbar .lbl { font-size: 13px; color: #b6c4de; font-weight: 700; white-space: nowrap; }
+.dd-toolbar .spacer { flex: 1; }
+.dd-toolbar :deep(.el-select__wrapper) {
+  background: rgba(255, 255, 255, .10) !important;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .22) inset !important;
+}
+.dd-toolbar :deep(.el-select__placeholder),
+.dd-toolbar :deep(.el-select__selected-item) { color: #e8eefb !important; }
+
+/* ===== 第二行：文件名 + 格式（白底卡，紧贴工具栏） ===== */
+.dd-titlebar {
+  display: flex; align-items: center; gap: 10px;
+  margin-bottom: 12px; padding: 12px 16px;
+  background: rgba(255, 255, 255, .92);
+  border: 1px solid #c5d4e8; border-top: none;
+  border-radius: 0 0 14px 14px;
+  backdrop-filter: blur(6px);
+}
+.dd-titlebar .title-icon { font-size: 20px; }
+.dd-titlebar .title-name {
+  flex: 1; font-size: 17px; font-weight: 800; color: #0f1a2a;
+  word-break: break-all; line-height: 1.4;
+}
+.fmt {
+  display: inline-block; min-width: 34px; padding: 2px 8px; border-radius: 5px;
+  font-size: 11px; font-weight: 800; letter-spacing: .4px; text-align: center;
+  background: #f1f5f9; color: #475569; text-transform: uppercase;
+}
+.fmt-md   { background: #dbeafe; color: #1d4ed8; }
+.fmt-pdf  { background: #fee2e2; color: #b91c1c; }
+.fmt-docx { background: #dcfce7; color: #15803d; }
+.fmt-txt  { background: #fef3c7; color: #b45309; }
+
+/* 顶部 4 列摘要：每格带彩色顶部光条（科技感） */
+.dd-summary {
+  display: grid; grid-template-columns: 1.4fr 1fr 1fr 0.9fr; gap: 10px;
+  margin-bottom: 14px;
+}
+.s-cell {
+  background: rgba(255, 255, 255, .88); border-radius: 12px; padding: 12px 14px;
+  border: 1px solid #c5d4e8; box-shadow: 0 4px 14px rgba(31, 45, 61, .08);
+  backdrop-filter: blur(4px);
+  position: relative; overflow: hidden;
+}
+/* 每格顶部 3px 彩色渐变条（按列 index 上不同色） */
+.s-cell::before {
+  content: ''; position: absolute; top: 0; left: 0; right: 0; height: 3px;
+  background: linear-gradient(90deg, #6366f1, #8b5cf6);
+}
+.dd-summary .s-cell:nth-child(2)::before { background: linear-gradient(90deg, #3ecf6a, #4dd0c4); }
+.dd-summary .s-cell:nth-child(3)::before { background: linear-gradient(90deg, #ff9f43, #ffd257); }
+.dd-summary .s-cell:nth-child(4)::before { background: linear-gradient(90deg, #1f6feb, #7dd3fc); }
+.s-lbl { font-size: 11px; color: #64748b; font-weight: 700; margin-bottom: 4px; }
+.s-val { font-size: 15px; font-weight: 700; color: #1f2937; word-break: break-all; }
+/* 可跳转的主题/子主题值（hover 蓝色下划线） */
+.link { cursor: pointer; transition: color .15s; }
+.link:hover { color: #1f6feb !important; text-decoration: underline; }
+.s-val .dim { color: #94a3b8; font-weight: 500; }
+.s-sub { font-size: 11px; color: #64748b; margin-top: 2px; }
+
+/* tabs：玻璃底 + 渐变激活态 */
+.dd-tabs {
+  display: flex; gap: 6px; margin-bottom: 10px;
+  background: rgba(255, 255, 255, .78); border: 1px solid #c5d4e8; border-radius: 12px; padding: 6px;
+  backdrop-filter: blur(4px);
+}
+.tab {
+  flex: 1; padding: 9px 12px; text-align: center;
+  border-radius: 8px; cursor: pointer; font-size: 13px; color: #475569; font-weight: 700;
+  transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+}
+.tab:hover { background: #f1f5f9; }
+.tab.active {
+  background: linear-gradient(135deg, #4a3873 0%, #2c3e6b 55%, #1f6feb 100%);
+  color: #fff; box-shadow: 0 4px 12px rgba(31, 111, 235, .30);
+}
+
+/* 主体 */
+.dd-body {
+  background: rgba(255, 255, 255, .92); border: 1px solid #c5d4e8; border-radius: 12px;
+  padding: 12px; min-height: 320px;
+  backdrop-filter: blur(4px);
+}
+.empty, .empty-mini { text-align: center; padding: 60px 0; color: #64748b; font-size: 14px; }
+.empty-icon { font-size: 48px; margin-bottom: 8px; }
+.empty-text { font-size: 14px; margin-bottom: 6px; font-weight: 600; }
+.empty-hint { font-size: 12px; color: #94a3b8; }
+.empty-mini { padding: 24px 0; color: #94a3b8; }
+
+/* 块：每块一条卡片（浅蓝渐变底，与洞察页块卡同款） */
+.chunk-list { display: flex; flex-direction: column; gap: 10px; }
+.chunk-item {
+  background: linear-gradient(135deg, #f8fafc 0%, #f0f9ff 100%);
+  border-radius: 10px; border: 1px solid #e0f2fe;
+  padding: 12px 14px;
+}
+.ci-head {
+  display: flex; align-items: center; gap: 10px; margin-bottom: 6px;
+}
+.ci-idx {
+  flex: 0 0 auto; min-width: 28px; text-align: center; font-size: 11px; color: #6366f1;
+  background: #e0e7ff; border-radius: 999px; padding: 2px 8px; font-weight: 700;
+}
+.ci-id {
+  flex: 1; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11px; color: #475569;
+  word-break: break-all; opacity: 0.7;
+}
+.ci-preview {
+  font-size: 13px; color: #334155; line-height: 1.7;
+  padding: 6px 0; border-top: 1px dashed #e5e7eb; margin-top: 4px;
+  display: -webkit-box; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.ci-full {
+  font-size: 13px; color: #1f2937; line-height: 1.8; white-space: pre-wrap;
+  background: #fff; border: 1px solid #e5e7eb; border-radius: 6px;
+  padding: 10px 12px; margin-top: 8px; max-height: 360px; overflow-y: auto;
+}
+.ci-empty { font-size: 12px; color: #94a3b8; padding: 6px 0; }
+
+/* 实体：name + type + desc */
+.ent-list { display: flex; flex-direction: column; gap: 8px; }
+.ent-item {
+  display: grid; grid-template-columns: 180px 110px 1fr; gap: 10px; align-items: start;
+  padding: 8px 12px; background: #f8fafc; border-radius: 8px; border: 1px solid #eef2f7;
+}
+.ei-name { font-weight: 700; color: #1f2937; word-break: break-all; }
+.ei-type {
+  font-size: 11px; color: #4338ca; background: #e0e7ff; padding: 2px 8px;
+  border-radius: 999px; font-weight: 700; align-self: start;
+}
+.ei-desc { font-size: 12px; color: #475569; line-height: 1.6; }
+
+/* 关系：序号 + src — rel → tgt */
+.rel-list { display: flex; flex-direction: column; gap: 6px; }
+.rel-item {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 10px;
+  background: #f8fafc; border-radius: 6px; border: 1px solid #eef2f7;
+}
+.ri-idx {
+  flex: 0 0 auto; min-width: 22px; text-align: center; font-size: 11px; color: #94a3b8;
+  background: #fff; border-radius: 999px; padding: 2px 6px;
+}
+.ri-src { font-weight: 700; color: #1d4ed8; max-width: 220px; word-break: break-all; }
+.ri-rel {
+  font-size: 11px; color: #b45309; background: #fef3c7; padding: 2px 8px;
+  border-radius: 999px; font-weight: 700;
+}
+.ri-tgt { font-weight: 700; color: #15803d; max-width: 220px; word-break: break-all; }
+.ri-desc {
+  flex: 0 0 100%;
+  font-size: 11px; color: #6b7280; line-height: 1.6;
+  padding: 4px 0 4px 32px; opacity: 0.85;
+}
+</style>

@@ -1,530 +1,403 @@
 <!--
   ============================================================================
-  src/views/TopicView.vue —— V4 主题详情页（路由 /topic/:id）
+  TopicView.vue —— V4 主题详情页（V2 风格）
   ============================================================================
-  这是 V4 最复杂的一页。进入一个主题后，所有操作都在这：
-    - 子主题 tab：看所有子主题 + 给每个起 LightRAG 容器
-    - 上传 tab：传文件 + 看进度
-    - 聊天 tab：流式问答
-    - 图谱 tab：列 workspace + 采样实体
+  路由：/topic/:id（router 里 props: true）
 
-  ----------------------------------------------------------------------------
-  Vue 3 / Element Plus 关键概念（给初学者看）
-  ----------------------------------------------------------------------------
-
-  (1) <el-tabs> + <el-tab-pane>
-      Tabs 组件。v-model="tab" 绑当前激活 tab（字符串名）。
-      el-tab-pane name="xxx" 决定 tab 名；label 是显示文字。
-
-  (2) <el-table> + <el-table-column>
-      表格。:data="subs" 绑数据数组；每一列 <el-table-column>。
-      prop="字段名" 直接取 row[field] 渲染。
-      show-overflow-tooltip 太长时悬浮显示。
-      <template #default="{row}">  作用域插槽（拿 row 自定义渲染）
-        type="success" "warning" 等控制 el-tag 颜色
-
-  (3) <el-upload :http-request="uploadFile"
-      上传组件。:auto-upload="true" 自动开始；
-      :http-request 覆盖默认 XHR，用我们自己的 fetch 逻辑。
-      :show-file-list="false" 不显示 Element 自带的文件列表（我们用自定义的 tracks 数组）。
-
-  (4) <el-progress>
-      进度条。:percentage="0..100"；:status 接受 'success' | 'warning' | 'exception' | ''
-
-  (5) <el-input type="textarea" :rows="2"
-      多行输入；rows 是行高。@keydown.ctrl.enter="send" 绑快捷键。
-
-  (6) <el-radio-group> v-model + <el-radio-button>
-      单选组（按钮式）。v-model 绑当前选中的 label。
-
-  (7) $event 修饰符
-      @click.stop   阻止冒泡
-      @keydown.ctrl.enter   组合键监听
-
-  (8) ref="chatBox" + chatBox.value?.scrollTo
-      ref 拿到 DOM 引用（拿到真实的 <div> 节点）。
-      聊天窗口的 .scrollTo() 是原生 DOM API：滚到底部。
-
-  (9) watch(() => route.params.id, reload)
-      watch 监听"路由参数 id 变化"时跑 reload。
-      当 App.vue 顶部下拉切到不同主题时，URL 变化 → 这函数被触发。
-============================================================================
+  视觉（用户要求："首页、主题页整体布局设计风格统一，以 topic 页 V2 的美术为准"）：
+    - 顶部 HeroPanel 组件（大标题 + CTA + 4 个可点数字块 + 快速开始）
+    - 总图谱横卡 + 子图网格都用 TopicCard 组件（深紫渐变卡）
+    - 数字块可点击 → 进洞察页（实体/关系/文档/块 列表）
+  ============================================================================
 -->
 <template>
-  <!-- 整页容器；v-if="topic" 表示 topic 加载好了再渲染（避免初次空对象错误） -->
   <div class="topic-page" v-if="topic">
+    <!--
+      顶部 Hero：复用 HeroPanel 组件
+      - stats 的 4 个数字块（实体/关系/子图/文档）都可点 → 进洞察页
+      - CTA：向 AI 提问
+    -->
+    <HeroPanel
+      :title="topic.title || topic.id"
+      :subtitle="topic.description || '浏览本专题的关系网络 · 向 AI 提问 · 答案溯源'"
+      :stats="heroStats"
+      :steps="heroSteps"
+      @statClick="onHeroStat">
+      <template #actions>
+        <el-button type="primary" round @click="goQuery">向 AI 提问<span class="cta-arrow">→</span></el-button>
+        <span class="ctahint">输入问题 → 基于本专题图谱回答 → 引用可点开</span>
+      </template>
+    </HeroPanel>
 
-    <!-- ============ 顶部条 ============ -->
-    <div class="topic-bar">
-      <!-- @click 跳回首页 -->
-      <el-button size="small" @click="goHome">‹ 首页</el-button>
-      <h2 class="topic-title">{{ topic.title }}</h2>
-      <!-- 状态标签：颜色按 statusType() 选 -->
-      <el-tag size="small" :type="statusType(topic.status)">{{ topic.status }}</el-tag>
-      <div class="spacer" />
-      <!-- 刷新按钮：转圈时禁用 -->
-      <el-button size="small" @click="reload" :loading="loading">🔄 刷新</el-button>
+    <!-- 卡片区：总图谱横卡 + 子图网格（都用 TopicCard 组件） -->
+    <div class="cards">
+      <!-- 总图谱横卡（featured 变体：整行宽） -->
+      <TopicCard
+        variant="featured"
+        :title="topic.title || '总图谱'"
+        :desc="topic.description || '全部内容合在一起的大图，人物、地点、故事都连起来了'"
+        badge="总"
+        accent="#ffd257"
+        :stats="totalStats"
+        :show-docs-btn="true"
+        go-text="进入图谱"
+        @select="enterTotal"
+        @docs="goDocsOfTopic"
+        @stat="s => onCardStat(s, '')" />
+
+      <!-- 子图网格标题 + 卡片 -->
+      <div ref="subGridRef" class="sub-title">专题子图<span>点选查看详情；每个子图可单独进入图谱或看文档</span></div>
+      <div class="sub-grid" :class="'c' + subCols">
+        <!-- 每个 sub_topic 一张 TopicCard（normal 变体）；统计胶囊带 key 可点 -->
+        <TopicCard
+          v-for="m in subCards" :key="m.id"
+          variant="normal"
+          :title="m.name"
+          :desc="m.desc"
+          :badge="m.badge"
+          :accent="m.color"
+          :stats="subCardStats(m)"
+          :show-docs-btn="true"
+          go-text="进入图谱"
+          @select="enter(m)"
+          @docs="goDocsOfSub(m)"
+          @stat="s => onCardStat(s, m.id)" />
+      </div>
+
+      <!-- 底部操作按钮组 -->
+      <div class="home-actions">
+        <el-button size="large" round @click="goUpload">📤 上传文档</el-button>
+        <el-button size="large" round type="primary" @click="goNew">➕ 创建新主题</el-button>
+        <el-button size="large" round @click="goDocsOfTopic">📁 文档管理</el-button>
+        <el-button size="large" round @click="goHome">‹ 返回首页</el-button>
+      </div>
     </div>
-
-    <p class="topic-desc">{{ topic.description }}</p>
-
-    <!-- ============ 4 个 Tab ============ -->
-    <el-tabs v-model="tab" class="topic-tabs">
-
-      <!-- ========== Tab 1: 子主题 ========== -->
-      <el-tab-pane label="子主题" name="subs">
-        <div class="tab-bar">
-          <!-- 一键给所有子主题起容器；provisioning=true 时按钮转圈 -->
-          <el-button type="success" size="small" @click="provisionAll" :loading="provisioning">
-            🚀 给所有子主题起 LightRAG 容器
-          </el-button>
-        </div>
-        <el-table :data="subs" stripe>
-          <!-- prop 直接取 row[字段] 显示 -->
-          <el-table-column prop="orderIdx" label="#" width="60" />
-          <el-table-column prop="name" label="名称" />
-          <!-- show-overflow-tooltip 太长悬浮显示完整 -->
-          <el-table-column prop="description" label="说明" show-overflow-tooltip />
-          <el-table-column label="状态" width="120">
-            <!-- 作用域插槽 #default 接 row（el-table 自动传入当前行） -->
-            <template #default="{row}">
-              <el-tag size="small" :type="row.status === 'extracted' ? 'success' : 'warning'">
-                {{ row.status }}
-              </el-tag>
-            </template>
-          </el-table-column>
-          <el-table-column label="容器" width="160">
-            <template #default="{row}">
-              <!-- row.port 由 provisionOne 写回，true=已起，false=未起 -->
-              <el-tag v-if="row.port" type="success" size="small">: {{ row.port }}</el-tag>
-              <el-button v-else link size="small" @click="provisionOne(row)">▶ 启动</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-      </el-tab-pane>
-
-      <!-- ========== Tab 2: 上传文件 ========== -->
-      <el-tab-pane label="上传文件" name="upload">
-        <!-- :auto-upload=true   选中文件自动开始上传（不点"上传"按钮） -->
-        <!-- :http-request 接管：Element 默认 XHR 不够用（要带 topicId），我们写自己的 fetch -->
-        <el-upload
-          :auto-upload="true"
-          :http-request="uploadFile"
-          :show-file-list="false"
-          multiple>
-          <el-button type="primary">📤 选择文件上传</el-button>
-        </el-upload>
-        <p class="hint">上传后 LLM 自动判断归到哪个子主题，进度见下方</p>
-        <el-divider />
-        <h4>📊 抽取进度</h4>
-        <!-- tracks 数组里每条对应一行进度（一个文件一条） -->
-        <div v-for="t in tracks" :key="t.trackId" class="track-row">
-          <div style="margin-bottom:4px;font-size:13px">
-            <b>{{ t.filename }}</b> · {{ t.stage }} · {{ t.progress }}%
-          </div>
-          <!-- :status 三态：exception / '' (默认) / success -->
-          <el-progress
-            :percentage="t.progress"
-            :status="t.stage === 'failed' ? 'exception' : (t.stage === 'done' ? 'success' : '')" />
-        </div>
-      </el-tab-pane>
-
-      <!-- ========== Tab 3: 聊天 ========== -->
-      <el-tab-pane label="聊天" name="chat">
-        <div class="chat-wrap">
-          <!-- ref="chatBox" 让我们能在代码里滚到底；v-for 渲染每条消息 -->
-          <div ref="chatBox" class="chat-msgs">
-            <!-- 动态 class：fromUser / fromAi 用对象语法绑 -->
-            <div v-for="(m, i) in messages" :key="i" class="chat-msg"
-                 :class="{ fromUser: m.role === 'user', fromAi: m.role === 'ai' }">
-              <div class="chat-bubble">{{ m.text }}</div>
-            </div>
-          </div>
-          <div class="chat-input">
-            <!-- textarea 绑 v-model.query；@keydown.ctrl.enter 是组合键（Ctrl+回车） -->
-            <el-input
-              v-model="query"
-              type="textarea"
-              :rows="2"
-              placeholder="按 Ctrl+Enter 发送"
-              @keydown.ctrl.enter="send" />
-            <div class="chat-actions">
-              <el-radio-group v-model="mode" size="small">
-                <el-radio-button label="rag">RAG</el-radio-button>
-                <el-radio-button label="llm">纯 LLM</el-radio-button>
-              </el-radio-group>
-              <el-button type="primary" @click="send" :loading="sending">发送</el-button>
-            </div>
-          </div>
-        </div>
-      </el-tab-pane>
-
-      <!-- ========== Tab 4: 图谱 ========== -->
-      <el-tab-pane label="图谱" name="graph">
-        <div class="tab-bar">
-          <el-button size="small" @click="loadWorkspaces">🔄 刷新 workspaces</el-button>
-        </div>
-        <el-table :data="workspaces" stripe>
-          <el-table-column prop="label" label="workspace label" />
-          <el-table-column prop="count" label="节点数" width="100" />
-          <el-table-column label="操作" width="200">
-            <template #default="{row}">
-              <el-button size="small" link @click="loadEntities(row.label)">采样实体</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-        <!-- v-if="entities.length" 拿到实体才显示 -->
-        <div v-if="entities.length" style="margin-top:16px">
-          <h4>{{ selectedLabel }} 前 {{ entities.length }} 个实体</h4>
-          <!-- v-for 渲染每个实体为 el-tag -->
-          <el-tag v-for="(e, i) in entities" :key="i" style="margin:4px">
-            {{ e.name }} ({{ e.type }})
-          </el-tag>
-        </div>
-      </el-tab-pane>
-    </el-tabs>
   </div>
 
-  <!-- topic 还没拿到时（首次加载）显示占位 -->
-  <div v-else class="topic-loading">
-    <p v-if="loading">加载中...</p>
-    <p v-else>未找到主题，<el-button link @click="goHome">返回首页</el-button></p>
-  </div>
+  <!-- 加载中占位 -->
+  <div v-else class="loading">加载中…</div>
 </template>
 
-<!--
-  <script setup> 组合式 API 语法糖：
-    - 所有 import / const / function 写在顶层
-    - 模板里直接用 const 变量
-    - this 不需要
--->
 <script setup>
-/* ============ Imports ============ */
-import { ref, onMounted, watch, nextTick, onBeforeUnmount } from 'vue';
-// useRoute 拿当前路由（route.params.id 是 :id 那段）
-// useRouter 拿 router 实例（router.push 编程式跳转）
+/* ============================================================================
+ * Imports
+ * ============================================================================ */
+import { ref, computed, onMounted } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-// ElMessage 是 Element Plus 的全局消息
-import { ElMessage } from 'element-plus';
+// 共享组件：HeroPanel（顶部 hero）+ TopicCard（卡片）
+import HeroPanel from '../components/HeroPanel.vue';
+import TopicCard from '../components/TopicCard.vue';
 
-// 图谱相关 API（在 useNeo4j.js 里定义的 api 对象）
-import { api } from '../composables/useNeo4j.js';
-// 主题详情 API
-import { getTopic } from '../composables/useTopics.js';
-// 流式 RAG 问答（api/chat.js 里的 streamRag 函数）
-import { streamRag } from '../api/chat.js';
-
-const route = useRoute();
 const router = useRouter();
+const route = useRoute();
 
-/* ============ 数据状态（响应式 ref） ============ */
-// topic：当前主题详情
+/* ============================================================================
+ * 数据状态
+ * ============================================================================
+ * topic —— 主题详情（id / title / description / ...）
+ * stats —— 主题统计（totalEntities / totalRelations / totalDocs / subTopics[]）
+ * subs  —— 子主题列表（[{ id, name, neo4jLabel, description }]）
+ * ============================================================================ */
 const topic = ref(null);
-// subs：当前主题的子主题数组（每条带 .port 字段标记容器是否起了）
+const stats = ref(null);
 const subs = ref([]);
-const loading = ref(false);
-// tab：当前激活的 tab 名（从 URL ?tab= 读，默认 'subs'）
-const tab = ref(route.query.tab || 'subs');
 
-/* 子主题容器编排 */
-const provisioning = ref(false);
+/* ============================================================================
+ * 派生
+ * ============================================================================
+ * topicId —— URL 中的 :id
+ * subCards —— 把 subs 映射成 TopicCard 的 props（含颜色 + 统计）
+ * subCols  —— 子图网格列数（按数量决定）
+ * ============================================================================ */
+const topicId = computed(() => route.params.id);
 
-/* 上传进度（每条 {trackId, filename, stage, progress}） */
-const tracks = ref([]);
-// setInterval 的 id 存这里，onBeforeUnmount 时清掉避免内存泄漏
-const pollHandles = new Set();
+/* Hero 数字块（4 个；key 决定点击去向：实体/关系/文档 → 洞察页对应 tab；
+   子图 → 不跳转，只滚动聚焦到下方子图区） */
+const heroStats = computed(() => [
+  { value: stats.value?.totalEntities || 0, label: '实体', key: 'entities' },
+  { value: stats.value?.totalRelations || 0, label: '关系', key: 'relations' },
+  { value: subCards.value.length,            label: '子图', key: 'subs' },
+  { value: stats.value?.totalDocs || 0,      label: '文档', key: 'docs' }
+]);
+/* Hero 快速开始步骤 */
+const heroSteps = [
+  { text: '选择子图', note: '浏览本专题实体' },
+  { text: '问 AI', note: '输入问题，AI 基于图谱回答' },
+  { text: '查看引用', note: '点开即可溯源' }
+];
+/* 子图区 DOM 引用（"子图"数字块点击时滚动聚焦到这里） */
+const subGridRef = ref(null);
 
-/* 聊天 */
-const messages = ref([]);           // [{role:'user'|'ai', text}]
-const query = ref('');
-const mode = ref('rag');             // 'rag' 或 'llm'
-const sending = ref(false);
-const chatBox = ref(null);           // 聊天窗口的 DOM 引用
-
-/* 图谱 */
-const workspaces = ref([]);         // [{label, count}, ...]
-const entities = ref([]);
-const selectedLabel = ref('');
-
-/* ============ 数据加载 / 路由切换 ============ */
-
-/**
- * 加载当前路由主题的详情 + sub_topics。
- * 被 onMounted 和 watch 触发。
- */
-async function reload() {
-  // route.params.id 是 URL 里 /topic/:id 那段
-  const id = route.params.id;
-  // 没有 id 就回首页（理论上不会发生）
-  if (!id) { goHome(); return; }
-
-  // 1) loading 状态开启
-  loading.value = true;
-  try {
-    // 2) 调 GET /api/topics/{id}
-    //    r.topic 拿主题对象，r.sub_topics 拿子主题数组
-    const r = await getTopic(id);
-    // 3) 后端有时候直接返 Topic 实体，有时候包了一层 {topic, sub_topics}
-    //    用 || 兼容两种
-    topic.value = r.topic || r;
-    // 4) 用 .map 创建新数组（响应式友好，不直接修改后端返回的对象）
-    //    元素 .port 默认 undefined，provisionOne() 成功后会写 row.port
-    subs.value = (r.sub_topics || []).map(s => ({ ...s }));
-  } catch (e) {
-    // 5) 错误用 ElMessage 弹提示
-    ElMessage.error(e.message);
-  } finally {
-    // 6) 无论成功失败都恢复 loading
-    loading.value = false;
-  }
-}
-
-// 路由参数变化时也重新加载（用户在 App.vue 顶部下拉切到不同主题时）
-// watch(参数, 回调)：参数变化时跑回调
-watch(() => route.params.id, reload);
-// 组件挂载完跑一次
-onMounted(reload);
-
-/* ============ 子主题容器编排 ============ */
-
-/**
- * 给一个子主题起 LightRAG 容器。
- * POST /api/orch/provision?subTopicId=xxx
- * 后端真去 docker run 一个 v4-lightrag-xxx 容器。
- *
- * @param {object} row 子主题行（来自 subs 数组）
- */
-async function provisionOne(row) {
-  try {
-    // 1) 调后端 provision 端点
-    const r = await fetch(`/api/orch/provision?subTopicId=${row.id}`, { method: 'POST' });
-    const j = await r.json();
-    // 2) 后端返 ok=false 时抛错（会跳到 catch 块）
-    if (!j.ok) throw new Error(j.error || 'provision 失败');
-    // 3) 写回 row.port，触发响应式更新（表格立刻显示 ": 9721"）
-    row.port = j.hostPort;
-    ElMessage.success(`容器已起 :${j.hostPort}`);
-  } catch (e) {
-    ElMessage.error(e.message);
-  }
-}
-
-/**
- * 批量：所有没起容器的子主题都 provision 一遍。
- * 顺序执行（不并发）—— provision 要占端口，并发会端口冲突。
- */
-async function provisionAll() {
-  // 1) 按钮变转圈
-  provisioning.value = true;
-  // 2) 顺序 await 每个
-  for (const s of subs.value) {
-    if (!s.port) await provisionOne(s);
-  }
-  // 3) 转圈结束
-  provisioning.value = false;
-}
-
-/* ============ 上传文件 ============ */
-
-/**
- * Element Plus el-upload 的 :http-request 接管函数。
- * req.file 是 Element 给的 file 对象（form data 自动包）。
- *
- * 流程：
- *   1) fetch POST /api/upload?topicId=xxx  (multipart/form-data)
- *   2) 后端立刻返 trackIds
- *   3) 每个 trackId 开一个 2s 间隔的轮询
- */
-async function uploadFile(req) {
-  if (!topic.value) return;
-  // 1) 构造 FormData（fetch multipart 上传的标准做法）
-  const fd = new FormData();
-  fd.append('files', req.file);
-  // 2) 上传
-  const r = await fetch(`/api/upload?topicId=${topic.value.id}`, {
-    method: 'POST',
-    body: fd
+const subCards = computed(() => {
+  return subs.value.map(s => {
+    // 取配色（按 ws 前两位号 00..06）
+    const c = colorFor(s.neo4jLabel);
+    // 从 stats.subTopics 数组里查这个子图的统计
+    const subStats = (stats.value?.subTopics || []).find(x => x.id === s.id) || {};
+    return {
+      id: s.id,
+      name: s.name,
+      desc: s.description || '',
+      neo4jLabel: s.neo4jLabel,
+      color: c.color,
+      badge: c.badge,
+      entities: subStats.entities || 0,
+      relations: subStats.relations || 0
+    };
   });
-  const j = await r.json();
-  if (!j.ok) { ElMessage.error(j.error); return; }
-  ElMessage.success(`上传成功，pipeline 已启动`);
-  // 3) 给每个 trackId 开轮询
-  for (const tid of j.trackIds || []) {
-    // 先放本地一份"骨架"记录，UI 立刻显示"等待中"
-    tracks.value.push({ trackId: tid, filename: req.file.name, stage: 'init', progress: 0 });
-    // 开 setInterval 轮询
-    pollTrack(tid);
-  }
-}
-
-/**
- * 轮询单个 trackId 的进度。
- * 每 2s 调一次 GET /api/ingest/{trackId}，更新对应行；
- * 状态变为 done/failed 时 clearInterval 终止。
- */
-async function pollTrack(tid) {
-  // setInterval 周期性调用；返回 id 用于后面 clearInterval
-  const h = setInterval(async () => {
-    try {
-      // 1) 拉一次
-      const r = await fetch(`/api/ingest/${tid}`).then(r => r.json());
-      // 2) 找到 tracks 里对应的那条，更新 stage / progress
-      const t = tracks.value.find(x => x.trackId === tid);
-      if (t) { t.stage = r.stage; t.progress = r.progress; }
-      // 3) 终态 → 清掉这个 setInterval
-      if (r.stage === 'done' || r.stage === 'failed') {
-        clearInterval(h);
-        pollHandles.delete(h);
-      }
-    } catch {}
-  }, 2000);   // 2 秒一次
-  // 4) 存起来，onBeforeUnmount 时统一清
-  pollHandles.add(h);
-}
-
-// 离开页面时清掉所有 setInterval（避免内存泄漏 / 后台轮询）
-onBeforeUnmount(() => {
-  for (const h of pollHandles) clearInterval(h);
-  pollHandles.clear();
 });
 
-/* ============ 聊天 ============ */
+/* 总图横卡的统计（带 key 的可点：跳洞察页对应 tab；范围=主题总图） */
+const totalStats = computed(() => [
+  { value: stats.value?.totalEntities || 0, label: '实体', key: 'entities' },
+  { value: stats.value?.totalRelations || 0, label: '关系', key: 'relations' },
+  { value: stats.value?.totalDocs || 0,      label: '文档', key: 'docs' }
+]);
 
 /**
- * 调 /api/chat/stream 流式问答。
- * onDelta(delta, full) 每收到一段就更新 aiMsg.text；Vue 自动重新渲染。
+ * subCardStats —— 子图卡的统计胶囊（带 key 可点）。
+ * 点"实体/关系"→ 跳洞察页对应 tab，范围锁定该子图（subTopicId 由 onCardStat 带上）。
  */
-async function send() {
-  // 简单校验
-  if (!query.value.trim() || !topic.value) return;
-  const userText = query.value.trim();
-  // 1) 用户消息推进 messages 数组
-  messages.value.push({ role: 'user', text: userText });
-  // 2) 清空输入框
-  query.value = '';
-  // 3) 按钮变转圈
-  sending.value = true;
-  // 4) 先放一个"骨架"AI 消息，streamRag 回调里累加
-  const aiMsg = { role: 'ai', text: '' };
-  messages.value.push(aiMsg);
-  try {
-    // 5) 调流式问答；onDelta 每收到一段就更新 aiMsg.text
-    //    注意：streamRag 内部会读 SSE 流，每次 data: 帧回调一次
-    let acc = '';
-    await streamRag(topic.value.id, userText, { mode: mode.value }, (delta, full) => {
-      acc = full;
-      aiMsg.text = full;        // 直接改 aiMsg.text，Vue 自动重新渲染
-    });
-    // 6) 兜底：流结束还空就显示"空响应"
-    if (!acc) aiMsg.text = '[空响应]';
-  } catch (e) {
-    aiMsg.text = '[ERROR] ' + e.message;
-  } finally {
-    sending.value = false;
-    // 7) 滚到底（nextTick = 等 DOM 更新完）
-    await nextTick();
-    chatBox.value?.scrollTo({ top: 99999, behavior: 'smooth' });
+function subCardStats(m) {
+  return [
+    { value: m.entities,   label: '实体', key: 'entities' },
+    { value: m.relations,  label: '关系', key: 'relations' }
+  ];
+}
+
+/* 动态列数：按子图数量决定（V2.3 同款逻辑） */
+const subCols = computed(() => {
+  const n = subCards.value.length;
+  if (n <= 1) return 1;
+  if (n === 2 || n === 4) return 2;
+  if (n === 3 || n === 6 || n === 9) return 3;
+  let best = 2;
+  for (let c = 4; c >= 2; c--) {
+    const rows = Math.ceil(n / c);
+    if (c * (rows - 1) >= n - 1) best = c;
   }
+  return best;
+});
+
+/* ============================================================================
+ * 配色字典（V2.3 同款）
+ * ============================================================================
+ * 00=总图金色 01=人物蓝 02=地点绿 03=品种粉 04=历史紫 05=岭南橙 06=产业青
+ * ============================================================================ */
+const SUB_COLOR = {
+    '00': { gradient: 'linear-gradient(150deg, #4a3873 0%, #2c3e6b 45%, #1f6feb 100%)', color: '#ffd257', badge: '总' },
+    '01': { gradient: 'linear-gradient(150deg, #3f568e 0%, #2c3e6b 55%, #4a3873 100%)', color: '#4fa3ff', badge: '人' },
+    '02': { gradient: 'linear-gradient(150deg, #3f568e 0%, #2c3e6b 55%, #4a3873 100%)', color: '#3ecf6a', badge: '路' },
+    '03': { gradient: 'linear-gradient(150deg, #3f568e 0%, #2c3e6b 55%, #4a3873 100%)', color: '#ff7eb6', badge: '荔' },
+    '04': { gradient: 'linear-gradient(150deg, #3f568e 0%, #2c3e6b 55%, #4a3873 100%)', color: '#b28dff', badge: '史' },
+    '05': { gradient: 'linear-gradient(150deg, #3f568e 0%, #2c3e6b 55%, #4a3873 100%)', color: '#ff9f43', badge: '岭' },
+    '06': { gradient: 'linear-gradient(150deg, #3f568e 0%, #2c3e6b 55%, #4a3873 100%)', color: '#4dd0c4', badge: '产' }
+};
+function colorFor(neo4jLabel) {
+    // 取 "g01_xxx" 的两位号
+    const m = String(neo4jLabel || '').match(/^g(\d{2})_/);
+    return SUB_COLOR[m ? m[1] : '01'] || SUB_COLOR['01'];
 }
 
-/* ============ 图谱 ============ */
+/* ============================================================================
+ * 数据加载（2 个并发拉）
+ * ============================================================================ */
+async function loadTopic() {
+    try {
+        const r = await fetch(`/api/topics/${encodeURIComponent(topicId.value)}`);
+        const j = await r.json();
+        if (j.ok) topic.value = j.topic;
+    } catch {}
+}
+async function loadSubs() {
+    try {
+        const r = await fetch(`/api/topics/${encodeURIComponent(topicId.value)}/sub_topics`);
+        const j = await r.json();
+        if (j.ok) subs.value = j.sub_topics || [];
+    } catch {}
+}
+async function loadStats() {
+    try {
+        const r = await fetch(`/api/topics/${encodeURIComponent(topicId.value)}/stats`);
+        const j = await r.json();
+        if (j.ok) stats.value = j;
+    } catch {}
+}
+
+/* ============================================================================
+ * 行为
+ * ============================================================================
+ * enter(sub) / enterTotal() —— 点击子图卡 / 总图谱卡 → 跳 GraphView
+ * goQuery() —— 跳 QueryView（带 ws 参数，V2.3 路由兼容）
+ * goInsights() —— 点 Hero 数字块 → 进洞察页（实体/关系/文档/块 列表）
+ * goDocsOfTopic / goDocsOfSub —— 卡片上的"文档管理"按钮
+ * ============================================================================ */
 /**
- * 拉所有 Neo4j workspace label + 节点数。
- * 调 useNeo4j.js 里的 listWorkspaces() → GET /api/graph/workspaces
+ * 页面级跳转统一新开页签（用户明确要求：所有页面跳转开新页签）
  */
-async function loadWorkspaces() {
-  const r = await api.listWorkspaces();
-  workspaces.value = r.workspaces || [];
+function openTab(path) {
+    window.open(window.location.origin + window.location.pathname + '#' + path, '_blank');
+}
+function enter(sub) {
+    // V2.3 路由：/graph/<ws>，ws 就是 neo4jLabel；带上 topicId+subTopicId 让问答页能反查归属
+    openTab('/graph/' + encodeURIComponent(sub.neo4jLabel));
+}
+function enterTotal() {
+    // 总图卡：进总图谱（问答页默认该主题总图）
+    openTab('/graph/g00_master_all?topicId=' + encodeURIComponent(topicId.value));
+}
+function goQuery() {
+    // 进问答页：默认当前主题的总图（问答页内可随时切换主题/子图）
+    openTab('/query?topicId=' + encodeURIComponent(topicId.value) + '&ws=g00_master_all');
+}
+/* Hero 数字块点击分发（用户要求：实体/关系/文档 → 洞察页对应 tab；
+   "子图"不跳转，只滚动聚焦到下方子图网格） */
+function onHeroStat(s) {
+  if (!s || !s.key) return;
+  if (s.key === 'subs') {
+    // 滚动到子图区（scrollIntoView 平滑滚动 + 稍微上移一点留白）
+    if (subGridRef.value) {
+      subGridRef.value.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    return;
+  }
+  // 实体 / 关系 / 文档 → 洞察页对应 tab（范围 = 主题总图）
+  goInsightsTab(s.key, '');
+}
+/* 总图 / 子图卡上的统计胶囊点击：跳洞察页对应 tab；
+   subId 非空时范围锁定该子图（子图卡传入其 id） */
+function onCardStat(s, subId) {
+  if (!s || !s.key) return;
+  goInsightsTab(s.key, subId || '');
+}
+/* 洞察页跳转（带 tab 与范围参数） */
+function goInsightsTab(tab, subId) {
+  const params = new URLSearchParams();
+  params.set('tab', tab);
+  if (subId) params.set('subTopicId', subId);
+  openTab('/topic/' + encodeURIComponent(topicId.value) + '/insights?' + params.toString());
+}
+function goUpload() {
+    openTab('/topic/' + encodeURIComponent(topicId.value) + '?tab=upload');
+}
+function goNew() {
+    openTab('/topic/new');
+}
+function goHome() {
+    // "返回"按钮语义，原地跳
+    router.push('/');
 }
 
 /**
- * 点"采样实体"按钮触发：调 GET /api/graph/entities?label=xxx
- * 拿到 50 个实体后渲染成 el-tag 列表。
+ * 文档管理按钮（总图卡上点）：
+ *   跳文档管理页并预选当前主题；不预选子主题（=主题总图范围）
  */
-async function loadEntities(label) {
-  selectedLabel.value = label;
-  const r = await api.sampleEntities(label, 10);
-  entities.value = r.entities || [];
+function goDocsOfTopic() {
+    openTab('/doc?topicId=' + encodeURIComponent(topicId.value));
 }
-
-/* ============ helpers ============ */
 /**
- * 状态字符串 → el-tag 的 type 颜色。
- * 抽到函数里（不直接写在模板）保持模板干净。
+ * 文档管理按钮（子图卡上点）：
+ *   跳文档管理页并预选主题 + 当前子主题
  */
-function statusType(s) {
-  return ({ ready: 'success', building: 'warning', draft: 'info', deleted: 'danger' })[s] || 'info';
+function goDocsOfSub(m) {
+    openTab('/doc?topicId=' + encodeURIComponent(topicId.value)
+        + '&subTopicId=' + encodeURIComponent(m.id));
 }
 
-/** 跳回首页 */
-function goHome() { router.push('/'); }
+/* ============================================================================
+ * 生命周期
+ * ============================================================================ */
+onMounted(() => {
+    loadTopic();
+    loadSubs();
+    loadStats();
+});
+
+// 接收 URL ?focusSub=1 自动滚动到下方子图区（首页"子图"统计按钮跳进来触发）
+onMounted(() => {
+  setTimeout(() => {
+    try {
+      const usp = new URLSearchParams(window.location.search || window.location.hash.split('?')[1] || '');
+      if (usp.get('focusSub') && subGridRef.value) {
+        subGridRef.value.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    } catch (_) {}
+  }, 200);
+});
 </script>
 
 <style scoped>
-/* scoped = 样式只作用于本组件 */
-
+/* ============ 页面根容器（V2 三层渐变背景） ============ */
 .topic-page {
-  height: 100%;
-  overflow: auto;
-  padding: 18px 22px;
-  background: #f7f8fa;
+    width: 100%;
+    height: 100%;
+    /* 用户反馈："右边没滚条可以向下找"。改为可滚动：
+       6 个子图卡两行放得下（不滚）；内容更多时自动出滚动条。 */
+    overflow: auto;
+    background:
+        radial-gradient(1200px 600px at 50% -6%, #c9dcf2 0%, rgba(201, 220, 242, 0) 68%),
+        radial-gradient(900px 680px at 100% 104%, #c9e2d3 0%, rgba(201, 226, 211, 0) 62%),
+        radial-gradient(840px 560px at 0% 102%, #dccdf0 0%, rgba(220, 205, 240, 0) 60%),
+        linear-gradient(135deg, #e6edf7 0%, #e4e2f3 48%, #ece5f0 100%);
 }
-.topic-loading {
-  padding: 80px 20px;
-  text-align: center;
-  color: #888;
-}
-
-/* 顶部条 */
-.topic-bar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 4px;
-}
-.topic-title { margin: 0; font-size: 18px; color: #2a4365; }
-.spacer { flex: 1; }             /* 撑开空间，把"刷新"推到右侧 */
-.topic-desc { margin: 4px 0 16px 0; color: #777; font-size: 13px; }
-
-.topic-tabs {
-  background: #fff;
-  border-radius: 8px;
-  padding: 12px 16px 20px;
+.topic-page .loading {
+    padding: 80px 20px;
+    text-align: center;
+    color: #888;
 }
 
-.tab-bar { margin-bottom: 10px; }
-.hint { margin: 8px 0 0 0; color: #888; font-size: 12px; }
-.track-row { margin-bottom: 12px; }
+/* ============ 卡片区（居中 + 最大宽） ============ */
+.cards {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 4px 28px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
 
-/* 聊天区域 */
-.chat-wrap {
-  display: flex;
-  flex-direction: column;
-  height: calc(100vh - 280px);   /* 视口高度减掉头部 + tabs + 描述 */
-  min-height: 400px;
+/* "专题子图"小标题：左侧渐变竖条 + 标题 + 灰色副标 */
+.sub-title {
+    display: flex; align-items: baseline; gap: 10px;
+    font-size: 14px; font-weight: 800;
+    color: #0f1a2a;
+    letter-spacing: .5px; padding-left: 6px; margin-top: 4px;
 }
-.chat-msgs {
-  flex: 1;
-  overflow-y: auto;            /* 内容多时滚动 */
-  background: #f7f8fa;
-  border-radius: 8px;
-  padding: 12px;
-  margin-bottom: 12px;
+.sub-title span { font-size: 12px; font-weight: 500; color: #6b7a8f; }
+.sub-title::before {
+    content: ''; display: inline-block;
+    width: 4px; height: 14px; border-radius: 2px;
+    background: linear-gradient(180deg, #1f6feb, #9333ea);
+    align-self: center;
 }
-.chat-msg { margin-bottom: 10px; display: flex; }
-.chat-msg.fromUser { justify-content: flex-end; }  /* 用户消息靠右 */
-.chat-msg.fromAi { justify-content: flex-start; }  /* AI 消息靠左 */
-.chat-bubble {
-  max-width: 70%;
-  padding: 10px 14px;
-  border-radius: 12px;
-  font-size: 14px;
-  line-height: 1.55;
-  white-space: pre-wrap;        /* 保留换行 */
-  word-break: break-word;       /* 超长单词换行 */
+
+/* 子图网格：动态列数 */
+.sub-grid { display: grid; gap: 12px; margin: 0; }
+.sub-grid.c1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+.sub-grid.c2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.sub-grid.c3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.sub-grid.c4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 720px) {
+    .sub-grid.c3, .sub-grid.c4 { grid-template-columns: repeat(2, 1fr); }
 }
-.fromUser .chat-bubble { background: #2a4365; color: #fff; }       /* 蓝底白字 */
-.fromAi .chat-bubble { background: #fff; border: 1px solid #e6e8eb; color: #222; }  /* 白底灰边 */
-.chat-input { display: flex; flex-direction: column; gap: 8px; }
-.chat-actions { display: flex; gap: 8px; align-items: center; justify-content: flex-end; }
+
+/* ============ 底部操作按钮组 ============ */
+.home-actions {
+    display: flex;
+    justify-content: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    margin: 18px auto 0;
+    max-width: 1280px;
+    padding: 0 28px;
+}
+.home-actions :deep(.el-button) {
+    box-shadow: 0 6px 14px rgba(28, 39, 66, .10);
+    font-weight: 700;
+    letter-spacing: .5px;
+}
+
+/* CTA 按钮的箭头 hover 右移 */
+.cta-arrow { display: inline-block; margin-left: 6px; transition: transform .2s; }
+.el-button:hover .cta-arrow { transform: translateX(4px); }
 </style>

@@ -2,50 +2,56 @@ package com.lightrag.v4.repository.mapper;
 
 /*
  * ============================================================================
- * SubTopicMapper —— SubTopic 表的 MyBatis-Plus Mapper
+ * SubTopicMapper —— sub_topic 表的 mapper
  * ============================================================================
  *
- * (1) Mapper 接口 vs Mapper 实现
- *     MyBatis-Plus 默认就会根据这个接口自动生成实现类 —— 你不用写 SQL。
- *     它会扫描方法名（如 selectByTopicId）+ 参数 + 返回类型自己造 SQL。
+ * 一句话：继承 BaseMapper<SubTopic> 拿到全部 CRUD；多加一个 selectByTopicId 自定义查询。
  *
- *     如果想显式写 SQL，把方法上盖个 @Select("...") 注解、或者用 XML（resources/mapper/）。
- *     本接口里的 selectByTopicId 在 SubTopicMapper.xml 里写了 SQL，是为了说明"复杂条件"
- *     （按 order_idx ASC 排序）才用 XML。
+ * 谁调它？
+ *   - TopicService
+ *   - ChatController（查 label）
+ *   - OrchestratorController（查 label）
  *
- * (2) BaseMapper<T> 提供了什么？
- *     insert / updateById / selectById / selectList(...) / deleteById / delete 等。
- *     所以你只需要写"自定义"的方法（这里就是 selectByTopicId）。
- *
- * (3) @Mapper 注解
- *     加上它，MyBatis-Plus 就能识别它是 mapper（可被 MapperScanner 注入使用）。
- *     实际上 @MapperScan("com.lightrag.v4.repository.mapper") 在启动类里已经全局包了，
- *     加不加这个注解都行。
+ * (1) 为什么 selectByTopicId 要写 XML 而不是用 queryWrapper？
+ *     MyBatis-Plus 的 LambdaQueryWrapper 也能拼 "WHERE topic_id=?"，
+ *     但 V4 选择 XML 是因为：
+ *       a) SQL 写在 XML 里更"集中"、易审
+ *       b) 复杂 ORDER BY / 过滤在 XML 里写更清晰
  *
  * ============================================================================
  */
 
+// BaseMapper —— MyBatis-Plus 提供的 DAO 基类（自带 CRUD 方法）
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+// SubTopic —— 子主题实体（本 mapper 对应的表）
 import com.lightrag.v4.domain.SubTopic;
+// Mapper —— MyBatis 注解（标记本接口是 DAO）
 import org.apache.ibatis.annotations.Mapper;
+// Param —— MyBatis 注解（XML 里参数占位符 #{x} 用 x 对应接口方法参数）
+import org.apache.ibatis.annotations.Param;
 
+// List —— java.util.List 接口（selectByTopicId 返回值类型）
 import java.util.List;
 
 /**
- * SubTopic 表的 Mapper。
+ * SubTopic 表的 mapper。
  *
- * 除了继承自 BaseMapper 的通用 CRUD，本接口多了一个 selectByTopicId(topicId)，
- * 用于"查一个主题的所有子主题"。
+ * 继承 BaseMapper<SubTopic> 拿到通用 CRUD；再加 selectByTopicId 自定义查询（写在 XML）。
  */
 @Mapper
 public interface SubTopicMapper extends BaseMapper<SubTopic> {
 
     /**
-     * 查一个 topic 的所有 sub_topics，按 order_idx 升序。
-     * SQL 在 resources/mapper/SubTopicMapper.xml 里。
+     * 按 topic_id 查所有 SubTopic，按 order_idx 升序。
      *
-     * @param topicId 父主题 id（来自 topic.id）
-     * @return 该 topic 的所有子主题
+     * @param topicId 父主题 id
+     * @return List<SubTopic>（可能为空）
+     *
+     * XML 路径：src/main/resources/mapper/SubTopicMapper.xml
+     * SQL：
+     *   SELECT * FROM sub_topic
+     *   WHERE topic_id = #{topicId}
+     *   ORDER BY order_idx ASC
      */
-    List<SubTopic> selectByTopicId(String topicId);
+    List<SubTopic> selectByTopicId(@Param("topicId") String topicId);
 }

@@ -2,112 +2,222 @@ package com.lightrag.v4.service.ingest;
 
 /*
  * ============================================================================
- * IngestTracker —— 进程内的"摄取进度"内存快照
+ * IngestTracker —— "trackId → 进度" 的持久化账本（P6：从内存搬到 Postgres）
  * ============================================================================
  *
- * 业务背景：
- *   文件上传是异步的，前端拿到 trackId 后要反复 GET /api/ingest/{id} 问进度。
- *   V4 简化：进度存进 ConcurrentHashMap，重启就清零。
- *   生产可以升级到 Redis 或数据库。
+ * 一句话：每条上传文件对应一行 ingest_track 表记录。
+ *        启动后即便后端重启，进度也不会丢；前端轮询 /api/ingest/{id} 不会突然 404。
  *
- * 关键概念：
- *   - ConcurrentHashMap 是线程安全的（多 @Async / 多 HTTP 线程并发写没问题）
- *   - 每个 trackId 对应一个 Map：{ trackId, filename, stage, progress, events[] }
- *   - events[] 里每条事件是 {at, stage, note}，前端能展开看到时间线
+ * 谁调它？
+ *   - UploadController  → newTrackId() / init() / get()
+ *   - IngestService      → stage() / fail()
+ *   - 前端                → GET /api/ingest/{trackId}（间接）
+ *
+ * 它依赖谁？
+ *   - IngestTrackMapper（MyBatis-Plus）—— CRUD 数据库
+ *
+ * 关键概念（给初学者看）
+ *
+ * (1) 为什么从内存搬到 DB？
+ *     - 重启不丢：之前是 ConcurrentHashMap，进程退出清零
+ *     - 多副本可扩：将来后端跑 2 个 pod，内存 Map 各管各的会不一致
+ *     - 可观测：直接 SQL 查进度；以前得加 debug 端点
+ *
+ * (2) events 字段 JSON 序列化
+ *     数据库 events 列是 TEXT/JSONB；Java 端用 String 存 JSON 文本。
+ *     读写时手动 Jackson 序列化（ObjectMapper.writeValueAsString / readValue）。
+ *
+ * (3) "init 之后只 update"
+ *     init() 做 INSERT（带初始 events=[]）；
+ *     stage()/fail() 做 UPDATE（覆盖 stage/progress/note/events）。
+ *     这样不会留下半截脏记录。
+ *
+ * (4) trackId 命名规则不变
+ *     "trk_<时间戳ms>_<随机>" —— 形如 trk_1760000000000_a3f8
+ *
+ * (5) stage 字符串约定不变
+ *     "init" / "uploading" / "classifying" / "uploading_to_lightrag" / "done" / "failed"
  *
  * ============================================================================
  */
 
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.lightrag.v4.domain.IngestTrack;
+import com.lightrag.v4.repository.mapper.IngestTrackMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.UUID;
 
 /**
- * V4 简易摄取进度跟踪。
+ * 上传 trackId → 进度 的持久化账本。
  *
- * 公开方法：
- *   newTrackId()         生成 "trk_<timestamp>_<randhex>" 形式 id
- *   init(trackId, fn, ws)  在 map 里创建一个快照
- *   stage(trackId, ...)  推进度 + 时间线
- *   fail(trackId, note)  标记失败
- *   get(trackId)         前端 GET /api/ingest/{id} 读快照
+ * 进程重启后数据保留在 Postgres；前端可放心轮询。
  */
 @Component
 public class IngestTracker {
 
     private static final Logger log = LoggerFactory.getLogger(IngestTracker.class);
 
-    /**
-     * trackId → 快照（嵌套 Map / List 不是 immutable，但字段值是 final 引用，足够 demo）
-     */
-    private final Map<String, Map<String, Object>> store = new ConcurrentHashMap<>();
+    // MyBatis-Plus DAO（构造器注入）
+    private final IngestTrackMapper mapper;
+    // Jackson ObjectMapper 单例（线程安全）
+    private static final ObjectMapper OM = new ObjectMapper();
 
-    /** 生成一个 trackId。 */
+    public IngestTracker(IngestTrackMapper mapper) {
+        this.mapper = mapper;
+    }
+
+    /**
+     * 新建 trackId（不写库；由 init() 写）。
+     * @return 新 ID
+     */
     public String newTrackId() {
-        return "trk_" + Long.toHexString(System.currentTimeMillis()) + "_" +
-                Integer.toHexString((int) (Math.random() * 0xFFFF));
+        return "trk_" + System.currentTimeMillis() + "_" +
+                UUID.randomUUID().toString().substring(0, 8);
     }
 
     /**
-     * 在 store 里放一个初始快照。
-     * 用 LinkedHashMap 保留字段顺序，便于返回给前端时 JSON 字段稳定。
+     * 初始化一个 trackId 的骨架（stage='init', progress=0, events=[]）。
+     *
+     * 行为：
+     *   - INSERT 一行到 ingest_track 表
+     *   - 写入 topicId（必须传；前端 UploadController 拿得到）
+     *
+     * @param trackId   新 ID
+     * @param topicId   父主题 id
+     * @param filename  原始文件名
      */
-    public void init(String trackId, String filename, String targetSubTopic) {
-        Map<String, Object> snap = new LinkedHashMap<>();
-        snap.put("trackId", trackId);
-        snap.put("filename", filename);
-        snap.put("targetSubTopic", targetSubTopic);
-        snap.put("stage", "uploading");
-        snap.put("progress", 0);
-        snap.put("events", new ArrayList<Map<String, String>>());
-        snap.put("createdAt", System.currentTimeMillis());
-        store.put(trackId, snap);
-        log.info("[IngestTracker] init trackId={} file={} → {}", trackId, filename, targetSubTopic);
+    public void init(String trackId, String topicId, String filename) {
+        // 兜底：万一 caller 没传 topicId 也不会崩
+        if (topicId == null || topicId.isBlank()) {
+            log.warn("[IngestTracker] init 不带 topicId, trackId={}", trackId);
+        }
+        IngestTrack t = new IngestTrack();
+        t.setId(trackId);
+        t.setTopicId(topicId == null ? "" : topicId);
+        t.setFilename(filename == null ? "" : filename);
+        t.setStage("init");
+        t.setProgress(0);
+        t.setNote("");
+        t.setEvents("[]");
+        Instant now = Instant.now();
+        t.setCreatedAt(now);
+        t.setUpdatedAt(now);
+        // MyBatis-Plus insert = INSERT INTO ingest_track ...
+        mapper.insert(t);
+        log.debug("[IngestTracker] init trackId={} topicId={} filename={}", trackId, topicId, filename);
     }
 
     /**
-     * 推进一步；同时写一条时间线事件。
-     * @param note 给人看的描述（"调用 LLM 判断 sub_topic" 这种）
+     * 推进 stage / progress / note，并追加 event 到 events 数组。
+     *
+     * 行为：
+     *   - SELECT 旧行
+     *   - 反序列化 events JSON
+     *   - 追加新 event
+     *   - UPDATE stage/progress/note/events/updated_at
+     *
+     * 注意：有并发写风险（同 trackId 被两个线程同时 stage）。
+     * 实际上 runAsync 是单生产者，stage() 永远只有一个调用方，安全。
      */
     public void stage(String trackId, String stage, int progress, String note) {
-        Map<String, Object> snap = store.get(trackId);
-        if (snap == null) return;
-        snap.put("stage", stage);
-        snap.put("progress", progress);
-        @SuppressWarnings("unchecked")
-        List<Map<String, String>> evs = (List<Map<String, String>>) snap.get("events");
-        Map<String, String> ev = new LinkedHashMap<>();
-        ev.put("at", String.valueOf(System.currentTimeMillis()));
-        ev.put("stage", stage);
-        ev.put("progress", String.valueOf(progress));
-        if (note != null) ev.put("note", note);
-        evs.add(ev);
-        log.info("[IngestTracker] {} stage={} progress={} note={}", trackId, stage, progress, note);
+        // 1) SELECT
+        IngestTrack t = mapper.selectById(trackId);
+        if (t == null) {
+            log.warn("[IngestTracker] stage 找不到 trackId={}", trackId);
+            return;
+        }
+        // 2) 反序列化 events
+        List<Map<String, Object>> events = readEvents(t.getEvents());
+        // 3) 追加新 event
+        Map<String, Object> evt = new LinkedHashMap<>();
+        evt.put("at", System.currentTimeMillis());
+        evt.put("stage", stage);
+        evt.put("progress", progress);
+        evt.put("note", note == null ? "" : note);
+        events.add(evt);
+        // 4) UPDATE
+        t.setStage(stage);
+        t.setProgress(progress);
+        t.setNote(note == null ? "" : note);
+        t.setEvents(writeEvents(events));
+        t.setUpdatedAt(Instant.now());
+        mapper.updateById(t);
     }
 
-    /** 标记整条失败。 */
+    /**
+     * 标记失败（stage='failed'）。
+     */
     public void fail(String trackId, String note) {
-        Map<String, Object> snap = store.get(trackId);
-        if (snap == null) return;
-        snap.put("stage", "failed");
-        @SuppressWarnings("unchecked")
-        List<Map<String, String>> evs = (List<Map<String, String>>) snap.get("events");
-        Map<String, String> ev = new LinkedHashMap<>();
-        ev.put("at", String.valueOf(System.currentTimeMillis()));
-        ev.put("stage", "failed");
-        ev.put("note", note);
-        evs.add(ev);
-        log.warn("[IngestTracker] failed trackId={} note={}", trackId, note);
+        stage(trackId, "failed", 0, note);
     }
 
-    /** GET /api/ingest/{id} 用它读快照。 */
+    /**
+     * 取快照。找不到返 null。
+     *
+     * 返 Map 给前端；结构与之前内存版 100% 兼容（前端代码不用改）。
+     */
     public Map<String, Object> get(String trackId) {
-        return store.get(trackId);
+        IngestTrack t = mapper.selectById(trackId);
+        if (t == null) return null;
+        // 拼成 LinkedHashMap 保持顺序
+        Map<String, Object> snap = new LinkedHashMap<>();
+        snap.put("trackId", t.getId());
+        snap.put("topicId", t.getTopicId());
+        snap.put("filename", t.getFilename());
+        snap.put("stage", t.getStage());
+        snap.put("progress", t.getProgress());
+        snap.put("note", t.getNote());
+        // events 反序列化回 List<Map> 给前端
+        snap.put("events", readEvents(t.getEvents()));
+        return snap;
+    }
+
+    /**
+     * 按 topicId 拉最近 N 条（TopicView 上传 tab 用）。
+     */
+    public List<IngestTrack> listByTopic(String topicId, int limit) {
+        QueryWrapper<IngestTrack> qw = new QueryWrapper<>();
+        qw.eq("topic_id", topicId);
+        qw.orderByDesc("updated_at");
+        qw.last("LIMIT " + Math.max(1, Math.min(limit, 100)));
+        return mapper.selectList(qw);
+    }
+
+    // =================== private helpers ===================
+
+    /**
+     * JSON 字符串 → List<Map>。失败返空 list。
+     */
+    private List<Map<String, Object>> readEvents(String json) {
+        if (json == null || json.isBlank()) return new ArrayList<>();
+        try {
+            // TypeReference 解决泛型擦除问题
+            return OM.readValue(json, new TypeReference<List<Map<String, Object>>>() {});
+        } catch (Exception e) {
+            log.warn("[IngestTracker] events 反序列化失败: {}", e.getMessage());
+            return new ArrayList<>();
+        }
+    }
+
+    /**
+     * List<Map> → JSON 字符串。失败返 "[]"。
+     */
+    private String writeEvents(List<Map<String, Object>> events) {
+        try {
+            return OM.writeValueAsString(events);
+        } catch (Exception e) {
+            log.warn("[IngestTracker] events 序列化失败: {}", e.getMessage());
+            return "[]";
+        }
     }
 }

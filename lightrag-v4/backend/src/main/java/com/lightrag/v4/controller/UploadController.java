@@ -2,53 +2,51 @@ package com.lightrag.v4.controller;
 
 /*
  * ============================================================================
- * UploadController —— "/api/upload" + "/api/ingest/{trackId}"
+ * UploadController —— "/api/upload" + "/api/ingest/{trackId}" + "/api/files/{topicId}"
  * ============================================================================
  *
- * 这一对端点负责 V4 的"文件摄取管道"。
+ * 一句话：用户上传文件 → 后端存盘 + 写 topic_file 映射 + 启动异步抽取。
  *
- * 业务：
- *   1) 前端用 multipart/form-data 上传文件
- *   2) 后端立刻返 trackId（不阻塞上传）
- *   3) 后台跑"分类 → 推 LightRAG → 轮询进度"
- *   4) 前端用 trackId 不断轮询 /api/ingest/{trackId} 拿到 stage / progress
- *
- * ----------------------------------------------------------------------------
- * 几个关键概念
- * ----------------------------------------------------------------------------
- *
- * (1) multipart/form-data
- *     HTTP 上传文件的编码方式。Postman / el-upload 都用它。
- *     Spring 用 @RequestParam("files") MultipartFile 接收。
- *
- * (2) @Async
- *     把"文件处理"放到后台线程池跑。HTTP 立刻返 trackId，不阻塞用户。
- *     关键：在 @EnableAsync 启动类开关打开的情况下才能用（V4LightragApplication 有加）。
- *
- * (3) IngestTracker
- *     内存里一个 ConcurrentHashMap<String, Map>（进程内的）。
- *     用 trackId 查 stage / progress。
- *     注意：H2 重启会丢；这是 V4 的简化（生产场景可以换成 PG / Redis）。
+ * 单 LightRAG 方案下的关键改动：
+ *   - 不再为每个 sub_topic 起容器 → 文件落到 FileStorageService（V4 本地）
+ *   - 启动 IngestService.runAsync() 异步调单 LightRAG 抽取
+ *   - topic_file 记录每个文件的"主题归属"
  *
  * ============================================================================
  */
 
+// IngestService —— 上传流水线
 import com.lightrag.v4.service.ingest.IngestService;
+// IngestTracker —— 内存进度账本
 import com.lightrag.v4.service.ingest.IngestTracker;
+// FileStorageService —— V4 后端对象存储（文件落盘 + topic_file 映射）
+import com.lightrag.v4.storage.FileStorageService;
+// TopicFile —— 文件实体
+import com.lightrag.v4.domain.TopicFile;
+// TopicFileMapper —— DAO
+import com.lightrag.v4.repository.mapper.TopicFileMapper;
+// LightRagOccupancyService —— LightRAG 占用时拒绝上传
+import com.lightrag.v4.client.LightRagOccupancyService;
+
+// Logger —— SLF4J
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+// ResponseEntity
 import org.springframework.http.ResponseEntity;
+// web.bind.annotation
 import org.springframework.web.bind.annotation.*;
+// MultipartFile
 import org.springframework.web.multipart.MultipartFile;
 
+// ArrayList
 import java.util.ArrayList;
+// LinkedHashMap
 import java.util.LinkedHashMap;
+// List
 import java.util.List;
+// Map
 import java.util.Map;
 
-/**
- * 文件上传 + 进度轮询入口。
- */
 @RestController
 public class UploadController {
 
@@ -56,21 +54,31 @@ public class UploadController {
 
     private final IngestService ingestService;
     private final IngestTracker tracker;
+    private final FileStorageService fileStorageService;
+    private final TopicFileMapper topicFileMapper;
+    private final LightRagOccupancyService occupancy;
 
-    public UploadController(IngestService ingestService, IngestTracker tracker) {
+    public UploadController(IngestService ingestService,
+                            IngestTracker tracker,
+                            FileStorageService fileStorageService,
+                            TopicFileMapper topicFileMapper,
+                            LightRagOccupancyService occupancy) {
         this.ingestService = ingestService;
         this.tracker = tracker;
+        this.fileStorageService = fileStorageService;
+        this.topicFileMapper = topicFileMapper;
+        this.occupancy = occupancy;
     }
 
     /**
      * POST /api/upload?topicId=xxx
      *
-     * Multipart 上传。前端用 Element Plus 的 el-upload 自动会发。
-     * 后端立刻返 trackIds[]，处理在 @Async runAsync() 跑。
+     * 接收 multipart 文件，落盘 + 写 topic_file + 启动 @Async 抽取。
      */
     @PostMapping(value = "/api/upload")
     public ResponseEntity<Map<String, Object>> upload(
             @RequestParam String topicId,
+            @RequestParam(value = "subTopicId", required = false) String subTopicId,
             @RequestParam(value = "files", required = false) List<MultipartFile> files) {
         Map<String, Object> resp = new LinkedHashMap<>();
         if (files == null || files.isEmpty()) {
@@ -78,46 +86,63 @@ public class UploadController {
             resp.put("error", "files 不能为空");
             return ResponseEntity.badRequest().body(resp);
         }
+
+        // ===== 检查 LightRAG 是否被占用（创建主题 / 重启 prompt）=====
+        // 占用时禁止新增（避免 LightRAG 半重启状态时上传 → 抽取失败）
+        if (occupancy.isBusy()) {
+            resp.put("ok", false);
+            resp.put("error", "LightRAG 正在被其它操作占用（创建主题 / 重启 prompt），请稍后再试");
+            resp.put("current", occupancy.currentBusy());
+            return ResponseEntity.status(503).body(resp);
+        }
+
+        // subTopicId 兜底：传 "" 当 null 处理
+        String subId = (subTopicId == null || subTopicId.isBlank()) ? null : subTopicId;
+
         List<String> trackIds = new ArrayList<>();
-        for (MultipartFile mf : files) {
-            if (mf.isEmpty()) continue;
-            // 每个文件独立一个 trackId，方便前端分开显示进度
-            String trk = tracker.newTrackId();
-            tracker.init(trk, mf.getOriginalFilename(), null);
-            trackIds.add(trk);
+        int count = 0;
+        for (MultipartFile f : files) {
+            if (f.isEmpty()) continue;
             try {
-                byte[] content = mf.getBytes();
-                // 关键：扔到 @Async 线程池跑
-                ingestService.runAsync(trk, topicId, mf.getOriginalFilename(), content);
+                byte[] content = f.getBytes();
+                // 1) 后端存文件 + 写 topic_file（含 subTopicId 归属）
+                TopicFile tf = fileStorageService.store(topicId, subId, f.getOriginalFilename(), content);
+                // 2) 给每个文件一个 trackId，让前端能轮询
+                String trackId = "trk_" + java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+                tracker.init(trackId, topicId, tf.getFilename());
+                // 3) 启动后台抽取任务（@Async）
+                ingestService.runAsync(trackId, tf);
+                trackIds.add(trackId);
+                count++;
             } catch (Exception e) {
-                log.error("[UploadController] 读文件失败", e);
-                tracker.fail(trk, "read file failed: " + e.getMessage());
+                log.error("[UploadController] 处理文件 {} 失败", f.getOriginalFilename(), e);
             }
         }
-        resp.put("ok", true);
+        resp.put("ok", count > 0);
         resp.put("trackIds", trackIds);
-        resp.put("count", trackIds.size());
+        resp.put("count", count);
         return ResponseEntity.ok(resp);
     }
 
     /**
-     * GET /api/ingest/{trackId} —— 轮询单个文件的摄取进度。
-     *
-     * 业务形态：
-     *   { ok, trackId, filename, stage: "uploading|classifying|uploading_to_lightrag|done|failed",
-     *     progress: 0-100, events: [{at, stage, note}, ...] }
-     *
-     * stage 命名见 IngestTracker.init() 注释。
+     * GET /api/ingest/{trackId} —— 轮询单文件抽取进度。
      */
     @GetMapping("/api/ingest/{trackId}")
-    public ResponseEntity<Map<String, Object>> ingestStatus(@PathVariable String trackId) {
-        Map<String, Object> snap = tracker.get(trackId);
-        if (snap == null) {
-            return ResponseEntity.status(404).body(Map.of("ok", false, "error", "trackId 不存在"));
-        }
+    public Map<String, Object> status(@PathVariable String trackId) {
+        return tracker.get(trackId);
+    }
+
+    /**
+     * GET /api/files/{topicId} —— 列某主题的所有文件（TopicView 上传 tab 用）。
+     */
+    @GetMapping("/api/files/{topicId}")
+    public Map<String, Object> listFiles(@PathVariable String topicId) {
+        List<TopicFile> files = topicFileMapper.selectByTopicId(topicId);
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("ok", true);
-        resp.putAll(snap);
-        return ResponseEntity.ok(resp);
+        resp.put("topicId", topicId);
+        resp.put("files", files);
+        resp.put("count", files == null ? 0 : files.size());
+        return resp;
     }
 }
