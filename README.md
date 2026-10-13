@@ -31,7 +31,7 @@
 | **文件自动归类 + 摄取** | 上传文件 → LLM 判断属哪个子主题 → 推到对应 LightRAG 容器；进度用 `/api/ingest/{trackId}` 轮询 |
 | **多模式查询** | `pure-llm` / `rag`（LightRAG `/query/stream` 透传）/ `hybrid`（默认 rag） |
 | **SSE 流式回答** | `POST /api/chat/stream` 返回 `text/event-stream`，前端 NDJSON 解码 |
-| **持久化** | Topic / SubTopic 写 H2（v1.1 切 MySQL），KV/DocStatus 走 PostgreSQL，向量走 Qdrant，图谱走 Neo4j |
+| **持久化** | 业务表（Topic / SubTopic / TopicFile / Conversation 等）写 MySQL（prod profile；dev 调试用 H2 内存），KV/DocStatus 走 PostgreSQL，向量走 Qdrant，图谱走 Neo4j |
 | **图谱可视化** | Neo4j 5.x Bolt 协议直连，按 workspace label 采样实体 |
 | **缓存层** | Redis（查询结果缓存 + workspace 配置缓存） |
 
@@ -256,7 +256,7 @@ V4 没有"master 容器"。所有查询结果 = 多个 sub_topic 容器的 union
 
 ### MyBatis-Plus 持久化 Topic / SubTopic
 
-业务表（Topic / SubTopic）走 MyBatis-Plus + H2（内存模式，v1.0；切 MySQL 在 v1.1）。
+业务表（Topic / SubTopic 等）走 MyBatis-Plus + MySQL（prod profile，Flyway 管 schema；dev 调试才用 H2 内存）。
 LightRAG 自己的 KV / DocStatus 走 PostgreSQL 容器。
 Neo4j 图谱走专用 Neo4j 容器。
 向量走 Qdrant 容器。
@@ -271,7 +271,7 @@ Neo4j 图谱走专用 Neo4j 容器。
 |---|---|---|---|
 | 主题模型 | 7 个固定 workspace | 1 master + 6 固定 | **N 个动态 sub_topic** |
 | 后端框架 | FastAPI Python | FastAPI Python | **Spring Boot 3 + Java 23** |
-| 持久化 | Postgres + Neo4j | Postgres + Neo4j | **MyBatis-Plus + H2 + Neo4j + PG + Qdrant + Redis** |
+| 持久化 | Postgres + Neo4j | Postgres + Neo4j | **MyBatis-Plus + MySQL + Neo4j + PG + Qdrant + Redis** |
 | 前端 | Vue 3 SPA | Vue 3 SPA | **Vue 3 + Element Plus + Vite** |
 | 编排 | docker compose | docker compose | **docker compose 中间件 + docker-java 动态 LightRAG** |
 | LLM | Python `openai` SDK | Python `openai` SDK | **langchain4j 0.36 Java SDK** |
@@ -342,8 +342,7 @@ lightrag-deploy/
 ## FAQ
 
 ### Q1. 重启 V4 后 Topic 数据丢了？
-**A**：H2 是内存模式（`jdbc:h2:mem:lightrag_v4`）。重启清空。要持久化，改
-`application.yml` 用 `jdbc:h2:file:./data/lightrag_v4`（文件模式），或换 MySQL。
+**A**：先确认跑的是哪个 profile。**生产部署（docker compose）走 prod profile = MySQL**（`v4-mysql:33307`），数据持久，重启不丢。只有 `gradle bootRun` 直跑（默认 dev profile）才用 H2 内存（`jdbc:h2:mem:lightrag_v4`），重启清空——那是本地调试设计。若 dev 下也想保留数据，改 `application.yml` 用 `jdbc:h2:file:./data/lightrag_v4`（文件模式）。
 
 ### Q2. 提示 "docker.sock 无法连接"？
 **A**：Windows Docker Desktop 默认走 `npipe:////./pipe/docker_engine`。
@@ -374,7 +373,7 @@ docker run -d --name v4-es -p 9210:9200 -e discovery.type=single-node \
 **A**：当前是开发框架，缺口：
 - 鉴权 / 用户体系（v1.1 接入）
 - 多租户隔离（topic → user_id FK）
-- H2 换 MySQL
+- ~~H2 换 MySQL~~（已完成：prod profile 走 MySQL + Flyway）
 - LightRAG 容器 storage 切到 V4 PG/Qdrant（环境变量确认）
 - ES 容器（关键词搜索）
 - 真实部署：`docker compose up -d` 拉后端镜像（bootJar 产物），nginx 在前面。

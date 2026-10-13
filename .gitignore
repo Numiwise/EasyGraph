@@ -32,13 +32,13 @@ components.d.ts
 auto-imports.d.ts
 
 # ---- Spring Boot / Gradle (V4) ----
-lightrag-v4/backend/build/
-lightrag-v4/backend/.gradle/
-lightrag-v4/backend/gradle-8.10.2/
-lightrag-v4/backend/*.jar
-lightrag-v4/backend/out/
-lightrag-v4/frontend/node_modules/
-lightrag-v4/frontend/dist/
+easygraph/backend/build/
+easygraph/backend/.gradle/
+easygraph/backend/gradle-8.10.2/
+easygraph/backend/*.jar
+easygraph/backend/out/
+easygraph/frontend/node_modules/
+easygraph/frontend/dist/
 
 # ---- 备份与重构临时文件（不入 git） ----
 _refactor_bak/
@@ -66,5 +66,5 @@ desktop.ini
 backend-bootrun.log
 
 # ---- 嵌套第三方源码（独立 git 仓库，由各自 .git 管理，不入本仓库） ----
-lightrag-v4/v4-lightrag/lightrag/
-lightrag-v4/v4-minio/minio-master/
+easygraph/lightrag/lightrag/
+easygraph/minio/minio-master/
