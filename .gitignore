@@ -57,3 +57,10 @@ desktop.ini
 # data/inputs/*/__parsed__/         # 已解析 markdown
 # data/rag_storage/                 # LightRAG 工作目录
 # data/lightrag-volumes/            # Docker 卷挂载根
+
+# ---- 后端运行日志（Spring Boot 跑出来的本地日志，不入仓库） ----
+backend-bootrun.log
+
+# ---- 嵌套第三方源码（独立 git 仓库，由各自 .git 管理，不入本仓库） ----
+lightrag-v4/v4-lightrag/lightrag/
+lightrag-v4/v4-minio/minio-master/

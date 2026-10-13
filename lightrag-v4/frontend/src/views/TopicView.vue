@@ -118,11 +118,15 @@ const heroStats = computed(() => [
   { value: subCards.value.length,            label: '子图', key: 'subs' },
   { value: stats.value?.totalDocs || 0,      label: '文档', key: 'docs' }
 ]);
-/* Hero 快速开始步骤 */
+/*
+ * Hero 快速开始步骤 —— 用户最新要求"主题页缺了第四步问 AI"
+ * 之前是 3 步（选择子图/问 AI/查看引用），现在 4 步
+ */
 const heroSteps = [
-  { text: '选择子图', note: '浏览本专题实体' },
-  { text: '问 AI', note: '输入问题，AI 基于图谱回答' },
-  { text: '查看引用', note: '点开即可溯源' }
+  { text: '上传文档', note: 'AI 自动归到合适的子主题' },
+  { text: '看图谱', note: '点击子图卡进入图谱视图' },
+  { text: '问 AI', note: '基于图谱回答 · 引用可点开' },
+  { text: '查看引用', note: '点开溯源到原文' }
 ];
 /* 子图区 DOM 引用（"子图"数字块点击时滚动聚焦到这里） */
 const subGridRef = ref(null);
@@ -264,8 +268,22 @@ function goInsightsTab(tab, subId) {
   if (subId) params.set('subTopicId', subId);
   openTab('/topic/' + encodeURIComponent(topicId.value) + '/insights?' + params.toString());
 }
+/*
+ * goUpload —— 用户最新要求：
+ *   "主题页点击下方上传文档按钮，跳转不对，不应该跳到主题页，
+ *    而是跳到文档管理页，并弹出上传文档框，且主题写好从哪过主题跳过来的"
+ *   + "如果从文档管理页点击上传文档，里面的主题，子主题应该默认写上当前筛选情况"
+ *
+ *   实现：跳到 /doc?topicId=xxx&upload=1&subTopicId=yyy
+ *     - topicId/subTopicId 让 DocView 预选主题 + 子主题
+ *     - upload=1 让 DocView 自动打开上传弹窗
+ */
 function goUpload() {
-    openTab('/topic/' + encodeURIComponent(topicId.value) + '?tab=upload');
+    const params = new URLSearchParams();
+    params.set('topicId', topicId.value || '');
+    // 当前总图卡对应"全部子主题"——不传 subTopicId，由 DocView 决定
+    params.set('upload', '1');
+    openTab('/doc?' + params.toString());
 }
 function goNew() {
     openTab('/topic/new');
@@ -327,6 +345,19 @@ onMounted(() => {
         radial-gradient(840px 560px at 0% 102%, #dccdf0 0%, rgba(220, 205, 240, 0) 60%),
         linear-gradient(135deg, #e6edf7 0%, #e4e2f3 48%, #ece5f0 100%);
 }
+
+/*
+ * "专题子图"小标题：用户最新要求"标题字太小，两倍"
+ * 16 → 28，渐变竖条 + 副标字体同步调大
+ */
+.sub-title {
+    display: flex; align-items: baseline; gap: 12px;
+    font-size: 28px; font-weight: 800;
+    color: #0f1a2a;
+    letter-spacing: .5px; padding-left: 8px; margin-top: 6px;
+    line-height: 1.4;
+}
+.sub-title span { font-size: 16px; font-weight: 500; color: #6b7a8f; }
 .topic-page .loading {
     padding: 80px 20px;
     text-align: center;
@@ -343,17 +374,10 @@ onMounted(() => {
     gap: 14px;
 }
 
-/* "专题子图"小标题：左侧渐变竖条 + 标题 + 灰色副标 */
-.sub-title {
-    display: flex; align-items: baseline; gap: 10px;
-    font-size: 14px; font-weight: 800;
-    color: #0f1a2a;
-    letter-spacing: .5px; padding-left: 6px; margin-top: 4px;
-}
-.sub-title span { font-size: 12px; font-weight: 500; color: #6b7a8f; }
+/* "专题子图"小标题：详细定义见前文（首页顶部），这里保留 ::before 渐变竖条 */
 .sub-title::before {
     content: ''; display: inline-block;
-    width: 4px; height: 14px; border-radius: 2px;
+    width: 6px; height: 28px; border-radius: 3px;
     background: linear-gradient(180deg, #1f6feb, #9333ea);
     align-self: center;
 }

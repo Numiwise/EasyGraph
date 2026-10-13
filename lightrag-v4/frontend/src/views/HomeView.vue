@@ -108,10 +108,15 @@ const heroStats = computed(() => [
   { value: displayFiles.value,  label: '文档', key: 'files' },
   { value: displayConvs.value,  label: '会话', key: 'convs' }
 ]);
+/*
+ * 首页快速开始步骤 —— 用户最新要求"看图谱，问 AI 拆成两步"
+ * 之前是 3 步合并"看图谱+问 AI"，现在 4 步细分
+ */
 const heroSteps = [
   { text: '创建主题', note: '描述你想做的知识图谱方向' },
   { text: '上传文档', note: '子主题会自动归属' },
-  { text: '点击主题卡片', note: '看图谱、问 AI' }
+  { text: '看图谱', note: '点击主题卡进入图谱视图' },
+  { text: '问 AI', note: '基于图谱回答 · 引用可点开溯源' }
 ];
 
 /* ============================================================
@@ -290,17 +295,24 @@ onMounted(loadAll);
   gap: 14px;
 }
 
-/* "主题卡片"小标题：左侧渐变竖条 + 标题 + 灰色副标 */
+/*
+ * "主题卡片"小标题 —— 用户最新要求"标题字太小，两倍"：14 → 28
+ * 副标描述也调大：12 → 16
+ * 渐变竖条高度同步：14 → 28
+ */
 .sub-title {
-  display: flex; align-items: baseline; gap: 10px;
-  font-size: 14px; font-weight: 800;
+  display: flex; align-items: baseline; gap: 12px;
+  font-size: 28px; font-weight: 800;
   color: #0f1a2a;
-  letter-spacing: .5px; padding-left: 6px; margin-top: 4px;
+  letter-spacing: .5px; padding-left: 8px; margin-top: 6px;
+  line-height: 1.4;
 }
-.sub-title span { font-size: 12px; font-weight: 500; color: #6b7a8f; }
+.sub-title span {
+  font-size: 16px; font-weight: 500; color: #6b7a8f;
+}
 .sub-title::before {
   content: ''; display: inline-block;
-  width: 4px; height: 14px; border-radius: 2px;
+  width: 6px; height: 28px; border-radius: 3px;
   background: linear-gradient(180deg, #1f6feb, #9333ea);
   align-self: center;
 }

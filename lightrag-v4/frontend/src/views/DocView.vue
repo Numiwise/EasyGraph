@@ -118,7 +118,16 @@
           <template v-else><span class="na-tag">—</span></template>
         </div>
         <div class="c-cnt num">{{ d.chunksCount || 0 }}</div>
-        <div class="c-time">{{ fmtTime(d.updatedAt) }}</div>
+        <!--
+          更新时间 —— 用户最新要求"概览按钮与更新时间值距离自适应，
+          根据值最后一个字符位置 + 与概览按钮拉开"
+          用 c-time-spacer 包裹：时间文字固定宽度（够放最长 "2026-10-12 18:50" 14 字）
+          + 右 padding 24px 让"概览"按钮距离最后一个字符固定 24px
+        -->
+        <div class="c-time">
+          <span class="c-time-text">{{ fmtTime(d.updatedAt) }}</span>
+          <span class="c-time-spacer"></span>
+        </div>
         <!-- 操作列：4 个按钮必须一行放下（用户要求"删除按钮不能挤到第二行"）；
              CSS 里给按钮减 padding + nowrap 保证单行 -->
         <div class="c-act" @click.stop>
@@ -253,6 +262,15 @@ const infoDocId = ref('');
 
 // 上传弹窗（用户要求："现在文档管理列表页，应该加个新增文档按钮"）
 const uploadOpen = ref(false);
+
+/*
+ * 监听路由 ?upload=1 → 自动打开上传弹窗
+ * 用户最新要求"从主题页跳转过来，要自动弹出上传文档框，且主题写好"
+ * 配合下面的 onMounted 处理：
+ *   - 解析 URL topicId / subTopicId
+ *   - 触发上传主题 → 字段同步 → 打开 uploadOpen
+ */
+const uploadOpenTriggered = ref(false);
 const uploadFile = ref(null);           // 待上传的文件对象（input/drag 后设置）
 const uploadTopic = ref('');             // 预选主题
 const uploadSubTopic = ref('');          // 预选子主题
@@ -443,12 +461,19 @@ function goPage(n) {
   loadList();
 }
 
-// 上传弹窗逻辑
+/*
+ * openUpload —— 打开上传弹窗
+ * 用户最新要求"如果从文档管理页点击上传文档，里面的主题，子主题应该默认写上当前筛选情况"
+ *   - 优先使用外部传参 uploadTopic / uploadSubTopic（从 URL 或父组件预设）
+ *   - 否则用筛选条上当前选的主题
+ *   - 同时拉子主题列表（保证下拉显示对应子主题）
+ */
 async function openUpload() {
   uploadOpen.value = true;
   uploadFile.value = null;
-  uploadTopic.value = filterTopic.value || '';
-  uploadSubTopic.value = '';
+  // 优先用预设（来自 URL 参数），其次用筛选条
+  uploadTopic.value = presetUploadTopic.value || filterTopic.value || '';
+  uploadSubTopic.value = presetUploadSubTopic.value || '';
   uploadSuggest.value = '';
   uploadHint.value = '';
   // 拉子主题列表
@@ -459,7 +484,14 @@ async function openUpload() {
       uploadSubs.value = (r && r.sub_topics) || [];
     } catch (_) {}
   }
+  // 一次性预设：用完即清，避免下次手动点上传还残留主题
+  presetUploadTopic.value = '';
+  presetUploadSubTopic.value = '';
 }
+
+// 从 URL 预填的上传主题/子主题（由 onMounted 解析）
+const presetUploadTopic = ref('');
+const presetUploadSubTopic = ref('');
 
 // 监听上传弹窗里的主题切换
 watch(uploadTopic, async (nv) => {
@@ -641,18 +673,72 @@ onMounted(async () => {
   await loadSubs();
   if (rq.subTopicId) filterSubTopic.value = String(rq.subTopicId);
   await loadList();
+
+  /*
+   * URL ?upload=1 → 自动打开上传弹窗 + 预填主题
+   * 用户最新要求"主题页点击下方上传文档按钮，跳转不对，不应该跳到主题页，
+   *   而是跳到文档管理页，并弹出上传文档框，且主题写好从哪过主题跳过来的"
+   *   + "如果从文档管理页点击上传文档，里面的主题，子主题应该默认写上当前筛选情况"
+   *
+   * 顺序：
+   *   1) 把 URL 上的 topicId/subTopicId 同步到 presetUploadX
+   *   2) 等 nextTick 让 uploadSubs 准备好（openUpload 内部拉子主题列表）
+   *   3) 调 openUpload 让弹窗打开 + 主题预填
+   */
+  if (rq.upload) {
+    presetUploadTopic.value = rq.topicId ? String(rq.topicId) : '';
+    presetUploadSubTopic.value = rq.subTopicId ? String(rq.subTopicId) : '';
+    // 用 setTimeout 把"打开弹窗"放到 onMounted 之后，避免 DOM 还没挂载
+    setTimeout(() => {
+      openUpload();
+    }, 100);
+  }
 });
 </script>
 
 <style scoped>
+/* ============================================================
+ * 页面根容器
+ * ============================================================ */
 .doc-page { padding: 14px 20px 22px; height: 100%; overflow: auto; box-sizing: border-box; font-size: 14px; }
+
+/*
+ * 顶部菜单条 —— 用户最新要求"行高太矮，稍微加高，且里面字体加大"
+ *  + "查看每个文档的所属、抽取进度、被哪些主题共享"这个字调大
+ *  - padding 12 → 18（行高加高）
+ *  - title 20 → 22（让标题更醒目）
+ *  - hint 14 → 16（用户要求"这个字调大"）
+ *  - 全局按钮 size=default 已经够高，下面单独控制 el-select / el-input 高度
+ */
 .docbar {
   display: flex; align-items: center; gap: 12px;
-  margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid #e5e7eb;
+  margin-bottom: 14px;
+  padding: 12px 18px;
+  background: rgba(255, 255, 255, .82);
+  border: 1px solid #c5d4e8;
+  border-radius: 12px;
+  backdrop-filter: blur(4px);
 }
-.docbar .title { font-size: 20px; font-weight: 800; color: #0f1a2a; }
-.docbar .hint { font-size: 14px; color: #475569; }
+.docbar .title {
+  /* 用户要求"文档管理"主题大字号缩放：20 → 22 */
+  font-size: 22px; font-weight: 800; color: #0f1a2a;
+}
+.docbar .hint {
+  /* 用户要求"查看每个文档..."字调大：14 → 16 */
+  font-size: 16px;
+  color: #475569;
+  font-weight: 500;
+}
 .docbar .spacer { flex: 1; }
+/* 用户要求"行高太矮"：强制 element 表单控件行高 +4 */
+.docbar :deep(.el-select__wrapper),
+.docbar :deep(.el-input__wrapper) {
+  min-height: 38px;
+  font-size: 15px;
+}
+.docbar :deep(.el-button) {
+  font-size: 15px;
+}
 .source-badge {
   font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 700;
   background: #f1f5f9; color: #64748b;
@@ -660,9 +746,29 @@ onMounted(async () => {
 .source-badge.src-elasticsearch { background: #dbeafe; color: #1d4ed8; }
 .source-badge.src-mysql { background: #f1f5f9; color: #475569; }
 
+/*
+ * 搜索 + 筛选条 —— 用户最新要求"上面菜单筛选框行高太矮，稍微加高，
+ *   且里面字体加大"
+ *   - padding 10x14 → 12x18 + background 玻璃感
+ *   - 全局 :deep() 让里面的 el-select / el-input 行高加大
+ */
 .filter-bar {
-  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
-  margin-bottom: 10px;
+  display: flex; gap: 10px; align-items: center; flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 10px 18px;
+  background: rgba(255, 255, 255, .82);
+  border: 1px solid #c5d4e8;
+  border-radius: 12px;
+  backdrop-filter: blur(4px);
+}
+.filter-bar :deep(.el-select__wrapper),
+.filter-bar :deep(.el-input__wrapper) {
+  min-height: 38px;
+  font-size: 15px;
+}
+.filter-bar :deep(.el-select__placeholder),
+.filter-bar :deep(.el-input__inner) {
+  font-size: 15px;
 }
 
 .empty {
@@ -723,19 +829,94 @@ onMounted(async () => {
 }
 /* 文档名左对齐（全表居中但文档名左对齐更易读） */
 .c-fn { text-align: left; }
-/* 更新时间：加宽后一行放下，不折行 */
-.c-time { white-space: nowrap; font-size: 13px; color: #34465c; }
-/* 操作列：强制单行 + 紧凑按钮间距（4 个 link 按钮一行放下） */
-.c-act { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; white-space: nowrap; }
+/* 更新时间：详细定义见后文 .c-time { display: flex; ... } 自适应距离布局 */
+/* 操作列：详细定义见后文 .c-act { padding-left: 18px ... }（与更新时间拉开距离） */
 .c-act :deep(.el-button) { padding: 0 6px; margin-left: 0; font-size: 12px; }
 .t-head {
   background: #f1f5f9; color: #475569; font-weight: 700; font-size: 13px;
 }
-.t-row { border-top: 1px solid #f1f5f9; font-size: 14px; cursor: pointer; }
-.t-row:hover { background: #f8fafc; }
+/*
+ * 用户要求"操作列名居中在四个按钮中间"：
+ *   操作列宽 220px / 4 个 link 按钮（无内边距文字宽度）+ gap 6px ≈ 180px，
+ *   居中显示"操作"列头即可让人眼看到它正好在按钮之间。
+ * 配合 .c-act justify-content: center 后，列头与列内按钮位置对齐。
+ */
+.c-act, .t-head .c-act { text-align: center; }
+/*
+ * 文档表格行 —— 行业优秀实践 hover "突出悬浮"效果
+ * 用户最新要求"就像有些 app 选省份时放到突出像靠近观众一样，你看行业实践如何做美观"
+ * 实现思路：
+ *   1. 整行背景从浅灰渐变到浅蓝（视觉上"被选中"）
+ *   2. 左侧 4px 蓝条 + 整行轻微上浮 1px（"靠近观众"感）
+ *   3. 文档名字体色变蓝 + 加粗 + 字微微放大（"被聚焦"）
+ *   4. 整体阴影变深（"悬浮"）
+ *   5. 顶层 z-index 提高（盖住相邻行）
+ * 之前是 .t-row:hover { background: #f8fafc; } 效果太弱（用户反馈）
+ */
+.t-row {
+  border-top: 1px solid #f1f5f9;
+  font-size: 14px;
+  cursor: pointer;
+  position: relative;
+  transition: background .18s ease, box-shadow .18s ease, transform .18s ease, font-weight .18s;
+  z-index: 1;
+}
+.t-row:hover {
+  /* 整行背景：浅蓝渐变（行业实践：被聚焦行色调变化） */
+  background: linear-gradient(95deg, #eff6ff 0%, #f0f9ff 70%, #ffffff 100%);
+  /* 左侧 4px 蓝条 */
+  box-shadow: inset 4px 0 0 0 #1f6feb, 0 6px 18px rgba(31, 111, 235, .18);
+  /* 整行轻微上浮 1px（"靠近观众"感） */
+  transform: translateY(-1px);
+  border-color: #c7d2fe;
+  /* 悬浮行 z-index 提高（盖住相邻行） */
+  z-index: 2;
+}
+/* 文档名 hover 强调：变蓝 + 加粗 + 字微微放大 */
+.t-row:hover .t-title,
+.t-row:hover .sub {
+  color: #1f6feb;
+  font-weight: 800;
+}
+.t-row:hover .filename {
+  color: #1f6feb;
+}
+/*
+ * "更新时间"和"概览"按钮距离自适应：
+ *   - 用户最新要求"根据值最后一个字符位置 + 与概览按钮拉开"
+ *   - c-time 内部 c-time-text 固定宽度（容下 14 字 "2026-10-12 18:50"）
+ *     + c-time-spacer 占满剩余空间（flex: 1）→ 时间文本右对齐、贴列右
+ *     时间后留 24px 间距 → c-act 第一个按钮"概览"距离时间最后字符 24px（自适应）
+ *   - c-act 内部按钮 gap = 6px
+ *   - 实现后无论时间文本多长，"概览"按钮位置始终距离最后一个字符 24px
+ */
+.c-time {
+  display: flex;
+  align-items: center;
+  gap: 0;
+}
+.c-time-text {
+  flex: 0 0 auto;
+  min-width: 124px;          /* 够放 "2026-10-12 18:50" 14 字 */
+  white-space: nowrap;
+  font-size: 13px;
+  color: #34465c;
+}
+.c-time-spacer {
+  flex: 1 1 auto;
+  min-width: 24px;
+}
+
+/* 操作列：4 个 link 按钮一行放下 */
+.c-act {
+  display: flex; flex-wrap: nowrap; align-items: center; gap: 6px;
+  white-space: nowrap;
+  /* 用户要求"操作列名居中在四个按钮中间" */
+  justify-content: center;
+}
 .filename { font-weight: 700; color: #0f1a2a; font-size: 14px; }
 /* 三个名称(文档/主题/子主题)统一字体颜色 + 统一字号 + 统一字重 —— 用户要求"一致" */
-.t-title, .sub { color: #0f1a2a; font-weight: 700; font-size: 14px; }
+.t-title, .sub { color: #0f1a2a; font-weight: 700; font-size: 14px; transition: color .15s; }
 /* 可跳转的主题/子主题按钮样式：hover 加蓝色 + 下划线(行业实践:链接带颜色,但默认是文档名同色) */
 .link { cursor: pointer; transition: color .15s, text-decoration .15s; }
 .link:hover { color: #1f6feb !important; text-decoration: underline; }

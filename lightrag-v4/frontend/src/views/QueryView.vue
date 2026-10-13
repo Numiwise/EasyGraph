@@ -1616,10 +1616,16 @@ onMounted(() => {
   _onUnload = () => { if (messages.value.length || entities.value.length) saveCurrentConv(); };
   window.addEventListener('beforeunload', _onUnload);
 
-  // 接收 ?expandHistory=1 自动展开左侧历史抽屉（首页"会话"统计按钮跳进来触发）
+  /*
+   * 接收 ?expandHistory=1 自动展开左侧历史抽屉
+   *   - 首页"会话"统计按钮跳进来触发
+   *   - 历史会话列表点"打开"也会带这个参数（用户最新要求"打开后左侧窗口显示历史会话列表"）
+   */
   try {
     const usp = new URLSearchParams(window.location.search || window.location.hash.split('?')[1] || '');
-    if (usp.get('expandHistory')) showHistory.value = true;
+    if (usp.get('expandHistory')) {
+      showHistory.value = true;
+    }
   } catch (_) {}
 });
 
@@ -1647,6 +1653,18 @@ watch(ws, (v, ov) => {
   conversations.value = loadConvList();
   restoreCurrent();
 });
+
+/*
+ * URL ?conversationId=xxx 处理（用户最新要求"打开历史会话后左侧会话列表显示"）
+ *   - 入口：如果 URL 带 conversationId，且匹配上 localStorage 的某条历史 → loadConv(id)
+ *   - 监听：URL 上 conversationId 变化（如手动跳历史页回来）也走同样流程
+ */
+watch(() => route.query.conversationId, (id) => {
+  if (!id) return;
+  // 等会话列表就绪（conversations 是 onMounted 期间 loadConvList 填充的）
+  // 直接用 loadConv 加载（若会话数据不在 localStorage 会自己报警）
+  loadConv(String(id));
+}, { immediate: true });
 </script>
 
 <style scoped>

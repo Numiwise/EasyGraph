@@ -1,14 +1,17 @@
 <!--
   DocDetailView.vue —— V4 文档详情页（新页签打开）
   ------------------------------------------------------------
-  路由：/doc/:id（:id = topic_file 主键）
+  路由：/doc/:id（:id = topic_file 主键）?tab=origin|chunks|entities|relations
   数据：GET /api/docs/{id}/detail
   用途（用户要求）：点文档管理中某行后新开页签进入，能看到
     - 文档元数据（主题 / 子主题 / 阶段 / 进度）
     - 该文档在克隆图中产生的 实体列表 / 关系列表
     - 该文档涵盖的 块 列表（chunk id）
     - 块的正文文本（用户要求"应该是块文本而不是块名称"）
-  设计：3 个并列 el-tabs（块 / 实体 / 关系），节省一屏、便于横向对比
+  设计：4 个并列页签（原文 / 块 / 实体 / 关系）
+    - 块 / 实体 / 关系 三页签都用 InsightListView 共享组件（用户要求"统一布局"）
+    - 默认每页 10 条，可选页大小（用户要求"10行默认，可选一页多少行"）
+  字号：用户要求"字体太小，调大" → 摘要卡、页签标题、内容均放大
 -->
 <template>
   <div class="dd-page">
@@ -49,25 +52,49 @@
 
     <template v-else>
 
-      <!-- 顶部摘要卡：文档/主题/子主题/抽取段落 —— 文档和抽取段落卡可点击切换页签 -->
+      <!--
+        顶部摘要卡：4 列（文档 / 主题 / 子主题 / 抽取段落）
+          - 文档卡 / 抽取段落卡 → 切页签 (origin / chunks)
+          - 主题 / 子主题 → 跳主题页 / 子图谱
+          - 全部可点击（用户要求"卡片能点击跳转"）
+        用户最新要求：
+          - "卡片太高，高度收窄一点，原来的 2/3 就够了"
+          - "宽度应该一样，四等分屏幕宽度自适应"
+          - "鼠标悬停是卡片转深色"
+        实现：padding 14x16 → 10x12（约 2/3），grid-template-columns repeat(4, 1fr) 四等分
+      -->
       <div class="dd-summary">
         <div class="s-cell clickable" title="点击查看原文" @click="activeTab = 'origin'">
           <div class="s-lbl">文档</div>
           <div class="s-val">{{ data.file.filename }}</div>
           <div class="s-sub">{{ fmtTime(data.file.updatedAt) }}</div>
         </div>
-        <div class="s-cell" style="cursor: pointer" title="进入该主题图谱" @click="goTopic">
+        <div class="s-cell clickable" title="进入该主题图谱" @click="goTopic">
           <div class="s-lbl">主题</div>
           <div class="s-val"><span class="link">{{ data.topic && data.topic.title || data.file.topicId }}</span></div>
           <div class="s-sub">{{ data.topic && data.topic.description || '（无描述）' }}</div>
         </div>
-        <div class="s-cell" :style="{ cursor: data.subTopicName ? 'pointer' : 'default' }" :title="data.subTopicName ? '进入该子图图谱' : ''" @click="data.subTopicName && goSubGraph()">
+        <!--
+          子主题摘要卡 —— 用户最新要求：
+            - 描述文字"不要写点击进入子图图谱，写主题页里面子图的描述文字"
+            - 字号"文件、主题、子主题、抽取段落这些字太小，调大"
+          显示子主题描述（来自后端 /api/docs/{id}/info 的 subTopicDescription），
+          没有描述时显示"该子主题未提供描述"。
+        -->
+        <div class="s-cell clickable" :title="data.subTopicName ? '进入该子图图谱' : ''" @click="data.subTopicName && goSubGraph()">
           <div class="s-lbl">子主题</div>
           <div class="s-val">
             <span v-if="data.subTopicName" class="link">{{ data.subTopicName }}</span>
             <span v-else class="dim">未细分（主题总图）</span>
           </div>
-          <div class="s-sub">{{ data.subTopicName ? '点击进入子图图谱' : '并集（所有子图）' }}</div>
+          <!--
+            显示子主题的描述（不是"点击进入..."的操作提示）：
+              优先用 data.subTopicDescription（来自 /api/docs/{id}/info）
+              兜底：显示"该子主题暂未提供描述"
+          -->
+          <div class="s-sub">
+            {{ data.subTopicDescription || (data.subTopicName ? '该子主题暂未提供描述' : '并集（所有子图）') }}
+          </div>
         </div>
         <div class="s-cell clickable" title="点击查看抽取段落" @click="activeTab = 'chunks'">
           <div class="s-lbl">抽取段落</div>
@@ -76,7 +103,12 @@
         </div>
       </div>
 
-      <!-- 四个页签：原文 / 块 / 实体 / 关系 -->
+      <!--
+        四个页签：原文 / 块 / 实体 / 关系
+          - 块 / 实体 / 关系 三页签都用 InsightListView 共享组件
+            （用户最新："块、实体、关系都设置为10行默认，可选一页多少行"）
+        字号：用户要求"页签字体太小，调大"
+      -->
       <div class="dd-tabs">
         <div
           v-for="t in tabs"
@@ -88,25 +120,46 @@
       </div>
 
       <div class="dd-body">
-        <!-- 原文页签：Markdown 渲染（用户要求"用 Markdown 格式显示原文"） -->
+        <!--
+          原文页签：Markdown 渲染（用户要求"用 Markdown 格式显示原文"）
+          这是用户要求"图谱点击实体/关系右侧弹窗下面查看原文按钮"应该跳到的页签
+        -->
         <div v-if="activeTab === 'origin'" class="origin-view">
           <div v-if="!data.rawContent" class="empty-mini">暂无原文内容</div>
           <div v-else class="origin-md" v-html="renderedOrigin"></div>
         </div>
 
-        <!-- 块（点击卡片非按钮区域弹出块详情弹窗，与主题洞察一致） -->
-        <div v-else-if="activeTab === 'chunks'" @click.capture="onChunkClick">
-          <ChunkList :items="data.chunkItems" layout="matrix" empty-text="该文档没有块" />
+        <!--
+          块列表：复用 InsightListView 共享组件（默认10行/页，可选页大小）
+            - 用户要求"块/实体/关系三页签布局应该复用"
+            - 用户要求"默认10行，可选一页多少行"
+          @item-click 透传点击事件（块卡片非按钮 → 弹块详情）
+        -->
+        <div v-else-if="activeTab === 'chunks'">
+          <InsightListView
+              :items="data.chunkItems"
+              :list-comp="ChunkList"
+              layout="matrix"
+              empty-text="该文档没有块"
+              @item-click="onChunkClick" />
         </div>
 
-        <!-- 实体列表 -->
+        <!-- 实体列表：复用 InsightListView 共享组件（无点击事件，仅展示） -->
         <div v-else-if="activeTab === 'entities'">
-          <EntityList :items="data.entities" layout="matrix" empty-text="没有实体" />
+          <InsightListView
+              :items="data.entities"
+              :list-comp="EntityList"
+              layout="matrix"
+              empty-text="没有实体" />
         </div>
 
-        <!-- 关系列表 -->
+        <!-- 关系列表：复用 InsightListView 共享组件（无点击事件，仅展示） -->
         <div v-else-if="activeTab === 'relations'">
-          <RelationGrid :items="data.relations" layout="matrix" empty-text="没有关系" />
+          <InsightListView
+              :items="data.relations"
+              :list-comp="RelationGrid"
+              layout="matrix"
+              empty-text="没有关系" />
         </div>
       </div>
 
@@ -161,15 +214,18 @@
 // 从 vue 引入组合式 API
 import { ref, computed, onMounted, watch } from 'vue';
 // vue-router 4：路由 props（id 由路由 :id 注入）+ router 原地返回
-import { useRouter } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 // 跨视图共享组件：实体/关系/块列表（用户要求 DocDetailView + TopicInsightsView 统一布局）
 import ChunkList from '../components/ChunkList.vue';
 import EntityList from '../components/EntityList.vue';
 import RelationGrid from '../components/RelationGrid.vue';
+// 共享"矩阵+分页"容器（用户要求"块/实体/关系都10行默认，可选页大小"）
+import InsightListView from '../components/InsightListView.vue';
 // 轻量 Markdown 渲染器（前端自写，不依赖第三方库）
 import { renderMarkdown } from '../utils/markdown.js';
 
 const router = useRouter();
+const route = useRoute();
 
 // 路由 props 注入的 id（topic_file 主键）
 const props = defineProps({ id: { type: String, default: '' } });
@@ -178,8 +234,11 @@ const props = defineProps({ id: { type: String, default: '' } });
 const data = ref(null);
 // 加载态 / 错误态
 const loading = ref(true);
-// 当前激活的 tab
-const activeTab = ref('chunks');
+/*
+ * 当前激活的 tab —— 用户最新要求"点击进去详情应该默认打开原文卡片"
+ * 默认值从 'chunks' 改为 'origin'（原文页签）；URL 上的 ?tab= 参数仍然优先
+ */
+const activeTab = ref('origin');
 // 块详情弹窗状态（与主题洞察页一致）
 const chunkDlgOpen = ref(false);
 const chunkLoading = ref(false);
@@ -248,6 +307,21 @@ const tabs = computed(() => [
   { key: 'relations', label: '关系',   count: data.value?.relationCount|| (data.value?.relations || []).length }
 ]);
 
+/* ============================================================
+ * URL ?tab=xxx 解析（用户最新要求）
+ * ------------------------------------------------------------
+ *   用户要求"图谱右侧原文按钮应该跳到原文页签，而不是块页签"。
+ *   后端/前端通过 ?tab=origin 跳转进来时，直接置 activeTab = 'origin'，
+ *   用户看不到中间的"块"页签一闪而过。
+ *
+ *   允许值：origin / chunks / entities / relations（其它忽略）
+ * ============================================================ */
+function resolveTabFromUrl() {
+  const q = (route.query && route.query.tab) ? String(route.query.tab) : '';
+  const allow = ['origin', 'chunks', 'entities', 'relations'];
+  if (allow.includes(q)) activeTab.value = q;
+}
+
 // 原文 Markdown 渲染（用户要求"用 Markdown 格式显示原文"；用前端自带 renderMarkdown）
 const renderedOrigin = computed(() => {
   const raw = data.value && data.value.rawContent;
@@ -270,9 +344,12 @@ async function openChunkDetail(c) {
     chunkLoading.value = false;
   }
 }
-// 块卡片点击（capture 阶段拦截：点击展开按钮不触发，点击卡片其它位置弹出块详情）
+// 块卡片点击（捕获阶段拦截）
+//   InsightListView 把原生 DOM 事件透传出来 → @click="$emit('itemClick', $event)"
+//   这里：跳过"展开 / 收起"按钮（用户最新要求块卡自带展开按钮，点了不弹块详情）
+//   按卡片其它区域 → 弹块详情
 function onChunkClick(e) {
-  if (e.target.closest('button')) return;
+  if (e && e.target && e.target.closest && e.target.closest('button')) return;
   const card = e.target.closest('.cl-item');
   if (!card) return;
   const idx = Array.from(card.parentNode.children).indexOf(card);
@@ -390,8 +467,8 @@ async function loadDetail() {
 // 路由 id 变化（极少触发）也重拉
 watch(() => props.id, (v) => { if (v) loadDetail(); });
 
-// 进入页面立刻拉
-onMounted(() => { loadTopics(); loadDetail(); });
+// 进入页面立刻拉 + 解析 URL 上的 ?tab= 参数（用户最新要求"原文按钮跳原文页签"）
+onMounted(() => { resolveTabFromUrl(); loadTopics(); loadDetail(); });
 
 // 子主题下拉变化时刷新候选文档
 watch(() => filter.value.subTopicId, () => refreshDocSwitch());
@@ -452,41 +529,94 @@ watch(() => filter.value.subTopicId, () => refreshDocSwitch());
 .fmt-docx { background: #dcfce7; color: #15803d; }
 .fmt-txt  { background: #fef3c7; color: #b45309; }
 
-/* 顶部 4 列摘要：每格带彩色顶部光条（科技感） */
+/*
+ * 顶部 4 列摘要 —— 用户最新要求：
+ *   - "宽度应该一样，四等分屏幕宽度自适应"：grid-template-columns 改 repeat(4, 1fr)
+ *   - "卡片太高，高度收窄一点，原来的 2/3 就够了"：padding 14x16 → 10x12
+ *   - "鼠标悬停是卡片转深色"：hover 时背景加深 + 顶部光条变深
+ */
 .dd-summary {
-  display: grid; grid-template-columns: 1.4fr 1fr 1fr 0.9fr; gap: 10px;
+  display: grid;
+  /* 用户要求"四等分"：每格等宽 */
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
   margin-bottom: 14px;
 }
 .s-cell {
-  background: rgba(255, 255, 255, .88); border-radius: 12px; padding: 12px 14px;
-  border: 1px solid #c5d4e8; box-shadow: 0 4px 14px rgba(31, 45, 61, .08);
+  /* 用户要求"高度收窄到原来的 2/3"：14x16 → 10x12 */
+  background: rgba(255, 255, 255, .88);
+  border-radius: 12px;
+  padding: 10px 12px;
+  border: 1px solid #c5d4e8;
+  box-shadow: 0 4px 14px rgba(31, 45, 61, .08);
   backdrop-filter: blur(4px);
   position: relative; overflow: hidden;
-  transition: transform .15s, box-shadow .15s, border-color .15s;
+  transition: background .2s, transform .15s, box-shadow .15s, border-color .15s;
 }
-/* 可点击的摘要卡：hover 上浮 + 描边变蓝（与 TopicCard 同款交互） */
-.s-cell[style*="cursor: pointer"]:hover,
+/*
+ * 可点击的摘要卡：用户要求"鼠标悬停是卡片转深色"
+ *  → hover 时背景从白变深紫蓝色 + 顶部光条颜色加深
+ *  + 整卡上浮 1px（微动效更明显）
+ */
 .s-cell.clickable:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 20px rgba(31, 111, 235, .15);
-  border-color: #93b4e8;
+  background: linear-gradient(135deg, #1c2742 0%, #2c3e6b 100%);
+  border-color: #2c3e6b;
+  transform: translateY(-1px);
+  box-shadow: 0 8px 22px rgba(28, 39, 66, .30);
 }
-.s-cell.clickable { cursor: pointer; transition: transform .15s, box-shadow .15s, border-color .15s; }
+.s-cell.clickable:hover .s-lbl { color: #d6e0f3; }
+.s-cell.clickable:hover .s-val,
+.s-cell.clickable:hover .s-sub { color: #e8eefb; }
+.s-cell.clickable:hover .link { color: #7dd3fc !important; }
+.s-cell.clickable:hover .dim { color: #94a3b8; }
+.s-cell.clickable {
+  cursor: pointer;
+  transition: background .2s, transform .15s, box-shadow .15s, border-color .15s;
+}
 /* 每格顶部 3px 彩色渐变条（按列 index 上不同色） */
 .s-cell::before {
   content: ''; position: absolute; top: 0; left: 0; right: 0; height: 3px;
   background: linear-gradient(90deg, #6366f1, #8b5cf6);
+  transition: opacity .2s;
 }
+.s-cell.clickable:hover::before { opacity: 1.6; }
 .dd-summary .s-cell:nth-child(2)::before { background: linear-gradient(90deg, #3ecf6a, #4dd0c4); }
 .dd-summary .s-cell:nth-child(3)::before { background: linear-gradient(90deg, #ff9f43, #ffd257); }
 .dd-summary .s-cell:nth-child(4)::before { background: linear-gradient(90deg, #1f6feb, #7dd3fc); }
-.s-lbl { font-size: 13px; color: #64748b; font-weight: 700; margin-bottom: 4px; }
-.s-val { font-size: 16px; font-weight: 700; color: #1f2937; word-break: break-all; }
+
+/*
+ * 摘要卡字号 —— 用户最新要求"文件、主题、子主题、抽取段落这些字太小，调大"
+ *   - s-lbl：14 → 17
+ *   - s-val：17 → 20
+ *   - s-sub：13 → 14
+ */
+.s-lbl {
+  font-size: 17px;
+  color: #64748b;
+  font-weight: 800;
+  margin-bottom: 5px;
+  transition: color .2s;
+  letter-spacing: .3px;
+}
+.s-val {
+  font-size: 20px;
+  font-weight: 800;
+  color: #1f2937;
+  word-break: break-all;
+  line-height: 1.4;
+  transition: color .2s;
+}
 /* 可跳转的主题/子主题值（hover 蓝色下划线） */
 .link { cursor: pointer; transition: color .15s; }
-.link:hover { color: #1f6feb !important; text-decoration: underline; }
+.link:hover { color: #7dd3fc !important; text-decoration: underline; }
 .s-val .dim { color: #94a3b8; font-weight: 500; }
-.s-sub { font-size: 13px; color: #64748b; margin-top: 2px; }
+.s-sub {
+  font-size: 14px;
+  color: #64748b;
+  margin-top: 4px;
+  line-height: 1.6;
+  transition: color .2s;
+}
 
 /* tabs：玻璃底 + 渐变激活态 */
 .dd-tabs {
@@ -494,9 +624,10 @@ watch(() => filter.value.subTopicId, () => refreshDocSwitch());
   background: rgba(255, 255, 255, .78); border: 1px solid #c5d4e8; border-radius: 12px; padding: 6px;
   backdrop-filter: blur(4px);
 }
+/* 用户要求"页签标题字体调大"：13 → 15，padding 9px → 11px */
 .tab {
-  flex: 1; padding: 9px 12px; text-align: center;
-  border-radius: 8px; cursor: pointer; font-size: 13px; color: #475569; font-weight: 700;
+  flex: 1; padding: 11px 14px; text-align: center;
+  border-radius: 8px; cursor: pointer; font-size: 15px; color: #475569; font-weight: 700;
   transition: background 0.15s, color 0.15s, box-shadow 0.15s;
 }
 .tab:hover { background: #f1f5f9; }

@@ -13,7 +13,11 @@
 -->
 <template>
   <div class="ins-page">
-    <!-- 顶部工具栏 -->
+    <!--
+      顶部工具栏（用户要求"bar 调高 + 行高加 + 字大"）：
+        - padding 10→14, font-size 16→18, label 12→14
+        - 行间距收紧一些让"主题/范围/返回"更舒展
+    -->
     <div class="ins-bar">
       <el-button size="small" @click="goBack">‹ 返回</el-button>
       <span class="title">🔍 主题洞察</span>
@@ -34,7 +38,12 @@
       <el-button size="small" type="primary" @click="load">🔄 刷新</el-button>
     </div>
 
-    <!-- 四个统计块（可点 = 切 tab；数字来自后端 stats） -->
+    <!--
+      四个统计块（可点 = 切 tab；数字来自后端 stats）
+      用户要求"统计方块中文字调大，描述文字调大"
+      - 数字 24 → 30, 标签 12 → 15
+      - padding 12 → 16
+    -->
     <div class="ins-stats">
       <div v-for="t in tabs" :key="t.key" class="st" :class="{ active: activeTab === t.key }"
            @click="activeTab = t.key">
@@ -48,14 +57,14 @@
       <div v-if="loading" class="empty">加载中…</div>
       <div v-else-if="loadError" class="empty">{{ loadError }}</div>
 
-      <!-- ===== 实体列表（复用 DocDetailView 的 EntityList，matrix 模式一行多条） ===== -->
+      <!-- ===== 实体列表（共享 InsightListView：默认10/页，可选页大小） ===== -->
       <div v-else-if="activeTab === 'entities'">
-        <EntityList :items="data.entities" layout="matrix" empty-text="没有实体" />
+        <InsightListView :items="data.entities" :list-comp="EntityList" layout="matrix" empty-text="没有实体" />
       </div>
 
-      <!-- ===== 关系列表（复用 DocDetailView 的 RelationGrid，matrix 模式一行多条） ===== -->
+      <!-- ===== 关系列表（共享 InsightListView：默认10/页，可选页大小） ===== -->
       <div v-else-if="activeTab === 'relations'">
-        <RelationGrid :items="data.relations" layout="matrix" empty-text="没有关系" />
+        <InsightListView :items="data.relations" :list-comp="RelationGrid" layout="matrix" empty-text="没有关系" />
       </div>
 
       <!-- ===== 文档列表：复用 DocView 同款表格（12 列：序号/文档/主题/子主题/格式/状态/实体/关系/段落/更新/操作） ===== -->
@@ -120,13 +129,10 @@
         </div>
       </div>
 
-      <!-- ===== 块列表：复用 ChunkList（matrix 一行多条），点击进块详情 ===== -->
+      <!-- ===== 块列表（共享 InsightListView：默认10/页，可选页大小） ===== -->
       <div v-else-if="activeTab === 'chunks'">
-        <div v-if="!data.chunkItems.length" class="empty">没有块</div>
-        <div v-else class="chunk-grid" @click.capture="onChunkClick">
-          <ChunkList :items="data.chunkItems" layout="matrix" empty-text="没有块" />
-          <div class="chunk-tip">点击任意块卡片查看全文与所属文档</div>
-        </div>
+        <InsightListView v-if="data.chunkItems.length" :items="data.chunkItems" :list-comp="ChunkList" layout="matrix" empty-text="没有块" />
+        <div v-else class="empty">没有块</div>
       </div>
     </div>
 
@@ -195,6 +201,8 @@ import { useRoute, useRouter } from 'vue-router';
 import EntityList from '../components/EntityList.vue';
 import RelationGrid from '../components/RelationGrid.vue';
 import ChunkList from '../components/ChunkList.vue';
+// 共享"矩阵+分页"容器（用户要求"块、实体、关系都设置为10行默认"）
+import InsightListView from '../components/InsightListView.vue';
 // 共享"概览"弹窗组件（与文档管理页同一份美术）
 import DocInfoDialog from '../components/DocInfoDialog.vue';
 
@@ -463,29 +471,38 @@ onMounted(async () => {
     linear-gradient(135deg, #e6edf7 0%, #e4e2f3 48%, #ece5f0 100%);
 }
 
-/* 顶部工具栏 */
+/* 顶部工具栏（用户要求"bar 调高 + 行高加 + 字大"） */
 .ins-bar {
-  display: flex; align-items: center; gap: 8px;
-  margin-bottom: 12px; padding: 10px 14px;
+  display: flex; align-items: center; gap: 10px;
+  margin-bottom: 14px; padding: 14px 18px;
   background: rgba(255, 255, 255, .78);
   border: 1px solid #c5d4e8;
   border-radius: 12px;
   backdrop-filter: blur(6px);
+  /* 用户要求"行高高一点"：行高 1.6 让按钮 / label 看着不挤 */
+  line-height: 1.6;
 }
-.ins-bar .title { font-size: 16px; font-weight: 800; color: #1f2937; margin-right: 6px; }
-.ins-bar .lbl { font-size: 12px; color: #475569; font-weight: 700; }
+.ins-bar .title {
+  /* 用户要求"里面的字大一点"：16 → 18 */
+  font-size: 18px; font-weight: 800; color: #1f2937; margin-right: 6px;
+}
+.ins-bar .lbl {
+  /* 用户要求"label 字大"：12 → 14 */
+  font-size: 14px; color: #475569; font-weight: 700;
+}
 .ins-bar .spacer { flex: 1; }
 
 /* 四个统计块（可点切 tab；active 时深紫渐变高亮） */
 .ins-stats {
   display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px;
-  margin-bottom: 12px;
+  margin-bottom: 14px;
 }
 .ins-stats .st {
   background: rgba(255, 255, 255, .78);
   border: 1px solid #c5d4e8;
   border-radius: 12px;
-  padding: 12px; text-align: center;
+  /* padding 12 → 16：方块更大，数字 / 标签更舒展 */
+  padding: 16px 18px; text-align: center;
   cursor: pointer;
   backdrop-filter: blur(6px);
   transition: transform .15s, box-shadow .15s, border-color .15s;
@@ -497,14 +514,16 @@ onMounted(async () => {
   border-color: #2c3e6b;
 }
 .ins-stats .num {
-  font-size: 24px; font-weight: 900;
+  /* 用户要求"中文字调大"：24 → 30 */
+  font-size: 30px; font-weight: 900;
   background: linear-gradient(92deg, #1f6feb, #9333ea);
   -webkit-background-clip: text; background-clip: text;
   -webkit-text-fill-color: transparent;
   line-height: 1.15;
 }
 .ins-stats .st.active .num { background: linear-gradient(92deg, #ffd257, #ff9f43); -webkit-background-clip: text; background-clip: text; }
-.ins-stats .lbl { font-size: 12px; color: #475569; font-weight: 700; margin-top: 2px; }
+/* 用户要求"描述文字字体调大"：12 → 15 */
+.ins-stats .lbl { font-size: 15px; color: #475569; font-weight: 700; margin-top: 4px; letter-spacing: .5px; }
 .ins-stats .st.active .lbl { color: #e2e8f5; }
 
 /* 列表主体（白底大卡） */

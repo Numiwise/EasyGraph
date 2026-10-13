@@ -46,7 +46,13 @@
       <el-select v-model="hops" @change="onHopsChange" style="width:78px">
         <el-option v-for="h in hopsOptions" :key="h" :value="h" :label="h + '跳'"></el-option>
       </el-select>
-      <el-button :type="showRel ? 'primary' : 'info'" @click="toggleRel">
+      <!--
+        用户最新要求"显示关系名称按钮是蓝色，隐藏式灰色，两者调转了，换过来"：
+          - 显示（showRel=true）  → 默认状态 → info（浅色）
+          - 隐藏（showRel=false） → 激活态 → primary（主色高亮）
+        这与"开关"的视觉语义更匹配（高亮 = 关闭）
+      -->
+      <el-button :type="showRel ? 'info' : 'primary'" @click="toggleRel">
         {{ showRel ? '隐藏关系名称' : '显示关系名称' }}
       </el-button>
       <el-button @click="showAll">显示全部</el-button>
@@ -467,7 +473,14 @@ async function onGraphChange(v) {
 
 /* ============================================================
  * 溯源：点击 chunk 旁的"查看原文"按钮 → 跳转该 chunk 所在文档的详情页
- * （用户要求"应该跳到块所在文档的文档详情，而不是文档列表"）
+ * （用户最新要求"应该跳到块所在文档的文档详情，而不是文档列表"，
+ *  且"跳到原文页签，而不是块页签"）
+ * ============================================================
+ * 流程：
+ *   1) 用文件名（fp）查文档列表（pageSize=1 只取第一条匹配）
+ *   2) 找到 → 跳 /doc/<id>?tab=origin（新页签，直接置原文页签）
+ *   3) 找不到文档记录 → 降级用 openOriginal() 调后端透传文件
+ *      （兜底不会到这，除非 lightrag-internal 这种文档未建库）
  * ============================================================ */
 async function openOriginalFile(fp) {
   if (!fp) return;
@@ -478,8 +491,10 @@ async function openOriginalFile(fp) {
     const j = await r.json();
     const doc = j && j.files && j.files[0];
     if (doc && doc.id) {
-      // 找到 → 跳文档详情页
-      openTab('/doc/' + encodeURIComponent(doc.id));
+      // 找到 → 跳文档详情页 + 原文页签（用户最新要求）
+      //   DocDetailView 在 onMounted 时会读取 ?tab= 直接激活 origin 页签，
+      //   用户不会看到从 chunks 闪到 origin 的过程。
+      openTab('/doc/' + encodeURIComponent(doc.id) + '?tab=origin');
     } else {
       // 未找到文档记录 → 降级：用旧方式尝试打开原文
       const ok = await openOriginal(fp, ws.value);

@@ -95,22 +95,28 @@ defineEmits(['statClick']);
 <style scoped>
 /* ============================================================
  * 两列网格布局（V2 主题页同款）
+ * 用户最新要求"让快速开始卡片与左侧内容高度差不多"
+ *   之前 align-items: center 让两列错位（左侧内容 + 右侧卡片高度差大）
+ *   现在 align-items: stretch 让两列高度一致，再用 hero-l 自带 flex 自适应
  * ============================================================ */
 .hero {
   display: grid;
   grid-template-columns: 1.2fr 1fr;
   gap: 24px;
-  align-items: center;
+  /* 用户要求"快速开始卡片高度与左侧内容差不多"：
+     stretch 让右列拉到与左列同高，hero-r 内 padding 决定视觉高度 */
+  align-items: stretch;
   max-width: 1280px;
   margin: 0 auto;
   padding: 28px 28px 18px;
 }
 
 /* ============ 左侧 ============ */
-.hero-l { display: flex; flex-direction: column; gap: 8px; }
+.hero-l { display: flex; flex-direction: column; gap: 10px; }
 /* 大标题：渐变文字 + 轻投影（V2 同款美术） */
 .hero-l h1 {
-  font-size: 34px;
+  /* 用户要求字体调大：34 → 36（不影响布局，只微调） */
+  font-size: 36px;
   font-weight: 900;
   letter-spacing: 2px;
   line-height: 1.15;
@@ -122,30 +128,34 @@ defineEmits(['statClick']);
   filter: drop-shadow(0 3px 10px rgba(180, 83, 9, .18));
 }
 .hero-l .subtitle {
+  /* 用户要求"描述文字字体调大"：14 → 16（首页/主题页通用要求） */
   color: #34465c;
-  font-size: 14px;
-  line-height: 1.7;
+  font-size: 16px;
+  line-height: 1.75;
   letter-spacing: .3px;
   font-weight: 500;
   max-width: 560px;
   margin: 0;
 }
 /* CTA 行：按钮 + 可选提示 */
-.hero-l .cta-row { display: flex; align-items: center; gap: 12px; margin-top: 4px; flex-wrap: wrap; }
+.hero-l .cta-row { display: flex; align-items: center; gap: 12px; margin-top: 6px; flex-wrap: wrap; }
 .hero-l .cta-row :deep(.el-button) {
-  height: 38px; padding: 0 20px; font-size: 14px; font-weight: 700; border-radius: 999px;
+  /* 用户要求"快速开始卡片字大一点" → 顺便把 CTA 也调高（38 → 42） */
+  height: 42px; padding: 0 22px; font-size: 15px; font-weight: 700; border-radius: 999px;
   box-shadow: 0 8px 20px rgba(31, 111, 235, .22);
 }
-.hero-l .ctahint { font-size: 13px; color: #475569; font-weight: 500; }
+/* 用户要求 hint 字号调大：12 → 14 */
+.hero-l .ctahint { font-size: 14px; color: #475569; font-weight: 500; }
 
 /* 数字块：一行几个半透明白底卡片，可点 */
-.hero-l .stats { display: flex; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
+.hero-l .stats { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
 .hero-l .stat {
-  min-width: 110px; text-align: center;
+  /* 用户要求"中文字调大"：min-width 110 → 130, padding 10x16 → 14x18 */
+  min-width: 130px; text-align: center;
   background: rgba(255, 255, 255, .78);
   border: 1px solid #c5d4e8;
   border-radius: 12px;
-  padding: 10px 16px;
+  padding: 14px 18px;
   box-shadow: 0 5px 14px rgba(31, 45, 61, .10);
   backdrop-filter: blur(6px);
   transition: transform .15s, box-shadow .15s, border-color .15s;
@@ -158,43 +168,51 @@ defineEmits(['statClick']);
   box-shadow: 0 10px 22px rgba(99, 102, 241, .18);
 }
 .hero-l .stat .num {
-  font-size: 22px; font-weight: 900;
+  /* 用户要求"中文字调大"：22 → 28 */
+  font-size: 28px; font-weight: 900;
   background: linear-gradient(92deg, #1f6feb, #9333ea);
   -webkit-background-clip: text; background-clip: text;
   -webkit-text-fill-color: transparent;
-  line-height: 1.1;
+  line-height: 1.15;
 }
-.hero-l .stat .lbl { font-size: 11.5px; color: #34465c; font-weight: 600; margin-top: 2px; letter-spacing: .5px; }
+/* 用户要求"描述文字字体调大"：11.5 → 14 */
+.hero-l .stat .lbl { font-size: 14px; color: #34465c; font-weight: 700; margin-top: 4px; letter-spacing: .5px; }
 
 /* ============ 右侧：快速开始面板 ============ */
 .hero-r {
   background: rgba(255, 255, 255, .78);
   border: 1px solid #c5d4e8;
   border-radius: 14px;
-  padding: 18px 20px;
+  /* 用户要求"快速开始卡片字大一点" → padding 18 → 22 + line-height 提升 */
+  padding: 22px 26px;
   box-shadow: 0 8px 22px rgba(31, 45, 61, .10);
   backdrop-filter: blur(8px);
+  /* 高度与左列对齐：stretch 父布局 + display:flex 拉伸内部 */
+  display: flex; flex-direction: column;
 }
 .hero-r .hero-r-title {
-  font-size: 14px; font-weight: 800; color: #0f1a2a;
-  letter-spacing: .5px; margin-bottom: 12px;
+  /* 用户要求字大：14 → 16 */
+  font-size: 16px; font-weight: 800; color: #0f1a2a;
+  letter-spacing: .5px; margin-bottom: 14px;
   display: flex; align-items: center; gap: 8px;
 }
 /* 标题左侧的小渐变竖条 */
 .hero-r .hero-r-title::before {
-  content: ''; width: 4px; height: 14px; border-radius: 2px;
+  content: ''; width: 4px; height: 16px; border-radius: 2px;
   background: linear-gradient(180deg, #1f6feb, #9333ea);
 }
-.hero-r .step-list { display: flex; flex-direction: column; gap: 8px; }
-.hero-r .step { display: flex; gap: 10px; align-items: flex-start; }
-/* 圆形序号 */
+/* 步骤之间间距放大（与字号同步） */
+.hero-r .step-list { display: flex; flex-direction: column; gap: 12px; }
+.hero-r .step { display: flex; gap: 12px; align-items: flex-start; }
+/* 圆形序号（用户要求字大：22 → 26，序号字 12 → 13） */
 .hero-r .step .n {
-  flex: 0 0 22px; width: 22px; height: 22px; border-radius: 50%;
+  flex: 0 0 26px; width: 26px; height: 26px; border-radius: 50%;
   background: linear-gradient(135deg, #1f6feb, #9333ea); color: #fff;
-  font-size: 12px; font-weight: 800;
+  font-size: 13px; font-weight: 800;
   display: flex; align-items: center; justify-content: center;
 }
-.hero-r .step .t { font-size: 12.5px; color: #0f1a2a; line-height: 1.6; padding-top: 2px; }
+/* 步骤文字（用户要求字大：12.5 → 15） */
+.hero-r .step .t { font-size: 15px; color: #0f1a2a; line-height: 1.7; padding-top: 2px; }
 .hero-r .step .t b { color: #1857c0; }
 
 /* 响应式：窄屏两列塌成一列 */

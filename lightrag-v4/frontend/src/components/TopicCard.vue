@@ -174,19 +174,29 @@ function onStatClick(s) {
 
 /* 内容体：右侧预留 36px 给徽标，避免标题被徽标压住 */
 .tk-card .body { padding-right: 36px; min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; }
+/*
+ * 用户最新要求"标题行字体调大"：15 → 17
+ * 加 letter-spacing 让大字号看起来更稳
+ */
 .tk-card h3 {
-  font-size: 15px; color: #fff;
-  font-weight: 800; letter-spacing: .3px; line-height: 1.3;
-  margin: 0 0 4px;
+  font-size: 17px; color: #fff;
+  font-weight: 800; letter-spacing: .4px; line-height: 1.35;
+  margin: 0 0 6px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-/* 描述：2 行截断 */
+/*
+ * 描述：用户要求"描述3行才省略" + 高度可高 + 字体调大：
+ *   - font-size 12 → 13
+ *   - -webkit-line-clamp: 2 → 3
+ *   - min-height 36 → 64（保证 3 行文字不被压扁）
+ *   - 行高 1.55 → 1.65
+ */
 .tk-card .desc {
-  font-size: 12px; color: #d9e1f4; line-height: 1.55;
-  opacity: .95; margin: 0 0 8px;
-  min-height: 36px;
+  font-size: 13px; color: #d9e1f4; line-height: 1.65;
+  opacity: .95; margin: 0 0 10px;
+  min-height: 64px;
   display: -webkit-box;
-  -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3; -webkit-box-orient: vertical;
   overflow: hidden;
 }
 
@@ -266,8 +276,9 @@ function onStatClick(s) {
   font-size: 17px; border-radius: 10px; margin-right: 14px;
 }
 .tk-card.featured .body { padding-right: 0; }
-.tk-card.featured h3 { font-size: 17px; white-space: normal; margin-bottom: 2px; }
-.tk-card.featured .desc { font-size: 12.5px; min-height: 0; margin-bottom: 4px; -webkit-line-clamp: 1; }
+/* featured 标题也调大：17 → 19 */
+.tk-card.featured h3 { font-size: 19px; white-space: normal; margin-bottom: 2px; }
+.tk-card.featured .desc { font-size: 13.5px; min-height: 0; margin-bottom: 6px; -webkit-line-clamp: 1; }
 .tk-card.featured .stat-row { margin-top: 2px; }
 .tk-card.featured .count { background: rgba(255, 255, 255, .22); border-color: rgba(255, 255, 255, .4); }
 .tk-card.featured .count b { font-size: 15px; }
