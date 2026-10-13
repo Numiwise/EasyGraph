@@ -1,1 +1,0 @@
-{"ok":false,"workspace":"g03_varieties","topicId":"t_demo_lychee_v2","subTopicId":"st_demo_g03_varieties","mode":"rag","error":"dev.ai4j.openai4j.OpenAiHttpException: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"已达到 Token Plan 用量上限：请升级 Token Plan 套餐或购买积分补充用量。 (2056)\",\"http_code\":\"429\"},\"request_id\":\"07191f8b33a38d15770769896d4c4c3c\"}\n"}

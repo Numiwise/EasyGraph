@@ -119,6 +119,13 @@ public class ConversationService {
     }
 
     /**
+     * 列全部会话（按 updatedAt DESC）——历史会话列表页用。
+     */
+    public List<Conversation> listAll() {
+        return conversationMapper.selectAll();
+    }
+
+    /**
      * 重命名会话。
      */
     @Transactional

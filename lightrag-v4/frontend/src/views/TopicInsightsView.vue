@@ -61,7 +61,8 @@
       <!-- ===== 文档列表：复用 DocView 同款表格（12 列：序号/文档/主题/子主题/格式/状态/实体/关系/段落/更新/操作） ===== -->
       <div v-else-if="activeTab === 'docs'">
         <div v-if="!data.docs.length" class="empty">没有文档</div>
-        <div v-else class="doc-table">
+        <div v-else>
+        <div class="doc-table">
           <div class="t-head">
             <div class="c-idx">#</div>
             <div class="c-fn">文档</div>
@@ -75,8 +76,8 @@
             <div class="c-time">更新</div>
             <div class="c-act">操作</div>
           </div>
-          <div v-for="(d, i) in data.docs" :key="d.id" class="t-row" @click="openDoc(d)">
-            <div class="c-idx">{{ i + 1 }}</div>
+          <div v-for="(d, i) in pagedDocs" :key="d.id" class="t-row" @click="openDoc(d)">
+            <div class="c-idx">{{ docPage * docPageSize - docPageSize + i + 1 }}</div>
             <div class="c-fn"><span class="filename">{{ d.filename }}</span></div>
             <div class="c-topic">
               <span class="t-title link" title="进入该主题" @click.stop="openTab('/topic/' + encodeURIComponent(d.topicId))">{{ d.topicTitle || d.topicId }}</span>
@@ -102,6 +103,20 @@
               <el-button size="small" link type="danger" @click="delDoc(d)">删除</el-button>
             </div>
           </div>
+        </div>
+        <!-- 文档列表分页（用户要求"默认10行，可选择一页多少行"） -->
+        <div class="doc-pagination">
+          <span class="pg-info">共 <b>{{ data.docs.length }}</b> 条</span>
+          <el-button size="small" :disabled="docPage <= 1" @click="docPage = 1">« 首页</el-button>
+          <el-button size="small" :disabled="docPage <= 1" @click="docPage--">‹ 上一页</el-button>
+          <span class="pg-cur">{{ docPage }} / {{ docTotalPages }}</span>
+          <el-button size="small" :disabled="docPage >= docTotalPages" @click="docPage++">下一页 ›</el-button>
+          <el-button size="small" :disabled="docPage >= docTotalPages" @click="docPage = docTotalPages">末页 »</el-button>
+          <span class="pg-jump">每页</span>
+          <el-select v-model="docPageSize" size="small" style="width: 90px" @change="docPage = 1">
+            <el-option v-for="n in [10,20,30,50]" :key="n" :value="n" :label="n + ' 条'" />
+          </el-select>
+        </div>
         </div>
       </div>
 
@@ -200,6 +215,15 @@ const topicSel = ref('');
 // 子图列表 + 当前范围（'' = 总图并集）
 const subs = ref([]);
 const subSel = ref('');
+// 文档列表分页（用户要求"默认10行，可选择一页多少行"）
+const docPage = ref(1);
+const docPageSize = ref(10);
+const docTotalPages = computed(() => Math.max(1, Math.ceil((data.value.docs || []).length / docPageSize.value)));
+const pagedDocs = computed(() => {
+  const list = data.value.docs || [];
+  const start = (docPage.value - 1) * docPageSize.value;
+  return list.slice(start, start + docPageSize.value);
+});
 // 当前激活的 tab（entities/relations/docs/chunks）
 const activeTab = ref('entities');
 // 块详情弹窗（用户要求"点击块进入块详情"）
@@ -667,14 +691,14 @@ onMounted(async () => {
      （洞察页文档 tab 无勾选列） */
   grid-template-columns:
     30px            /* # */
-    minmax(0, 1.4fr) /* 文档（可压缩，最多 2 行） */
+    220px            /* 文档（约15字宽，不够放第二行） */
     100px            /* 主题（~10字宽，居中） */
     100px            /* 子主题（~10字宽，居中） */
     50px             /* 格式 */
     76px             /* 状态 */
     48px 48px 48px   /* 实体/关系/段落 */
     130px            /* 更新（一行放下） */
-    210px;           /* 操作（概览/详情/下载/删除 四按钮一行） */
+    220px;           /* 操作（概览/详情/下载/删除 四按钮一行） */
   align-items: center; gap: 8px;
   padding: 12px 16px; font-size: 14px;
   text-align: center;
@@ -727,5 +751,15 @@ onMounted(async () => {
 .chunk-grid { display: flex; flex-direction: column; gap: 8px; }
 .chunk-tip { font-size: 12px; color: #94a3b8; text-align: center; padding-top: 4px; }
 .chunk-grid :deep(.cl-item) { cursor: pointer; transition: transform .15s, box-shadow .15s; }
-.chunk-grid :deep(.cl-item:hover) { transform: translateY(-2px); box-shadow: 0 6px 14px rgba(31,45,61,.12); }
+.chunk-grid :deep(.cl-item:hover) { transform: translateY(-2px); box-shadow: 0 6px 14px rgba(31,45,61,.12); }/* 文档列表分页控件 */
+.doc-pagination {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 16px; font-size: 13px; color: #475569;
+  background: #f8fafc; border: 1px solid #e5e7eb; border-top: none;
+  border-radius: 0 0 10px 10px;
+}
+.doc-pagination .pg-info b { color: #1f6feb; font-size: 14px; }
+.doc-pagination .pg-cur { font-weight: 700; color: #0f1a2a; min-width: 40px; text-align: center; }
+.doc-pagination .pg-jump { color: #64748b; font-size: 12px; }
+
 </style>

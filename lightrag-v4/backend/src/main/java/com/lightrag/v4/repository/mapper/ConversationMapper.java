@@ -22,6 +22,11 @@ public interface ConversationMapper extends BaseMapper<Conversation> {
     List<Conversation> selectByTopicId(@Param("topicId") String topicId);
 
     /**
+     * 列全部会话（按 updatedAt DESC）——历史会话列表页用。
+     */
+    List<Conversation> selectAll();
+
+    /**
      * 列某主题 + 子主题的会话。
      */
     List<Conversation> selectByTopicAndSubTopic(@Param("topicId") String topicId,

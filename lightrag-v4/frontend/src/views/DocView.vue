@@ -686,17 +686,17 @@ onMounted(async () => {
        - 操作 210px 固定放 4 个按钮（表格最小宽 ~800px，任何屏幕都不裁切） */
   grid-template-columns:
     30px 30px               /* 序号 / 勾选 */
-    minmax(0, 1.4fr)        /* 文档（可压缩，最多 2 行） */
+    220px                    /* 文档（约15字宽，不够放第二行） */
     100px                     /* 主题（~10字宽，居中） */
     100px                     /* 子主题（~10字宽，居中） */
     50px                     /* 格式 */
     76px                     /* 状态 */
     48px 48px 48px           /* 实体 / 关系 / 段落 */
     130px                    /* 更新（一行放下） */
-    210px;                   /* 操作（概览/详情/下载/删除 一行） */
+    220px;                   /* 操作（概览/详情/下载/删除 一行+留白） */
   align-items: center; gap: 8px;
   padding: 12px 16px;
-  text-align: center;        /* 全表居中（用户要求"整个表都是居中"） */
+  text-align: center;        /* 全表居中 */
 }
 .c-cnt .cnt-row { display: flex; align-items: baseline; gap: 4px; line-height: 1.5; }
 .c-cnt .cnt-row b { font-size: 14px; color: #0f1a2a; }

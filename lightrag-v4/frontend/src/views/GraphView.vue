@@ -266,9 +266,9 @@ const stabilizing = ref(false);
 let _pulseRaf = null;
 // 动画期间被改过颜色的边 id（停止动画时还原为"原色"）
 let _pulseEdges = [];
-// 是否在连线上显示关系名称（用户最新要求："图谱点击显示关系，显示的都是directed，请显示关系描述"）
-//   默认开：边直接显示关系描述/关键词（不再以 DIRECTED 占位）。
-const showRel = ref(true);
+// 是否在连线上显示关系名称
+//   默认关：图谱清爽，用户点击按钮才显示关系描述（用户要求"默认不显示连线关系"）
+const showRel = ref(false);
 // 连线文字样式（背景 + 边框 + 字号 + 字体）
 const edgeFontBase = { size: 10, color: '#55637a', face: 'Microsoft YaHei', align: 'middle',
   strokeWidth: 2, strokeColor: '#dbe6f5', background: 'rgba(219,230,245,0.92)' };

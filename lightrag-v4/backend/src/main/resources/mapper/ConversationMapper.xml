@@ -15,6 +15,16 @@
         ORDER BY updated_at DESC
     </select>
 
+    <!-- 列全部会话（历史会话列表页用） -->
+    <select id="selectAll" resultType="com.lightrag.v4.domain.Conversation">
+        SELECT id, topic_id, sub_topic_id, title, mode, source,
+               summary_text, summary_msg_count, memory_turns, status,
+               created_at, updated_at
+        FROM conversation
+        WHERE status = 'active' AND deleted_at IS NULL
+        ORDER BY updated_at DESC
+    </select>
+
     <select id="selectByTopicAndSubTopic" resultType="com.lightrag.v4.domain.Conversation">
         SELECT id, topic_id, sub_topic_id, title, mode, source,
                summary_text, summary_msg_count, memory_turns, status,

@@ -23,11 +23,16 @@ package com.lightrag.v4.controller;
 
 import com.lightrag.v4.domain.Conversation;
 import com.lightrag.v4.domain.Message;
+import com.lightrag.v4.domain.SubTopic;
+import com.lightrag.v4.domain.Topic;
 import com.lightrag.v4.repository.mapper.MessageMapper;
+import com.lightrag.v4.repository.mapper.SubTopicMapper;
+import com.lightrag.v4.repository.mapper.TopicMapper;
 import com.lightrag.v4.service.conversation.ConversationService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,22 +46,57 @@ public class ConversationController {
 
     private final ConversationService service;
     private final MessageMapper messageMapper;
+    private final TopicMapper topicMapper;
+    private final SubTopicMapper subTopicMapper;
 
-    public ConversationController(ConversationService service, MessageMapper messageMapper) {
+    public ConversationController(ConversationService service, MessageMapper messageMapper,
+                                  TopicMapper topicMapper, SubTopicMapper subTopicMapper) {
         this.service = service;
         this.messageMapper = messageMapper;
+        this.topicMapper = topicMapper;
+        this.subTopicMapper = subTopicMapper;
     }
 
     /**
-     * GET /api/conversations?topicId=xxx —— 列主题的所有会话。
+     * GET /api/conversations?topicId=xxx —— 列会话。
+     * topicId 可选：传了按主题过滤，不传返回全部（历史会话列表页用）。
      */
     @GetMapping
-    public Map<String, Object> list(@RequestParam String topicId) {
+    public Map<String, Object> list(@RequestParam(required = false) String topicId) {
         Map<String, Object> resp = new LinkedHashMap<>();
-        List<Conversation> list = service.listByTopic(topicId);
+        List<Conversation> list;
+        if (topicId != null && !topicId.isBlank()) {
+            list = service.listByTopic(topicId);
+        } else {
+            list = service.listAll();
+        }
+        // 补主题/子主题名称（历史会话列表页展示用）
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (Conversation c : (list == null ? List.<Conversation>of() : list)) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("id", c.getId());
+            row.put("topicId", c.getTopicId());
+            row.put("subTopicId", c.getSubTopicId() == null ? "" : c.getSubTopicId());
+            row.put("title", c.getTitle());
+            row.put("createdAt", c.getCreatedAt());
+            row.put("updatedAt", c.getUpdatedAt());
+            // 主题名
+            Topic t = topicMapper.selectById(c.getTopicId());
+            row.put("topicTitle", t != null && t.getTitle() != null ? t.getTitle() : "");
+            // 子主题名
+            if (c.getSubTopicId() != null && !c.getSubTopicId().isBlank()) {
+                SubTopic st = subTopicMapper.selectById(c.getSubTopicId());
+                row.put("subTopicName", st != null && st.getName() != null ? st.getName() : "");
+            } else {
+                row.put("subTopicName", "");
+            }
+            // 消息数（历史会话列表显示"X 条消息"）
+            row.put("messageCount", messageMapper.countByConversationId(c.getId()));
+            rows.add(row);
+        }
         resp.put("ok", true);
-        resp.put("conversations", list);
-        resp.put("count", list == null ? 0 : list.size());
+        resp.put("conversations", rows);
+        resp.put("count", rows.size());
         return resp;
     }
 

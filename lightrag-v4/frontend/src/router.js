@@ -88,7 +88,10 @@ const router = createRouter({
         { path: '/topic/:id/insights', name: 'topic-insights', component: TopicInsightsView, props: true },
 
         // /topic/:id：主题详情。TopicView 读 :id 拉主题和子图。
-        { path: '/topic/:id', name: 'topic', component: TopicView, props: true }
+        { path: '/topic/:id', name: 'topic', component: TopicView, props: true },
+
+        // /sessions：历史会话列表页（首页"会话"统计点击进入）
+        { path: '/sessions', name: 'sessions', component: () => import('./views/SessionHistoryView.vue') }
     ]
 });
 

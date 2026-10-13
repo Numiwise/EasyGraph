@@ -49,9 +49,9 @@
 
     <template v-else>
 
-      <!-- 顶部摘要卡（主题 / 子主题 / 状态 / 段落 / 阶段 / 进度） -->
+      <!-- 顶部摘要卡：文档/主题/子主题/抽取段落 —— 文档和抽取段落卡可点击切换页签 -->
       <div class="dd-summary">
-        <div class="s-cell">
+        <div class="s-cell clickable" title="点击查看原文" @click="activeTab = 'origin'">
           <div class="s-lbl">文档</div>
           <div class="s-val">{{ data.file.filename }}</div>
           <div class="s-sub">{{ fmtTime(data.file.updatedAt) }}</div>
@@ -69,27 +69,33 @@
           </div>
           <div class="s-sub">{{ data.subTopicName ? '点击进入子图图谱' : '并集（所有子图）' }}</div>
         </div>
-        <div class="s-cell">
+        <div class="s-cell clickable" title="点击查看抽取段落" @click="activeTab = 'chunks'">
           <div class="s-lbl">抽取段落</div>
           <div class="s-val">{{ data.chunkCount || 0 }} 段</div>
           <div class="s-sub">{{ data.entityCount || 0 }} 个实体 · {{ data.relationCount || 0 }} 条关系</div>
         </div>
       </div>
 
-      <!-- 三大块：块 / 实体 / 关系 各自一个 tab -->
+      <!-- 四个页签：原文 / 块 / 实体 / 关系 -->
       <div class="dd-tabs">
         <div
           v-for="t in tabs"
           :key="t.key"
           :class="['tab', { active: activeTab === t.key }]"
           @click="activeTab = t.key">
-          {{ t.label }}（{{ t.count }}）
+          {{ t.label }}<template v-if="t.count != null">（{{ t.count }}）</template>
         </div>
       </div>
 
       <div class="dd-body">
+        <!-- 原文页签：Markdown 渲染（用户要求"用 Markdown 格式显示原文"） -->
+        <div v-if="activeTab === 'origin'" class="origin-view">
+          <div v-if="!data.rawContent" class="empty-mini">暂无原文内容</div>
+          <div v-else class="origin-md" v-html="renderedOrigin"></div>
+        </div>
+
         <!-- 块（点击卡片非按钮区域弹出块详情弹窗，与主题洞察一致） -->
-        <div v-if="activeTab === 'chunks'" @click.capture="onChunkClick">
+        <div v-else-if="activeTab === 'chunks'" @click.capture="onChunkClick">
           <ChunkList :items="data.chunkItems" layout="matrix" empty-text="该文档没有块" />
         </div>
 
@@ -160,6 +166,8 @@ import { useRouter } from 'vue-router';
 import ChunkList from '../components/ChunkList.vue';
 import EntityList from '../components/EntityList.vue';
 import RelationGrid from '../components/RelationGrid.vue';
+// 轻量 Markdown 渲染器（前端自写，不依赖第三方库）
+import { renderMarkdown } from '../utils/markdown.js';
 
 const router = useRouter();
 
@@ -232,12 +240,19 @@ function switchDoc(newId) {
   window.open(u.toString(), '_blank');
 }
 
-// tab 列表（label + 数据 key + 当前计数）
+// tab 列表（原文 / 块 / 实体 / 关系）—— 原文 tab 不显示数量
 const tabs = computed(() => [
+  { key: 'origin',    label: '原文', count: null },
   { key: 'chunks',    label: '块',     count: data.value?.chunkCount    || (data.value?.chunks    || []).length },
   { key: 'entities',  label: '实体',   count: data.value?.entityCount  || (data.value?.entities  || []).length },
   { key: 'relations', label: '关系',   count: data.value?.relationCount|| (data.value?.relations || []).length }
 ]);
+
+// 原文 Markdown 渲染（用户要求"用 Markdown 格式显示原文"；用前端自带 renderMarkdown）
+const renderedOrigin = computed(() => {
+  const raw = data.value && data.value.rawContent;
+  return raw ? renderMarkdown(raw) : '';
+});
 
 // 块详情弹窗（与主题洞察页 openChunk 一致）
 async function openChunkDetail(c) {
@@ -450,11 +465,13 @@ watch(() => filter.value.subTopicId, () => refreshDocSwitch());
   transition: transform .15s, box-shadow .15s, border-color .15s;
 }
 /* 可点击的摘要卡：hover 上浮 + 描边变蓝（与 TopicCard 同款交互） */
-.s-cell[style*="cursor: pointer"]:hover {
+.s-cell[style*="cursor: pointer"]:hover,
+.s-cell.clickable:hover {
   transform: translateY(-2px);
   box-shadow: 0 8px 20px rgba(31, 111, 235, .15);
   border-color: #93b4e8;
 }
+.s-cell.clickable { cursor: pointer; transition: transform .15s, box-shadow .15s, border-color .15s; }
 /* 每格顶部 3px 彩色渐变条（按列 index 上不同色） */
 .s-cell::before {
   content: ''; position: absolute; top: 0; left: 0; right: 0; height: 3px;
@@ -463,13 +480,13 @@ watch(() => filter.value.subTopicId, () => refreshDocSwitch());
 .dd-summary .s-cell:nth-child(2)::before { background: linear-gradient(90deg, #3ecf6a, #4dd0c4); }
 .dd-summary .s-cell:nth-child(3)::before { background: linear-gradient(90deg, #ff9f43, #ffd257); }
 .dd-summary .s-cell:nth-child(4)::before { background: linear-gradient(90deg, #1f6feb, #7dd3fc); }
-.s-lbl { font-size: 11px; color: #64748b; font-weight: 700; margin-bottom: 4px; }
-.s-val { font-size: 15px; font-weight: 700; color: #1f2937; word-break: break-all; }
+.s-lbl { font-size: 13px; color: #64748b; font-weight: 700; margin-bottom: 4px; }
+.s-val { font-size: 16px; font-weight: 700; color: #1f2937; word-break: break-all; }
 /* 可跳转的主题/子主题值（hover 蓝色下划线） */
 .link { cursor: pointer; transition: color .15s; }
 .link:hover { color: #1f6feb !important; text-decoration: underline; }
 .s-val .dim { color: #94a3b8; font-weight: 500; }
-.s-sub { font-size: 11px; color: #64748b; margin-top: 2px; }
+.s-sub { font-size: 13px; color: #64748b; margin-top: 2px; }
 
 /* tabs：玻璃底 + 渐变激活态 */
 .dd-tabs {
@@ -564,6 +581,21 @@ watch(() => filter.value.subTopicId, () => refreshDocSwitch());
   font-size: 11px; color: #6b7280; line-height: 1.6;
   padding: 4px 0 4px 32px; opacity: 0.85;
 }
+/* ===== 原文 Markdown 渲染 ===== */
+.origin-view { background: rgba(255,255,255,.88); border-radius: 12px; border: 1px solid #c5d4e8; padding: 18px 22px; box-shadow: 0 4px 14px rgba(31,45,61,.08); }
+.origin-md { font-size: 14px; line-height: 1.9; color: #1f2937; }
+.origin-md :deep(h1), .origin-md :deep(h2), .origin-md :deep(h3) { margin: 16px 0 8px; color: #0f1a2a; font-weight: 800; }
+.origin-md :deep(h1) { font-size: 20px; } .origin-md :deep(h2) { font-size: 18px; } .origin-md :deep(h3) { font-size: 16px; }
+.origin-md :deep(p) { margin: 6px 0; }
+.origin-md :deep(ul), .origin-md :deep(ol) { padding-left: 24px; margin: 6px 0; }
+.origin-md :deep(code) { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-size: 13px; }
+.origin-md :deep(pre) { background: #0f172a; color: #e2e8f0; padding: 12px 16px; border-radius: 8px; overflow-x: auto; }
+.origin-md :deep(blockquote) { border-left: 3px solid #93b4e8; padding-left: 12px; color: #475569; margin: 8px 0; }
+.origin-md :deep(table) { border-collapse: collapse; width: 100%; margin: 8px 0; }
+.origin-md :deep(th), .origin-md :deep(td) { border: 1px solid #e2e8f0; padding: 6px 10px; text-align: left; }
+.origin-md :deep(th) { background: #f1f5f9; font-weight: 700; }
+.empty-mini { padding: 30px 0; color: #94a3b8; text-align: center; font-size: 14px; }
+
 /* ===== 块详情弹窗样式（与主题洞察页同款） ===== */
 .dlg-loading { text-align: center; padding: 30px 0; color: #64748b; }
 .dlg-body { display: flex; flex-direction: column; gap: 14px; }

@@ -123,7 +123,7 @@ function extraText(r) {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .rg-extra {
-  font-size: 12px; color: #6b7280; line-height: 1.6; padding-top: 4px;
+  font-size: 13px; color: #6b7280; line-height: 1.65; padding-top: 4px;
   border-top: 1px dashed #e5e7eb;
 }
 .rg-more { color: #1f6feb; font-weight: 700; margin-left: 6px; white-space: nowrap; }

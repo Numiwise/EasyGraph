@@ -17,7 +17,7 @@
     <!-- 顶部 Hero：复用 HeroPanel 组件（与主题页同款） -->
     <HeroPanel
       title="EasyGraph · 知识图谱问答"
-      subtitle="V2.3 升级版 · 多主题知识图谱平台 · 浏览关系网络 · 向 AI 提问 · 答案溯源到原文"
+      subtitle="多主题知识图谱平台 · 浏览关系网络 · 向 AI 提问 · 答案溯源到原文"
       hint="选主题 → 看图谱 → 问 AI → 引用可点开溯源"
       :stats="heroStats"
       :steps="heroSteps"
@@ -97,6 +97,7 @@ const topics = ref([]);
 const displayTopics = ref(0);
 const displaySubs = ref(0);
 const displayFiles = ref(0);
+const displayConvs = ref(0);   // 历史会话总数
 
 /* ============================================================
  * Hero 数据（计算属性：数字块 + 快速开始步骤）
@@ -104,7 +105,8 @@ const displayFiles = ref(0);
 const heroStats = computed(() => [
   { value: displayTopics.value, label: '主题', key: 'topics' },
   { value: displaySubs.value,   label: '子图', key: 'subs' },
-  { value: displayFiles.value,  label: '文档', key: 'files' }
+  { value: displayFiles.value,  label: '文档', key: 'files' },
+  { value: displayConvs.value,  label: '会话', key: 'convs' }
 ]);
 const heroSteps = [
   { text: '创建主题', note: '描述你想做的知识图谱方向' },
@@ -182,7 +184,7 @@ function onCardStat(s) {
   switch (s.key) {
     case 'subs': openTab('/topic/' + encodeURIComponent(tid) + '?focusSub=1'); break;
     case 'docs': openTab('/doc?topicId=' + encodeURIComponent(tid)); break;
-    case 'convs': openTab('/query?topicId=' + encodeURIComponent(tid) + '&ws=g00_master_all&expandHistory=1'); break;
+    case 'convs': openTab('/sessions'); break;   // 跳历史会话列表页
     case 'ents':  openTab('/topic/' + encodeURIComponent(tid) + '/insights?tab=entities'); break;
     case 'rels':  openTab('/topic/' + encodeURIComponent(tid) + '/insights?tab=relations'); break;
   }
@@ -196,6 +198,7 @@ function onStatClick(s) {
   switch (s.key) {
     case 'subs':
     case 'topics': openTab('/subtopics-overview'); break;
+    case 'convs': openTab('/sessions'); break;   // 跳历史会话列表页
     default: goDoc(); break;
   }
 }
@@ -246,6 +249,11 @@ async function loadAll() {
     displayTopics.value = enriched.length;
     displaySubs.value = enriched.reduce((a, t) => a + (t.subTopicCount || 0), 0);
     displayFiles.value = enriched.reduce((a, t) => a + (t.fileCount || 0), 0);
+    // 加载历史会话总数（显示在 Hero 数字块）
+    try {
+      const cr = await fetch('/api/conversations').then(r => r.json());
+      displayConvs.value = ((cr && cr.conversations) || []).length;
+    } catch (_) { displayConvs.value = 0; }
   } catch (e) {
     console.error('[HomeView] loadAll 失败:', e);
     topics.value = [];

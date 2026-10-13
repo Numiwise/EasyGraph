@@ -71,8 +71,8 @@
           <b>{{ s.value }}</b>
           <span class="cnt-lbl">{{ s.label }}</span>
         </span>
-        <!-- 兜底：没有任何统计时显示占位 -->
-        <span v-if="!stats || !stats.length" class="count dim">暂无数据</span>
+        <!-- 兜底：没有任何统计时不显示（用户要求"创建新主题卡不需要暂无数据胶囊"） -->
+        <span v-if="!stats || !stats.length" class="count dim" style="display:none"></span>
         <!-- 文档管理：与统计胶囊同款圆胶囊，跟统计同行 -->
         <el-button
           v-if="showDocsBtn"

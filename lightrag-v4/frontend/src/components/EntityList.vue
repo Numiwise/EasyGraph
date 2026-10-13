@@ -59,12 +59,12 @@ function baseName(p) {
   border-radius: 999px; font-weight: 700;
   /* 颜色由 entityTypePalette 提供（每种实体类型唯一配色） */
 }
-.el-desc { color: #34465c; line-height: 1.7; font-size: 13px;
+.el-desc { color: #34465c; line-height: 1.75; font-size: 14px;
   display: -webkit-box; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   cursor: pointer; }
 /* 展开态：去掉行数限制，显示完整描述（行高自适应） */
 .el-desc.open { display: block; -webkit-line-clamp: unset; overflow: visible; }
-.el-path { color: #64748b; font-size: 12px; padding-top: 2px; word-break: break-all; }
+.el-path { color: #64748b; font-size: 13px; padding-top: 2px; word-break: break-all; }
 .el-item { cursor: pointer; transition: box-shadow .15s; }
 .el-item:hover { box-shadow: 0 4px 10px rgba(31,45,61,.08); }
 .empty-mini { padding: 24px 0; color: #94a3b8; text-align: center; font-size: 14px; }

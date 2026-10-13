@@ -47,12 +47,12 @@ defineProps({
 }
 .cl-len { font-size: 11px; color: #94a3b8; margin-left: auto; }
 .cl-preview {
-  font-size: 13px; color: #34465c; line-height: 1.8;
+  font-size: 14px; color: #34465c; line-height: 1.85;
   padding: 6px 0; border-top: 1px dashed #e5e7eb; margin-top: 4px;
   display: -webkit-box; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
 .cl-full {
-  font-size: 13px; color: #0f1a2a; line-height: 1.85; white-space: pre-wrap;
+  font-size: 14px; color: #0f1a2a; line-height: 1.9; white-space: pre-wrap;
   background: #fff; border: 1px solid #e5e7eb; border-radius: 6px;
   padding: 10px 14px; margin-top: 8px; max-height: 600px; overflow-y: auto;
 }

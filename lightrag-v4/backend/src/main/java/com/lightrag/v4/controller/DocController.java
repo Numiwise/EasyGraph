@@ -309,6 +309,24 @@ public class DocController {
         resp.put("subTopicName", subName);
         resp.put("subTopicId", tf.getSubTopicId() != null ? tf.getSubTopicId() : "");
 
+        // 1.5) 原文内容（Markdown 渲染用；用户要求"原文页签显示原文"）
+        //      与 download 端点同样的取文件逻辑，转字符串返回
+        try {
+            String sp = tf.getStoragePath() == null ? "" : tf.getStoragePath();
+            byte[] bytes = null;
+            if (!sp.isBlank() && !sp.startsWith("lightrag-internal/")) {
+                bytes = fileStorageService.read(sp);
+            } else {
+                java.io.File originalFile = locateOriginalInMountedDir(tf);
+                if (originalFile != null && originalFile.exists()) {
+                    bytes = java.nio.file.Files.readAllBytes(originalFile.toPath());
+                }
+            }
+            resp.put("rawContent", bytes != null ? new String(bytes, java.nio.charset.StandardCharsets.UTF_8) : "");
+        } catch (Exception e) {
+            resp.put("rawContent", "");
+        }
+
         // 2) 确定检索范围 label 列表
         List<String> labels = new java.util.ArrayList<>();
         String subLabel = "";
