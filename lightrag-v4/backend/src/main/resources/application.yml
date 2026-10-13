@@ -1,0 +1,198 @@
+server:
+  port: 11450
+  shutdown: graceful
+  servlet:
+    encoding:
+      charset: UTF-8
+      enabled: true
+      force: true
+
+spring:
+  application:
+    name: v4-lightrag
+  # 默认 profile = prod（持久化到 v4-postgres；用户新建的主题/子主题不丢）
+  # 调试时设 SPRING_PROFILES_ACTIVE=local 切到 H2 in-memory 模式（重启清空）
+  profiles:
+    active: ${SPRING_PROFILES_ACTIVE:prod}
+  # dev profile 关 Flyway：让 schema.sql（默认 H2 兼容）建表，避免 V1__init.sql 的 JSONB 在 H2 上炸
+  # prod profile 会在 application-prod.yml 里重新 enable=true
+  flyway:
+    enabled: false
+  servlet:
+    multipart:
+      max-file-size: 200MB
+      max-request-size: 200MB
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+      indent-output: false
+    deserialization:
+      fail-on-unknown-properties: false
+
+  # ============ 数据源（dev 默认 H2；prod 由 application-prod.yml 切 MySQL）============
+  datasource:
+    url: jdbc:h2:mem:lightrag_v4;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 30000
+
+  # ============ langchain4j OpenAI 兼容 ============
+  # 直接放在 langchain4j.* 下（非 spring.*），让 open-ai-spring-boot-starter 自动装配 ChatLanguageModel
+langchain4j:
+  open-ai:
+    chat-model:
+      base-url: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
+      api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
+      model-name: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
+      temperature: 0.7
+      max-tokens: 2048
+    streaming-chat-model:
+      base-url: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
+      api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
+      model-name: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
+
+# ============ MyBatis-Plus ============
+mybatis-plus:
+  mapper-locations: classpath*:/mapper/**/*.xml
+  type-aliases-package: com.lightrag.v4.domain
+  configuration:
+    map-underscore-to-camel-case: true
+    cache-enabled: false
+  global-config:
+    banner: false
+    db-config:
+      id-type: ASSIGN_UUID
+      logic-delete-field: deleted_at
+      logic-delete-value: now()
+      logic-not-delete-value: null
+
+  # v1.1 demo：自动建表（生产改成 Flyway/Liquibase 管理 schema migration）
+  global-config.banner: false
+  configuration.log-impl: org.apache.ibatis.logging.nologging.NoLoggingImpl
+
+# ============ 业务配置 ============
+lightrag:
+  # Neo4j V4 本地（7689，避开 V2 的 7687）
+  neo4j:
+    uri: ${NEO4J_URI:bolt://127.0.0.1:7689}
+    user: ${NEO4J_USER:neo4j}
+    password: ${NEO4J_PASSWORD:LightRAG2026neo4j}
+  # Elasticsearch V4 本地（9210）
+  elasticsearch:
+    hosts:
+      - ${ES_URL:http://127.0.0.1:9210}
+    username: ${ES_USER:elastic}
+    password: ${ES_PASSWORD:LightRAG2026v4es}
+  # LightRAG Python REST API（V4 独立；默认空，由 docker 编排给出 base-url）
+  python-base-url: ${LIGHTRAG_BASE_URL:http://127.0.0.1:9721}
+  # LightRAG 容器宿主 IP（容器内访问宿主机端口用 127.0.0.1；多 baseUrl 路由用）
+  lightrag-host: ${LIGHTRAG_HOST:127.0.0.1}
+  # ===== 单例 LightRAG（V4 壳核心）=====
+  # 所有"检索式问答"转发给这一个实例；它持有"全图"（PG+Qdrant+Neo4j）。
+  # 主题 / 子主题的小图谱由壳的克隆剪裁视图提供，仅供前端展示，不参与问答。
+  single-base-url: ${LIGHTRAG_SINGLE_BASE_URL:http://lightrag-server:9621}
+  single-timeout-seconds: ${LIGHTRAG_SINGLE_TIMEOUT:180}
+  # 单例 LightRAG 的 workspace（V2 荔枝数据都在 g00_master_all）
+  single-workspace: ${LIGHTRAG_SINGLE_WORKSPACE:g00_master_all}
+  # Qdrant V4 本地
+  qdrant:
+    url: ${QDRANT_URL:http://127.0.0.1:6335}
+    collection: ${QDRANT_COLLECTION:lightrag_v4}
+  # LightRAG PostgreSQL（容器 lightrag-postgres）—— 文档详情页"块原文"用
+  pg:
+    host: ${LIGHTRA_PG_HOST:lightrag-postgres}
+    port: ${LIGHTRA_PG_PORT:5432}
+    user: ${LIGHTRAG_PG_USER:lightrag}
+    password: ${LIGHTRAG_PG_PASSWORD:LightRAG2026pg}
+    database: ${LIGHTRAG_PG_DB:lightrag}
+  # MySQL V4 本地（KV / DocStatus 存储）
+  mysql:
+    host: ${MYSQL_HOST:127.0.0.1}
+    port: ${MYSQL_PORT:33307}
+    user: ${MYSQL_USER:lightrag}
+    password: ${MYSQL_PASSWORD:LightRAG2026v4mysql}
+    database: ${MYSQL_DB:lightrag_v4}
+  # Redis V4 本地（图渲染结果缓存）
+  redis:
+    host: ${REDIS_HOST:127.0.0.1}
+    port: ${REDIS_PORT:6390}
+    password: ${REDIS_PASSWORD:}
+    database: ${REDIS_DB:0}
+    cache-ttl-seconds: ${REDIS_CACHE_TTL:600}
+  # 对象存储（S3 兼容；本机默认 LocalStack）
+  s3:
+    endpoint: ${S3_ENDPOINT:http://127.0.0.1:9000}
+    region: ${S3_REGION:us-east-1}
+    access-key: ${S3_ACCESS_KEY:lightrag}
+    secret-key: ${S3_SECRET_KEY:LightRAG2026v4s3}
+    bucket: ${S3_BUCKET:lightrag-v4}
+    path-style-access: true
+  # Docker 编排
+  docker-host: ${DOCKER_HOST:npipe:////./pipe/docker_engine}
+  image: ${LIGHTRAG_IMAGE:ghcr.1ms.run/hkuds/lightrag:latest}
+  network-name: ${LIGHTRAG_NETWORK:lightrag-v4-net}
+  # LLM（与 langchain4j 共享）
+  llm:
+    binding-host: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
+    api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
+    model: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
+    embedding-model: BAAI/bge-m3
+    embedding-dim: 1024
+  # 文件存储
+  storage:
+    mode: s3       # local | s3（生产强制 s3；dev/local 仍可改 local 走 H2）
+  # 端口池（V4 独立段，避开 V2 的 9621-9627 与 V3 的 10621）
+  port-pool:
+    base: 9721
+    step: 1
+
+# ============ 日志 ============
+logging:
+  level:
+    root: INFO
+    com.lightrag.v4: DEBUG
+    org.neo4j.driver: WARN
+    co.elastic.clients: WARN
+
+# ============================================================
+# Actuator 端点（P8 健康/指标）
+# ============================================================
+management:
+  endpoints:
+    web:
+      exposure:
+        # 暴露 health / info / metrics / prometheus 端点
+        # 注意：云端如果走 nginx 反代，actuator 端点建议用 management.server.port 改到内网端口
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      # 显式开启 liveness / readiness 两个子端点（k8s/Docker HEALTHCHECK 用）
+      probes:
+        enabled: true
+      # 显示 details（生产建议改 always，云端容器内自用可设 always）
+      show-details: always
+      # 启用 group 分组（liveness 只查 livenessState；readiness 查 readinessState + 外部依赖）
+      group:
+        liveness:
+          include: livenessState
+        readiness:
+          # readiness 包含外部依赖：Neo4j / Postgres / Redis / Qdrant 任意一个不通 → 容器不算 ready
+          include: readinessState,db,redis,neo4j
+  health:
+    # db 探针默认开（DataSourceHealthIndicator 自动）
+    db:
+      enabled: true
+    # redis 探针默认开（RedisHealthIndicator 自动）
+    redis:
+      enabled: true
+    # 自定义 Neo4j 探针（HealthIndicator bean 名 = neo4j，详情见 HealthController）
+    neo4j:
+      enabled: false   # 用我们自己的 Neo4jClient.ping() 替代（默认 Spring 没装 neo4j-health-indicator）
+  metrics:
+    tags:
+      # 所有指标带个 application tag，便于多服务聚合
+      application: ${spring.application.name}

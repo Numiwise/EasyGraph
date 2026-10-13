@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ============================================================================
+  SubTopicMapper.xml —— SubTopicMapper 接口的实现
+  ============================================================================
+  MyBatis 风格：
+    - namespace 必须等于 mapper 接口的全类名
+    - <select> 元素对应接口的方法
+    - #{paramName} 取接口里的 @Param("paramName") 参数
+    - resultType 直接写实体类全名（MP 自动按字段名映射）
+-->
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.lightrag.v4.repository.mapper.SubTopicMapper">
+
+    <!--
+      selectByTopicId 实现
+      id 必须等于接口方法名 selectByTopicId。
+      resultType = com.lightrag.v4.domain.SubTopic
+        —— 每行映射成 SubTopic 对象。
+      SQL：
+        SELECT * FROM sub_topic
+        WHERE topic_id = #{topicId}
+        ORDER BY order_idx ASC
+    -->
+    <select id="selectByTopicId" resultType="com.lightrag.v4.domain.SubTopic">
+        SELECT id,
+               topic_id,
+               name,
+               description,
+               order_idx,
+               lightrag_instance_id,
+               neo4j_label,
+               status,
+               updated_at
+        FROM sub_topic
+        WHERE topic_id = #{topicId}
+        ORDER BY order_idx ASC
+    </select>
+</mapper>

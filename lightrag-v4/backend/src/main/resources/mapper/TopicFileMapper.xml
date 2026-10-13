@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  TopicFileMapper.xml —— TopicFileMapper 的 SQL 实现（V4 升级：sub_topic_id + share_key）
+-->
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.lightrag.v4.repository.mapper.TopicFileMapper">
+
+    <select id="selectByTopicId" resultType="com.lightrag.v4.domain.TopicFile">
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+               share_key, chunks_count, status, uploaded_at, updated_at
+        FROM topic_file
+        WHERE topic_id = #{topicId} AND deleted_at IS NULL
+        ORDER BY updated_at DESC
+    </select>
+
+    <select id="selectByTopicIdAndStatus" resultType="com.lightrag.v4.domain.TopicFile">
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+               share_key, chunks_count, status, uploaded_at, updated_at
+        FROM topic_file
+        WHERE topic_id = #{topicId} AND status = #{status} AND deleted_at IS NULL
+        ORDER BY updated_at DESC
+    </select>
+
+    <select id="countExtractedByTopicId" resultType="java.lang.Long">
+        SELECT count(*) FROM topic_file
+        WHERE topic_id = #{topicId} AND status = 'extracted' AND deleted_at IS NULL
+    </select>
+
+    <!-- 新增：按子主题看文件（TopicView 的"某子主题 tab"用） -->
+    <select id="selectByTopicAndSubTopic" resultType="com.lightrag.v4.domain.TopicFile">
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+               share_key, chunks_count, status, uploaded_at, updated_at
+        FROM topic_file
+        WHERE topic_id = #{topicId} AND sub_topic_id = #{subTopicId}
+              AND deleted_at IS NULL
+        ORDER BY updated_at DESC
+    </select>
+
+    <!-- 新增：按 share_key 找跨主题引用（文档管理页"哪些主题引用了这份文件"） -->
+    <select id="selectByShareKey" resultType="com.lightrag.v4.domain.TopicFile">
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+               share_key, chunks_count, status, uploaded_at, updated_at
+        FROM topic_file
+        WHERE share_key = #{shareKey} AND deleted_at IS NULL
+        ORDER BY topic_id ASC, sub_topic_id ASC
+    </select>
+
+    <!-- 新增：列全部文件（文档管理页"所有文档"） -->
+    <select id="selectAll" resultType="com.lightrag.v4.domain.TopicFile">
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+               share_key, chunks_count, status, uploaded_at, updated_at
+        FROM topic_file
+        WHERE deleted_at IS NULL
+        ORDER BY updated_at DESC
+        LIMIT #{limit}
+    </select>
+
+    <!--
+      分页版：按过滤条件列文件（带 LIMIT/OFFSET）。
+      用户要求："一页 20 个文档，加页面跳转、下一页、按行业每 10 一跳"。
+      Mapper XML 里 IF 节点判断参数是否为空，动态拼 WHERE。
+    -->
+    <select id="listWithFilters" resultType="com.lightrag.v4.domain.TopicFile">
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+               share_key, chunks_count, status, uploaded_at, updated_at
+        FROM topic_file
+        <where>
+            deleted_at IS NULL
+            <if test="topicId != null and topicId != ''">AND topic_id = #{topicId}</if>
+            <if test="subTopicId != null and subTopicId != ''">AND sub_topic_id = #{subTopicId}</if>
+            <if test="status != null and status != ''">AND status = #{status}</if>
+        </where>
+        ORDER BY updated_at DESC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+
+    <!-- 配套：分页版总数（同条件） -->
+    <select id="countWithFilters" resultType="java.lang.Long">
+        SELECT count(*) FROM topic_file
+        <where>
+            deleted_at IS NULL
+            <if test="topicId != null and topicId != ''">AND topic_id = #{topicId}</if>
+            <if test="subTopicId != null and subTopicId != ''">AND sub_topic_id = #{subTopicId}</if>
+            <if test="status != null and status != ''">AND status = #{status}</if>
+        </where>
+    </select>
+
+    <!-- 新增：按 id 软删 -->
+    <update id="softDeleteById">
+        UPDATE topic_file SET deleted_at = NOW(), updated_at = NOW() WHERE id = #{id}
+    </update>
+
+    <!-- 新增：检查同主题 / 子主题是否已有此 share_key（用于 shareToSubTopic 去重） -->
+    <select id="existsByDedupKey" resultType="java.lang.Integer">
+        SELECT count(*) FROM topic_file
+        WHERE topic_id = #{topicId} AND sub_topic_id = #{subTopicId}
+              AND share_key = #{shareKey} AND deleted_at IS NULL
+    </select>
+</mapper>

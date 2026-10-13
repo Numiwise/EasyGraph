@@ -1,0 +1,5 @@
+// settings.gradle —— Gradle 多模块项目的"入口"。
+// 对于单模块项目，最重要的就是这一行：声明当前项目叫 v4-lightrag-backend。
+// Gradle 在 build 时会找这个名字作为 jar 名前缀。
+// （如果是多模块，这里会写 include ':moduleA', include ':moduleB'）
+rootProject.name = 'v4-lightrag-backend'

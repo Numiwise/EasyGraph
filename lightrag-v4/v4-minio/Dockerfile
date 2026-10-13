@@ -1,0 +1,31 @@
+# MinIO v4 本地构建镜像
+# 用本地 Go 1.23.4 编译好的 linux/amd64 静态二进制 → 拷到 alpine
+# 不用 docker.io/minio/minio: 自己 build 出 v4-minio:latest
+
+# ============================================================================
+# 直接用 alpine 作为运行时（MinIO 二进制已经本地编译好了）
+#   - 第一阶段不要了（避免容器内 Go 版本问题）
+#   - 二进制由 Windows 上 Go 1.23.4 编译，linux/amd64 静态
+# ============================================================================
+FROM alpine:3.20
+
+# MinIO 默认数据目录
+VOLUME ["/data"]
+
+# 拷贝本地编译好的 linux/amd64 静态二进制到容器
+COPY minio-master/minio-linux /usr/local/bin/minio
+RUN chmod +x /usr/local/bin/minio
+
+# MinIO 用非 root 用户跑（更安全）
+RUN addgroup -S minio && adduser -S -G minio minio \
+    && mkdir -p /data && chown -R minio:minio /data
+
+# 暴露 S3 API + console 端口
+EXPOSE 9000 9001
+
+# 入口脚本（用 sh -c 包一层方便展开变量）
+ENTRYPOINT ["/usr/local/bin/minio"]
+
+# 默认命令：server /data
+# 用户可 docker run --env MINIO_ROOT_USER=... --env MINIO_ROOT_PASSWORD=... 覆盖
+CMD ["server", "/data", "--address", ":9000", "--console-address", ":9001"]

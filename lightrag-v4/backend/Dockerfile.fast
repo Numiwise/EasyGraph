@@ -1,0 +1,24 @@
+# ============================================================
+# V4 后端快速镜像 —— 直接用本地已构建好的 jar（跳过容器内 Gradle 编译）
+# ============================================================
+# 与 Dockerfile 的区别：
+#   - 原 Dockerfile 用多阶段，在容器内跑 gradle bootJar（依赖未缓存时极慢）
+#   - 本文件假定宿主机已执行 `gradle bootJar`，jar 在 build/libs/ 下，
+#     直接 COPY 进极小 JRE 镜像。构建速度快一个数量级。
+# ============================================================
+
+FROM eclipse-temurin:23-jre
+WORKDIR /app
+
+# 拷本地构建产物（多阶段 Dockerfile 里是 COPY --from=builder）
+COPY build/libs/v4-lightrag-backend-0.1.0.jar /app/app.jar
+
+# 时区
+ENV TZ=Asia/Shanghai
+
+# JVM 默认参数（容器感知 + 最大堆 75% + UTF-8）
+ENV JAVA_OPTS="-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -Dfile.encoding=UTF-8"
+
+EXPOSE 11450
+
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]
