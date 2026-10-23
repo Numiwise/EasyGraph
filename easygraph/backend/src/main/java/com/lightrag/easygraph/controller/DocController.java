@@ -1062,6 +1062,55 @@ public class DocController {
     // byShare 方法结束
     }
 
+    /**
+     * GET /api/docs/by-file —— 按原文件路径回查台账。
+     *
+     * 用途：问答正文里的引用角标 [n] 点击后，需要直接打开"这份文档的详情页原文页签"，
+     *       而不是文档管理列表页。LightRAG chunk 里只有 file_path，没有 topic_file.id，
+     *       所以这里用文件名（basename）做一次反查。
+     *
+     * @param path    原文件路径（可能带目录前缀，如 university-physics/mechanics.md）
+     * @param topicId 可选：同一文件被多个主题引用时，优先返回当前主题下的那条
+     * 响应：{ok, id, filename, topicId} 或 {ok:false, error}
+     */
+    @GetMapping("/by-file")
+    public Map<String, Object> byFile(@RequestParam String path,
+                                      @RequestParam(required = false) String topicId) {
+        // 统一响应结构
+        Map<String, Object> resp = new LinkedHashMap<>();
+        // 空路径直接返回失败，避免 LIKE '%%' 把整表带出来
+        if (path == null || path.isBlank()) {
+            resp.put("ok", false);
+            resp.put("error", "path 不能为空");
+            return resp;
+        }
+        // 兼容 Windows 反斜杠，再取最后一段作为文件名
+        String name = path.replace('\\', '/');
+        int slash = name.lastIndexOf('/');
+        if (slash >= 0) name = name.substring(slash + 1);
+        // 取不出文件名（如以 / 结尾）就报错，避免无意义查询
+        if (name.isBlank()) {
+            resp.put("ok", false);
+            resp.put("error", "无法从路径解析文件名");
+            return resp;
+        }
+        // SQL 里已用 LIKE '%name' 兜底并让完全同名排在最前
+        List<TopicFile> files = topicFileMapper.selectByFilename(name, emptyToNull(topicId));
+        // 没查到：前端会退回"打开原文/文档管理页"的旧逻辑
+        if (files == null || files.isEmpty()) {
+            resp.put("ok", false);
+            resp.put("error", "未找到文件：" + name);
+            return resp;
+        }
+        // 取第一条（完全同名优先，其次最近更新）
+        TopicFile hit = files.get(0);
+        resp.put("ok", true);
+        resp.put("id", hit.getId());
+        resp.put("filename", hit.getFilename());
+        resp.put("topicId", hit.getTopicId());
+        return resp;
+    }
+
     // POST /api/docs/share 端点已删除（用户不需要跨主题分享按钮）
 //   by_share 视图保留（后端 / 其他模块仍可按文件编号查找跨主题引用）
 

@@ -213,7 +213,11 @@ public class LlmServiceClient {
                                      // 采样温度（用户可调）：null 用服务端默认值
                                      Double temperature,
                                      // 最终进入提示词的片段条数（用户可调）：null 用服务端默认值
-                                     Integer topK) {
+                                     Integer topK,
+                                     // 本次检索模式：子管道据此决定是否追加 BM25 关键词召回
+                                     String mode,
+                                     // LightRAG workspace：BM25 拉语料时按主题范围使用
+                                     String workspace) {
         // 请求体：字段名与 FastAPI 模型对齐
         java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
         body.put("question", question == null ? "" : question);
@@ -223,6 +227,8 @@ public class LlmServiceClient {
         body.put("entities", entities == null ? List.of() : entities);
         body.put("relations", relations == null ? List.of() : relations);
         body.put("scoped", scoped);
+        body.put("mode", mode == null ? "mix" : mode);
+        body.put("workspace", workspace == null ? "all_topics" : workspace);
         body.put("allowed_doc_md5s", allowedDocMd5s == null ? List.of() : allowedDocMd5s);
         body.put("allowed_entity_keys", allowedEntityKeys == null ? List.of() : allowedEntityKeys);
         body.put("allowed_relation_keys", allowedRelationKeys == null ? List.of() : allowedRelationKeys);
@@ -233,8 +239,26 @@ public class LlmServiceClient {
         return streamNdjson("/llm/answer/stream", body, "问答子管道不可用", Math.max(timeoutSeconds, 180));
     }
 
-    // ======================= 提示词能力（文本类） =======================
+    /**
+     * 通知 llm-service 重建 BM25 倒排索引（POST /llm/bm25/reindex）。
+     *
+     * 触发时机：文档抽取成功后（新块已落 PG），异步重建一次，保证关键词模式能检索到新文档。
+     * 为什么是异步：重建要拉语料 + 建索引，不能阻塞抽取主流程；失败也只记日志。
+     */
+    public void reindexBm25Async() {
+        // 不订阅结果也照样发请求；成功/失败只打日志
+        http.post()
+                .uri("/llm/bm25/reindex")
+                .retrieve()
+                .bodyToMono(String.class)
+                .subscribe(
+                        // 成功：记录返回的索引统计，便于在日志里确认块数
+                        r -> log.info("[LlmServiceClient] BM25 索引重建完成：{}", r),
+                        // 失败：不影响抽取结果，只告警；下次抽取或手动重建会再触发
+                        e -> log.warn("[LlmServiceClient] BM25 索引重建触发失败：{}", e.getMessage()));
+    }
 
+    // ======================= 提示词能力（文本类） =======================
     /** 按标题生成主题描述（POST /llm/prompt/description）。 */
     public String generateTopicDescription(String title, String hint) {
         java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();

@@ -246,7 +246,7 @@ async def log_request_middleware(request: Request, call_next):
 # 放在中间件定义之后 import（避免循环依赖：routers 里 import 了 app.settings 等），
 # noqa: E402 压掉 linter 的"import 不在顶部"告警
 # noqa: E402
-from app.routers import health, chat, prompt, openai_proxy, answer
+from app.routers import health, chat, prompt, openai_proxy, answer, bm25
 
 # 注册健康检查路由：/llm/health，Java 壳启动时 poll 它判断服务就绪
 app.include_router(health.router, prefix="/llm", tags=["health"])
@@ -261,6 +261,9 @@ app.include_router(openai_proxy.router, prefix="/v1", tags=["openai-proxy"])
 # 注册问答子管道：/llm/answer/stream（langgraph：过滤→合并→重排→拼词→生成）
 #   —— Java 总管道召回后调用，是本服务"自己的管道"的落地
 app.include_router(answer.router, prefix="/llm/answer", tags=["answer"])
+
+# 注册 BM25 索引管理：/llm/bm25/reindex（抽取完成 / 手动回填）、/llm/bm25/status
+app.include_router(bm25.router, prefix="/llm/bm25", tags=["bm25"])
 
 
 # 注册兜底异常处理器：捕获类型写 Exception 即接管所有未被路由捕获的异常

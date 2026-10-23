@@ -183,6 +183,91 @@ public class LightRagPgClient {
     }
 
     /**
+     * listChunkCorpus —— 取"块级语料"，供 llm-service 的 BM25 关键词检索使用。
+     *
+     * 为什么需要：
+     *   BM25 需要整个语料的词频/文档频率，不能只拿当前召回的几条算分。
+     *   这里把块正文 + 所属文件的 file_path 一次性返回，Python 侧缓存后建倒排索引。
+     *
+     * @param docIds 只取这些文档（形如 doc-<md5>）的块；空/null = 全库
+     * @param limit  最多返回多少块（防止全库过大把内存打满）
+     * @return [{chunkId, content, filePath}]，查不到/连不上返回空列表
+     */
+    public List<Map<String, String>> listChunkCorpus(List<String> docIds, int limit) {
+        // 结果列表：字段顺序固定，Python 侧按 chunkId/content/filePath 读取
+        List<Map<String, String>> out = new ArrayList<>();
+        // 池没建起来就没有语料可用，直接返回空让 BM25 自动降级
+        if (ds == null) return out;
+        // 限制在 1~20000：太小检索不全，太大占内存
+        int cap = Math.min(Math.max(limit, 1), 20000);
+        // 是否按文档过滤
+        boolean filtered = docIds != null && !docIds.isEmpty();
+        // 过滤时按 "docId-chunk-%" 前缀批量匹配，走主键索引前缀扫描
+        String sql = filtered
+                ? "SELECT id, content FROM lightrag_doc_chunks WHERE id LIKE ANY(?) LIMIT ?"
+                : "SELECT id, content FROM lightrag_doc_chunks LIMIT ?";
+        // 文档 id → file_path 映射：块表本身不存路径，要再查一次 doc_status
+        Map<String, String> pathByDoc = new LinkedHashMap<>();
+        // 块原文先收在这里，拿到路径后再组装最终结果
+        List<String[]> raw = new ArrayList<>();
+        try (Connection conn = ds.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            // 参数位：过滤时第 1 位是前缀数组，第 2 位是 limit；不过滤时只有 limit
+            int i = 1;
+            if (filtered) {
+                // doc-<md5> → doc-<md5>-chunk-%
+                String[] patterns = new String[docIds.size()];
+                for (int k = 0; k < docIds.size(); k++) patterns[k] = docIds.get(k) + "-chunk-%";
+                ps.setArray(i++, conn.createArrayOf("text", patterns));
+            }
+            ps.setInt(i, cap);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String cid = rs.getString("id");
+                    String content = rs.getString("content");
+                    if (cid == null || cid.isBlank()) continue;
+                    // 从块 id 反推文档 id：doc-<md5>-chunk-<NNN> → doc-<md5>
+                    int p = cid.lastIndexOf("-chunk-");
+                    String docId = p > 0 ? cid.substring(0, p) : "";
+                    if (docId.isBlank()) continue;
+                    raw.add(new String[]{cid, content == null ? "" : content, docId});
+                    pathByDoc.put(docId, "");
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[LightRagPgClient] listChunkCorpus 查询块失败：{}", e.getMessage());
+            return out;
+        }
+        // 再查一次 doc_status 拿 file_path：BM25 命中后要能给前端生成引用角标
+        if (!pathByDoc.isEmpty()) {
+            String pathSql = "SELECT id, file_path FROM lightrag_doc_status WHERE id = ANY(?)";
+            try (Connection conn = ds.getConnection();
+                 PreparedStatement ps = conn.prepareStatement(pathSql)) {
+                ps.setArray(1, conn.createArrayOf("text", pathByDoc.keySet().toArray(new String[0])));
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        String id = rs.getString("id");
+                        String fp = rs.getString("file_path");
+                        if (id != null) pathByDoc.put(id, fp == null ? "" : fp);
+                    }
+                }
+            } catch (Exception e) {
+                // 路径查询失败不阻断检索：没有 file_path 的块不会生成引用，但答案仍可生成
+                log.warn("[LightRagPgClient] listChunkCorpus 查询 file_path 失败：{}", e.getMessage());
+            }
+        }
+        // 组装最终结果
+        for (String[] r : raw) {
+            Map<String, String> m = new LinkedHashMap<>();
+            m.put("chunkId", r[0]);
+            m.put("content", r[1]);
+            m.put("filePath", pathByDoc.getOrDefault(r[2], ""));
+            out.add(m);
+        }
+        return out;
+    }
+
+    /**
      * countChunksByDocId —— 统计某篇文档在 LightRAG 里切了多少个块（段落数）。
      *
      * 为什么需要：topic_file.chunks_count 是文档管理页"段落"列的数据源，

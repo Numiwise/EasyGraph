@@ -92,6 +92,21 @@
         </where>
     </select>
 
+    <!-- 按文件名找文档：问答引用 [n] 点击后跳详情页用（name 为文件 basename） -->
+    <select id="selectByFilename" resultType="com.lightrag.easygraph.domain.TopicFile">
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+               share_key, chunks_count, status, uploaded_at, updated_at,
+               doc_id, extract_prompt, entity_count, relation_count, extracted_at
+        FROM topic_file
+        WHERE deleted_at IS NULL
+              AND filename LIKE CONCAT('%', #{name})
+        <if test="topicId != null and topicId != ''">
+              AND topic_id = #{topicId}
+        </if>
+        ORDER BY (filename = #{name}) DESC, updated_at DESC
+        LIMIT 5
+    </select>
+
     <!-- 新增：按 id 软删 -->
     <update id="softDeleteById">
         UPDATE topic_file SET deleted_at = NOW(), updated_at = NOW() WHERE id = #{id}

@@ -54,6 +54,14 @@ import router from './router';
 // 注意：在 JS 里直接 import 一个 CSS，Vite 会自动处理并插入到 <style> 标签中。
 import './styles/main.css';
 
+// KaTeX 官方样式：回答里的 $...$ 公式靠它排版。
+// 必须挂全局（而不是某个组件 scoped 里），因为公式 HTML 是运行时注入的
+import 'katex/dist/katex.min.css';
+
+// highlight.js 深色代码主题：MarkdownView 里代码块的高亮配色。
+// 同样必须全局引入——高亮 span 是运行时生成的，组件 scoped 样式管不到
+import 'highlight.js/styles/github-dark.css';
+
 // 调用 createApp 创建一个 Vue 应用实例，根组件就是上面 import 的 App。
 // 这一步只是"准备好了"，还没有真正渲染到页面上 —— 见最后的 .mount。
 const app = createApp(App);

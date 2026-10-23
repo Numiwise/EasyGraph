@@ -52,23 +52,23 @@ import { createRouter, createWebHashHistory } from 'vue-router';
 
 // 路由会用到的页面组件。
 // 注意：这里的路径必须用相对路径（或 @ 别名），因为路由配置由 vite 在运行时加载。
-import HomeView from './views/HomeView.vue';
+import HomeView from './views/home/HomeView.vue';
 // 原版图谱页：vis-network 力导向图，按 :ws 拉取某个方向的实体关系
-import GraphView from './views/GraphView.vue';
+import GraphView from './views/graph/GraphView.vue';
 // 原版问答页：单栏问答 + SSE 流式输出，workspace 从 query 读
-import QueryView from './views/QueryView.vue';
+import QueryView from './views/query/QueryView.vue';
 // 文档管理页：文档列表 + 上传/删除入口
-import DocView from './views/DocView.vue';
+import DocView from './views/doc/DocView.vue';
 // 单文档详情页：展示该文档切出的块、实体、关系
-import DocDetailView from './views/DocDetailView.vue';
+import DocDetailView from './views/doc/DocDetailView.vue';
 // 主题详情页：紫色总图谱 + 子图网格 + 底部 tabs
-import TopicView from './views/TopicView.vue';
+import TopicView from './views/topic/TopicView.vue';
 // 新建主题页：表单 + prompt 预览，单独成页便于填长内容
-import TopicNewView from './views/TopicNewView.vue';
+import TopicNewView from './views/topic/TopicNewView.vue';
 // 主题洞察页：实体/关系/文档/块四张列表，支持按子图筛选
-import TopicInsightsView from './views/TopicInsightsView.vue';
+import TopicInsightsView from './views/topic/TopicInsightsView.vue';
 // 日志中心布局组件：左侧导航 + 右侧子页面容器，所有 /logs/* 共用
-import LogsLayout from './components/LogsLayout.vue';
+import LogsLayout from './components/layout/LogsLayout.vue';
 
 // 创建路由实例。
 // createRouter 接收一个配置对象：
@@ -99,7 +99,7 @@ const router = createRouter({
         { path: '/query', name: 'query', component: QueryView },
         // /query/chat：双栏问答（多主题 + 证据子图）
         // 这一条写成懒加载 import()：首屏不下载这份代码，点进来时才加载，减小初始包体
-        { path: '/query/chat', name: 'query-chat', component: () => import('./views/QueryViewChat.vue') },
+        { path: '/query/chat', name: 'query-chat', component: () => import('./views/query/QueryViewChat.vue') },
 
         /* ----------------------------------------------------------
          * 日志中心（父路由 + 侧边导航布局）
@@ -131,21 +131,21 @@ const router = createRouter({
             // 子路由表：path 为空串表示 /logs 本身，即默认落在总览页
             children: [
                 // 总览页：两个关键时间统计 + 各子页面入口
-                { path: '', name: 'logs', component: () => import('./views/LogsHomeView.vue') },
+                { path: '', name: 'logs', component: () => import('./views/logs/LogsHomeView.vue') },
                 // 抽取时间页：只看"上传 → 抽取完成"的耗时，懒加载
-                { path: 'extract', name: 'logs-extract', component: () => import('./views/LogsExtractView.vue') },
+                { path: 'extract', name: 'logs-extract', component: () => import('./views/logs/LogsExtractView.vue') },
                 // AI 提问时间页：提问时刻 + 问答全文 + 检索命中，懒加载
-                { path: 'qa', name: 'logs-qa', component: () => import('./views/LogsQaView.vue') },
+                { path: 'qa', name: 'logs-qa', component: () => import('./views/logs/LogsQaView.vue') },
                 // 管线监控页：队列积压 + 每条任务卡在哪一步，懒加载
-                { path: 'pipeline', name: 'logs-pipeline', component: () => import('./views/PipelineView.vue') },
+                { path: 'pipeline', name: 'logs-pipeline', component: () => import('./views/logs/PipelineView.vue') },
                 // 运行台账页：Java / Python 服务日志集中查询，懒加载
-                { path: 'runtime', name: 'logs-runtime', component: () => import('./views/AdminLogsView.vue') },
+                { path: 'runtime', name: 'logs-runtime', component: () => import('./views/logs/AdminLogsView.vue') },
                 // 请求追溯页：按 requestId（?rid=xxx）串起一次完整调用链，懒加载
-                { path: 'trace', name: 'logs-trace', component: () => import('./views/ChunkTraceView.vue') },
+                { path: 'trace', name: 'logs-trace', component: () => import('./views/logs/ChunkTraceView.vue') },
                 // 汇总统计页：按 module + event 分组聚合，懒加载
-                { path: 'stats', name: 'logs-stats', component: () => import('./views/AdminStatsView.vue') },
+                { path: 'stats', name: 'logs-stats', component: () => import('./views/logs/AdminStatsView.vue') },
                 // 历史会话页：会话列表 + 消息回放，懒加载
-                { path: 'sessions', name: 'logs-sessions', component: () => import('./views/SessionHistoryView.vue') },
+                { path: 'sessions', name: 'logs-sessions', component: () => import('./views/logs/SessionHistoryView.vue') },
             ],
         },
 
@@ -181,7 +181,7 @@ const router = createRouter({
         { path: '/topic/new', name: 'topic-new', component: TopicNewView },
         // /subtopics-overview：子图总览页（每个主题折叠/展开的商城式导航）
         // 独立静态路径，不会和 /topic/:id 冲突，懒加载减小首屏包体
-        { path: '/subtopics-overview', name: 'subtopics-overview', component: () => import('./views/SubTopicOverviewView.vue') },
+        { path: '/subtopics-overview', name: 'subtopics-overview', component: () => import('./views/topic/SubTopicOverviewView.vue') },
 
         // /topic/:id/insights —— 主题洞察页（实体/关系/文档/块 四列表，可切主题与子图范围）。
         //   从主题页/首页点数字块进入；?subTopicId=xxx 预选子图范围。

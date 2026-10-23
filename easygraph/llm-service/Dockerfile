@@ -43,6 +43,10 @@ RUN pip install --no-cache-dir --upgrade pip \
         # 有状态工作流编排库：把过滤、重排、生成串成可控的图结构
         # 注意与 pyproject.toml 保持一致：>=0.2.60 才支持 get_stream_writer / custom 流
         "langgraph>=0.2.60" \
+        # BM25 稀疏倒排索引（支持 save/load 持久化，查询只扫命中词）
+        "bm25s>=0.2.0" \
+        # 中文分词：BM25 对中文必须先分词，否则整句会被当成一个词
+        "jieba>=0.42.1" \
         # 结构化日志库，输出可被 Java 壳收集的日志
         structlog>=24.1.0
 

@@ -46,6 +46,8 @@ from app import prompt_store as prompts
 from app.graphs.prompt_simple import get_chat_model_for
 # 已有的重排实现（RRF + cross-encoder + 阈值），全服务只此一处
 from app.retrieval.rerank import rerank_chunks
+# BM25 关键词召回：模式名里带 bm25 时启用，与图谱/向量召回合并后统一重排
+from app.retrieval.bm25 import bm25_retrieve
 
 # 模块级 logger：日志名就是模块路径，便于按模块过滤
 log = logging.getLogger(__name__)
@@ -94,9 +96,40 @@ class AnswerState(TypedDict, total=False):
     # 生成结果（完整答案）；节点返回的 key 必须在 state 里声明，否则 langgraph 拒绝更新
     answer: str
     # 用户可调：采样温度（None 用服务端默认）
-    temperature: float
+    temperature: float | None
     # 用户可调：最终进入提示词的片段条数（None 用默认 10）
-    top_k: int
+    top_k: int | None
+    # 本次检索模式：带 bm25 的模式会额外做关键词召回
+    mode: str
+    # LightRAG workspace：BM25 拉语料时按主题范围使用
+    workspace: str
+
+
+# 节点 0：BM25 关键词召回（只在 mode 含 bm25 时执行）
+async def bm25_recall_node(state: AnswerState) -> dict[str, Any]:
+    """按关键词召回补充候选块，与 LightRAG 的召回结果合并。"""
+    # 模式名里没有 bm25：直接跳过，不产生任何额外开销
+    mode = str(state.get("mode") or "mix")
+    if "bm25" not in mode:
+        return {}
+    # 主题范围：严格模式下只在这些文档里检索
+    scoped = bool(state.get("scoped"))
+    md5s = [str(x).strip() for x in (state.get("allowed_doc_md5s") or []) if str(x).strip()]
+    # 严格模式 + 主题内没有文档：BM25 没有可检索语料，直接返回空
+    if scoped and not md5s:
+        _emit({"type": "stage", "stage": "bm25", "label": "关键词匹配",
+               "note": "主题范围内没有文档"})
+        return {}
+    # 关键词召回（内部带语料缓存 + jieba 分词 + BM25Okapi 打分）
+    hits = await bm25_retrieve(state.get("question") or "", md5s)
+    # 进度帧：前端把 bm25 阶段映射到"查找资料"这一步
+    _emit({"type": "stage", "stage": "bm25", "label": "关键词匹配",
+           "note": f"命中 {len(hits)} 条"})
+    if not hits:
+        return {}
+    # 与 LightRAG 召回合并：BM25 命中放前面，最终顺序由 cross-encoder 重排决定
+    merged = hits + list(state.get("chunks") or [])
+    return {"chunks": merged}
 
 
 # 帧推送工具：把一帧交给 langgraph 的 custom stream，路由层据此逐帧下发
@@ -255,8 +288,9 @@ async def rerank_node(state: AnswerState) -> dict[str, Any]:
         top_k = 10
     # 重排入口：llm-service 统一用 cross-encoder
     ranked = await rerank_chunks(state.get("question", ""), chunks, top_k=top_k) if chunks else []
-    # 引用：从最终 chunk 反推来源文件（去重，保持首次出现顺序）
-    refs: dict[str, dict[str, Any]] = {}
+    # 引用：必须与提示词里的 [n] 编号一一对应，所以按 chunk 逐条产出、不做按文件去重。
+    # 提示词里片段编号是 "[i+1] 正文"，用户点/悬停 [3] 时前端就取 references[2]。
+    refs: list[dict[str, Any]] = []
     # 按重排后的顺序遍历，越靠前说明越相关，引用也越靠前
     for c in ranked:
         # 只有带文件路径的片段才能生成引用（纯文本片段没有来源文件）
@@ -265,18 +299,22 @@ async def rerank_node(state: AnswerState) -> dict[str, Any]:
         if not path:
             # 跳过本条
             continue
-        # 同一文件只留第一次出现的引用（setdefault 不覆盖已有值）
-        refs.setdefault(path, {
+        # 追加一条引用；位置即角标编号（1 起）
+        refs.append({
             # 引用角标对应的片段 id
             "reference_id": str(c.get("chunk_id") or c.get("id") or ""),
             # 展示给用户的文件路径
             "file_path": path,
-            # 引用条目构造结束
+            # 原文片段：前端 hover [n] 时要展示"这段话出自哪一段"，
+            # 截到 600 字防止 references 帧过大（完整正文仍在 chunk 里）
+            "content": [str(c.get("content") or c.get("text") or "")[:600]],
+            # 重排后的相关性分，前端可用来排序或标注
+            "score": c.get("score"),
         })
     # 有引用才推帧：空引用帧会让前端先闪一下空白列表
     if refs:
         # references 是独立帧类型，前端据此渲染"参考资料"区
-        _emit({"type": "references", "references": list(refs.values())})
+        _emit({"type": "references", "references": refs})
     # 排好序的片段交给拼提示词节点
     return {"ranked_chunks": ranked}
 
@@ -405,6 +443,8 @@ def _graph():
     """构建并编译子管道（线性五节点）。"""
     # StateGraph 的泛型参数就是流动的 state 类型；节点返回的增量由框架 merge
     g = StateGraph(AnswerState)
+    # 节点 0：BM25 关键词召回（仅 bm25 模式执行；其他模式瞬间跳过）
+    g.add_node("bm25_recall", bm25_recall_node)
     # 节点 1：主题过滤
     g.add_node("filter", filter_node)
     # 节点 2：去重合并
@@ -415,8 +455,10 @@ def _graph():
     g.add_node("build_prompt", build_prompt_node)
     # 节点 5：流式生成
     g.add_node("generate", generate_node)
-    # 入口：Java 传来的召回结果先进过滤节点
-    g.set_entry_point("filter")
+    # 入口：先做可选的 BM25 关键词召回，再进过滤节点
+    g.set_entry_point("bm25_recall")
+    # BM25 与 LightRAG 召回合并后进过滤
+    g.add_edge("bm25_recall", "filter")
     # 显式边 = 固定顺序；任一步抛异常整条流中断，由路由层兜成 error 帧
     g.add_edge("filter", "merge")
     # 去重后进重排

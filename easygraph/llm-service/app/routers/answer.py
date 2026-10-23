@@ -71,6 +71,10 @@ class AnswerRequest(BaseModel):
     temperature: float | None = None
     # 最终进入提示词的片段条数（用户可调）；null 用默认值
     top_k: int | None = None
+    # 检索模式：带 bm25 的模式会在子管道里额外做关键词召回
+    mode: str = "mix"
+    # LightRAG workspace（BM25 拉语料时用于日志/定位）
+    workspace: str = "all_topics"
 
 
 # POST /llm/answer/stream：唯一入口，用 POST 是因为请求体里有召回结果，GET 放不下

@@ -28,6 +28,10 @@ dependencies = [
     "langchain-openai>=0.1.7",
     # langgraph：把多步 LLM 流程编排成状态图（节点 + 边 + 状态合并）
     "langgraph>=0.2.60",
+    # bm25s：BM25 稀疏倒排索引，支持持久化（save/load）
+    "bm25s>=0.2.0",
+    # jieba：中文分词（BM25 对中文的前提）
+    "jieba>=0.42.1",
     # structlog：结构化日志，输出带字段的 JSON 便于检索
     "structlog>=24.1.0",
 # 运行期依赖数组结束

@@ -233,6 +233,11 @@ class Settings(BaseSettings):
     lightrag_working_dir: str = "/var/lightrag/rag_storage"
     # LightRAG 输入目录：上传文件落到这里，再由 lightrag-server 扫描入库
     lightrag_input_dir: str = "/var/lightrag/inputs"
+    # BM25 持久化索引目录：放在 /var/lightrag 卷下，容器重启后索引仍在
+    bm25_index_dir: str = Field(
+        default="/var/lightrag/bm25_index",
+        description="BM25 倒排索引落盘目录（挂载卷，重启后直接加载）",
+    )
 
     # ===== 可观测性：日志推送目标（Java 后端）=====
     llm_service_java_backend_url: str = Field(

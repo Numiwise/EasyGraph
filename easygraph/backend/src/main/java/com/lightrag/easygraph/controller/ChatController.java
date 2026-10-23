@@ -813,17 +813,35 @@ public class ChatController {
                 TopicScopeService.Scope scope = topicScope.resolve(topicIds);
 
                 // ---- 2) LightRAG 召回（只召回）----
-                answerPipeline.stage(runId, PipelineStage.GRAPH_RETRIEVAL, "LightRAG 召回中");
-                // 补一帧带 mode 的说明：让用户知道这次用的是局部 / 全局 / 混合哪种召回
-                sink.next(stageFrame(PipelineStage.GRAPH_RETRIEVAL, "LightRAG 召回中（" + mode + "）", "lightrag"));
-                // 同步调用链：先搭请求，block() 才真正发出并等 LightRAG 返回
-                Map<String, Object> data = lightrag
-                        // 链式续行：mode 决定 LightRAG 用哪种召回（local/global/hybrid/mix），两个 60 是 chunk 与实体条数上限
-                        .queryContext(singleWorkspace, query, mode, recallHistory(history), 60, 60)
-                        // 链式收尾：block() 把 Mono 拉成同步结果；召回是流水线第一步，拿不到就无从过滤
-                        .block();
-                // 剥掉外层 {status,data} 只留内层业务字段，空结果给空 Map 免去后面判空
-                Map<String, Object> inner = innerData(data);
+                // BM25 相关模式：xxx_bm25 先映射回 LightRAG 基础模式；纯 bm25 完全跳过 LightRAG
+                boolean bm25Only = "bm25".equalsIgnoreCase(mode);
+                boolean bm25Mode = mode != null && mode.toLowerCase().contains("bm25");
+                String baseMode = mode;
+                if (bm25Mode && !bm25Only && baseMode.toLowerCase().endsWith("_bm25")) {
+                    // naive_bm25 → naive，mix_bm25 → mix
+                    baseMode = baseMode.substring(0, baseMode.length() - 5);
+                }
+                // 纯关键词模式不走 LightRAG：召回由 llm-service 的 BM25 完成
+                Map<String, Object> inner;
+                if (bm25Only) {
+                    // 空内层数据：后续 rawChunks/entities/relations 全为空，由 BM25 节点补齐
+                    inner = new java.util.LinkedHashMap<>();
+                    // 阶段帧告诉用户正在做关键词匹配
+                    sink.next(stageFrame(PipelineStage.RECALLING, "关键词匹配中", "llm-service"));
+                    answerPipeline.stage(runId, PipelineStage.RECALLING, "BM25 关键词召回");
+                } else {
+                    answerPipeline.stage(runId, PipelineStage.GRAPH_RETRIEVAL, "LightRAG 召回中");
+                    // 补一帧带 mode 的说明：让用户知道这次用的是局部 / 全局 / 混合哪种召回
+                    sink.next(stageFrame(PipelineStage.GRAPH_RETRIEVAL, "LightRAG 召回中（" + baseMode + "）", "lightrag"));
+                    // 同步调用链：先搭请求，block() 才真正发出并等 LightRAG 返回
+                    Map<String, Object> data = lightrag
+                            // 链式续行：mode 决定 LightRAG 用哪种召回（local/global/hybrid/mix），两个 60 是 chunk 与实体条数上限
+                            .queryContext(singleWorkspace, query, baseMode, recallHistory(history), 60, 60)
+                            // 链式收尾：block() 把 Mono 拉成同步结果；召回是流水线第一步，拿不到就无从过滤
+                            .block();
+                    // 剥掉外层 {status,data} 只留内层业务字段，空结果给空 Map 免去后面判空
+                    inner = innerData(data);
+                }
 
                 // ---- 3) 取召回结果 ----
                 List<Map<String, Object>> rawChunks = asList(inner.get("chunks"));
@@ -834,15 +852,18 @@ public class ChatController {
                 // 原始引用：最后反推"来源文件"角标时做参照
                 List<Map<String, Object>> rawRefs = asList(inner.get("references"));
                 // 记一次召回阶段进度（写 pipeline_run，前端轮询能读到）
-                answerPipeline.stage(runId, PipelineStage.RECALLING,
-                        // 续行：进度说明里带上召回条数，日志页一眼看出召回规模
-                        "chunk=" + rawChunks.size() + " entity=" + rawEntities.size());
-                // 再推阶段帧给前端：显示召回了多少片段、多少实体
-                sink.next(stageFrame(PipelineStage.RECALLING,
-                        // 续行：前端步骤条的副标题文案
-                        "召回 chunk " + rawChunks.size() + " · entity " + rawEntities.size(),
-                        // 续行：车道来源标为 lightrag，前端把该阶段归到召回泳道
-                        "lightrag"));
+                //   纯 BM25 模式没有 LightRAG 召回，这条计数帧会误导用户，直接跳过
+                if (!bm25Only) {
+                    answerPipeline.stage(runId, PipelineStage.RECALLING,
+                            // 续行：进度说明里带上召回条数，日志页一眼看出召回规模
+                            "chunk=" + rawChunks.size() + " entity=" + rawEntities.size());
+                    // 再推阶段帧给前端：显示召回了多少片段、多少实体
+                    sink.next(stageFrame(PipelineStage.RECALLING,
+                            // 续行：前端步骤条的副标题文案
+                            "召回 chunk " + rawChunks.size() + " · entity " + rawEntities.size(),
+                            // 续行：车道来源标为 lightrag，前端把该阶段归到召回泳道
+                            "lightrag"));
+                }
 
                 // ---- 4~7) 交给 llm-service 的 langgraph 子管道 ----
                 // Java 只做"总管道"该做的事：召回完毕 → 把原始召回 + 主题范围交给子管道。
@@ -850,7 +871,8 @@ public class ChatController {
                 // 这样"过滤/合并/重排/生成"只有一份实现（Python），Java 不重复造轮子。
                 boolean scoped = !scope.unrestricted;
                 // 极端情况：严格模式下召回结果为空 → 不调 LLM，直接诚实回答
-                if (scoped && rawChunks.isEmpty() && rawEntities.isEmpty() && rawRelations.isEmpty()) {
+                //   带 bm25 的模式例外：LightRAG 可以没有召回，BM25 仍可能有命中，交给子管道判断
+                if (!bm25Mode && scoped && rawChunks.isEmpty() && rawEntities.isEmpty() && rawRelations.isEmpty()) {
                     // 兜底话术：明确告诉用户"筛选后没东西"，而不是让模型凭空编一个答案
                     String msg = "根据所选主题的检索结果，无法回答该问题。";
                     // 把这句兜底话术写进累积器，保证落库的答案与推给前端的完全一致
@@ -888,7 +910,9 @@ public class ChatController {
                         // 三条主题白名单：docMd5s 管文档、entityKeys/relationKeys 管图对象
                         scope.docMd5s, scope.entityKeys, scope.relationKeys,
                         // 用户可调：采样温度 + 最终证据条数（Python 重排时按 top_k 截断）
-                        temperature, topK).toIterable()) {
+                        temperature, topK,
+                        // 本次模式与工作区：Python 侧据此决定是否追加 BM25 关键词召回
+                        mode, singleWorkspace).toIterable()) {
                     // 把子管道吐的一行 NDJSON 文本解析成 JSON 节点；坏帧会抛异常走统一错误处理
                     JsonNode n = mapper.readTree(line);
                     // 取出帧类型，后面按类型分派处理

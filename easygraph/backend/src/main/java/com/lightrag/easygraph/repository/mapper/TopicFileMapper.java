@@ -80,6 +80,14 @@ public interface TopicFileMapper extends BaseMapper<TopicFile> {
     List<TopicFile> selectAll(@Param("limit") int limit);
 
     /**
+     * 按文件名回查台账（问答引用 [n] 跳文档详情页用）。
+     * 文件名可能带路径前缀，SQL 用 LIKE '%name' 兜底；完全匹配的排在最前。
+     */
+    List<TopicFile> selectByFilename(@Param("name") String name,
+                                     // 可选主题 id：同一份文件可能被多个主题引用，优先返回当前主题那条
+                                     @Param("topicId") String topicId);
+
+    /**
      * 按 id 软删。
      */
     // softDeleteById 方法声明，软删除文件

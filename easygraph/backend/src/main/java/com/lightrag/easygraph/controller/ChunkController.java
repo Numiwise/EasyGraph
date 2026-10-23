@@ -13,7 +13,9 @@ package com.lightrag.easygraph.controller;
  *
  * 【路由】类级 @RequestMapping("/api/chunks") 前缀。
  *
- * 【端点】共 1 个：GET /api/chunks/{chunkId}/detail
+ * 【端点】共 2 个：
+ *   GET /api/chunks/corpus           块级语料（llm-service BM25 关键词检索用）
+ *   GET /api/chunks/{chunkId}/detail 块详情
  *
  * 【数据链路】
  *   chunkId 形如 doc-{32位md5}-chunk-001（LightRAG 给每个原文片段的编号）
@@ -42,6 +44,8 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 // 导入 RequestMapping 注解，设置类级别的请求映射前缀
 import org.springframework.web.bind.annotation.RequestMapping;
+// RequestParam：从查询参数读取 md5s / limit（BM25 语料接口用）
+import org.springframework.web.bind.annotation.RequestParam;
 // 导入 RestController 注解，标记该类为 REST 控制器
 import org.springframework.web.bind.annotation.RestController;
 
@@ -97,6 +101,40 @@ public class ChunkController {
         // 将注入的DocController赋值给实例字段
         this.docController = docController;
     // 构造器结束：所有依赖已落位到 final 字段，Spring 之后只读使用
+    }
+
+    /**
+     * GET /api/chunks/corpus —— 块级语料（llm-service 的 BM25 关键词检索数据源）。
+     *
+     * 【业务】BM25 需要整个语料的词频/文档频率，不能只拿当前召回的几条算分。
+     *         llm-service 会按主题范围缓存这份语料，再在 Python 侧建索引。
+     * 【参数】md5s  逗号分隔的文档 md5（主题白名单）；为空 = 全库
+     *         limit 最多返回多少块（默认 3000，上限由客户端再夹）
+     * 【响应】{ok, count, chunks:[{chunkId, content, filePath}]}
+     */
+    @GetMapping("/corpus")
+    public Map<String, Object> corpus(@RequestParam(required = false) String md5s,
+                                      @RequestParam(defaultValue = "3000") int limit) {
+        // 统一响应结构
+        Map<String, Object> resp = new LinkedHashMap<>();
+        // md5 → LightRAG 文档 id（doc-<md5>）
+        List<String> docIds = new ArrayList<>();
+        // 逗号分隔，逐个去空白；空串直接跳过
+        if (md5s != null) {
+            for (String s : md5s.split(",")) {
+                String v = s.trim();
+                if (!v.isEmpty()) docIds.add("doc-" + v);
+            }
+        }
+        // 查块正文 + 所属文件路径（PG 直连，低频但要求准确）
+        List<Map<String, String>> chunks = lightragPg.listChunkCorpus(docIds, limit);
+        // 成功标记：即使语料为空也返回 ok=true，让调用方区分"没数据"和"查询失败"
+        resp.put("ok", true);
+        // 条数
+        resp.put("count", chunks.size());
+        // 语料本体
+        resp.put("chunks", chunks);
+        return resp;
     }
 
     /**

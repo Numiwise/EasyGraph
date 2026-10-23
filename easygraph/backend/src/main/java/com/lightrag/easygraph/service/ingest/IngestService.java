@@ -105,6 +105,9 @@ public class IngestService {
     //   供问答时按用户勾选的主题精确过滤（LightRAG 本身不做主题映射）
     private final com.lightrag.easygraph.service.topic.TopicBindingService topicBindingService;
     // 字段声明结束
+    // 依赖：llm-service 客户端——抽取完成后触发 BM25 倒排索引重建（异步，失败不影响抽取）
+    private final com.lightrag.easygraph.client.LlmServiceClient llmServiceClient;
+    // 字段声明结束
 
     /**
      * baseLabel —— LightRAG 写 Neo4j 时用的主 label（容器 WORKSPACE=all_topics）。
@@ -134,7 +137,9 @@ public class IngestService {
     // 参数 9：PG 直查客户端
     // 参数 10：主题映射服务（抽取后写 topic_binding）
                          com.lightrag.easygraph.service.topic.TopicBindingService topicBindingService,
-    // 参数 11：从配置读 baseLabel，缺省 all_topics
+    // 参数 11：llm-service 客户端（抽取完成后触发 BM25 索引重建）
+                         com.lightrag.easygraph.client.LlmServiceClient llmServiceClient,
+    // 参数 12：从配置读 baseLabel，缺省 all_topics
                          @org.springframework.beans.factory.annotation.Value("${lightrag.base-label:all_topics}") String baseLabel) {
     // 参数列表结束，方法体开始
         // 保存 LightRagClient 引用
@@ -155,6 +160,8 @@ public class IngestService {
         this.lightRagPgClient = lightRagPgClient;
         // 保存主题映射服务引用（抽取后写 topic_binding）
         this.topicBindingService = topicBindingService;
+        // 保存 llm-service 客户端（抽取完成后触发 BM25 索引重建）
+        this.llmServiceClient = llmServiceClient;
         // 防御：baseLabel 为空时回退到默认 all_topics
         this.baseLabel = (baseLabel == null || baseLabel.isBlank()) ? "all_topics" : baseLabel;
     // 构造器方法体结束
@@ -968,6 +975,8 @@ public class IngestService {
             // 赋值语句结束
             // 执行按主键更新
             topicFileMapper.updateById(upd);
+            // 新块已落 PG：异步通知 llm-service 重建 BM25 倒排索引（失败只告警）
+            llmServiceClient.reindexBm25Async();
         // try 体结束
         } catch (Exception e) {
         // catch 体开始：回填失败
