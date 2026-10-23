@@ -65,9 +65,10 @@ desktop.ini
 # ---- 后端运行日志（Spring Boot 跑出来的本地日志，不入仓库） ----
 backend-bootrun.log
 
-# ---- 本地说明文档（个人技术笔记，不入仓库） ----
-# 文档放在项目根目录 docs/，与 .env 同级；内容随本地环境变化，不作为交付物提交
-/docs/
+# ---- 文档 ----
+# docs/ 下只提交合并后的技术手册；其他本地笔记、草稿不入仓库
+/docs/*
+!/docs/PROJECT_GUIDE.md
 
 # ---- 嵌套第三方源码 ----
 # minio 与 lightrag 都随仓库提交：

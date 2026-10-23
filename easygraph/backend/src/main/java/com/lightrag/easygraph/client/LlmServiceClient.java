@@ -510,29 +510,39 @@ public class LlmServiceClient {
 
     /**
      * NDJSON 行切分：跨网络 chunk 的半行会缓存到下一帧补齐。
-     * 与 SingleLightragClient.splitLines 同一套实现（两处都消费 NDJSON）。
      */
     private static Flux<String> splitLines(Flux<org.springframework.core.io.buffer.DataBuffer> bufFlux) {
-        // 跨帧缓冲区：一个 NDJSON 行可能被网络拆成多个 chunk，残留必须留到下一帧拼接
-        final StringBuilder lineBuf = new StringBuilder();
+        // 跨帧字节缓冲区：必须先按字节拼，再按行解码。
+        // 如果对每个 DataBuffer 单独 new String(bytes, UTF_8)，一个 3 字节的中文字符
+        // 被网络拆到两个 chunk 时，两半都会解码成 U+FFFD（界面上的 � 方块）。
+        final java.io.ByteArrayOutputStream pending = new java.io.ByteArrayOutputStream();
         return bufFlux.<String>handle((buf, sink) -> {
             byte[] bytes = new byte[buf.readableByteCount()];
             buf.read(bytes);
             // pooled allocator 必须显式释放，否则长回答会把直接内存吃光
             org.springframework.core.io.buffer.DataBufferUtils.release(buf);
-            // 按 UTF-8 解码并追加到缓冲区：中文字符跨帧时也不会被截断成乱码
-            lineBuf.append(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
-            int nl;
-            while ((nl = lineBuf.indexOf("\n")) != -1) {
-                String line = lineBuf.substring(0, nl).replace("\r", "").trim();
-                lineBuf.delete(0, nl + 1);
+            // 先累积字节，保证多字节字符完整后再解码
+            pending.write(bytes, 0, bytes.length);
+
+            byte[] all = pending.toByteArray();
+            int start = 0;
+            for (int i = 0; i < all.length; i++) {
+                // 只按 ASCII 换行符切分：\n 不会出现在 UTF-8 多字节序列内部
+                if (all[i] != '\n') continue;
+                // 到这里才把一整行字节解码成字符串，跨帧的中文不会再被截断
+                String line = new String(all, start, i - start, java.nio.charset.StandardCharsets.UTF_8)
+                        .replace("\r", "").trim();
+                start = i + 1;
                 // 空行不向下游发事件
                 if (!line.isEmpty()) sink.next(line);
             }
+            // 把没凑成整行的尾部字节留到下一帧
+            pending.reset();
+            if (start < all.length) pending.write(all, start, all.length - start);
         }).concatWith(Flux.defer(() -> {
             // 末帧可能不带换行符：流结束时把残留补齐
-            String rest = lineBuf.toString().trim();
-            lineBuf.setLength(0);
+            String rest = new String(pending.toByteArray(), java.nio.charset.StandardCharsets.UTF_8).trim();
+            pending.reset();
             return rest.isEmpty() ? Flux.empty() : Flux.just(rest);
         }));
     }

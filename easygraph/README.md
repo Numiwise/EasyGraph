@@ -1,78 +1,81 @@
-# EasyGraph —— 全栈本地开发平台
+# EasyGraph 部署与源码主体
 
-> Vue3 + Spring Boot 3 + 单 LightRAG 实例 + MySQL + Redis + MinIO（S3 兼容）
+> Vue 3 + Spring Boot 3 + 单 LightRAG 实例 + FastAPI(llm-service) + MySQL / PostgreSQL / Qdrant / Neo4j / Redis / RabbitMQ / MinIO / Elasticsearch
+
+完整架构、设计取舍、目录地图、排障手册见 **[../docs/PROJECT_GUIDE.md](../docs/PROJECT_GUIDE.md)**。
 
 ---
 
-## 1. 项目定位
+## 1. 定位
 
-EasyGraph 是一套"图谱增强检索生成（GraphRAG）教具系统"：
+- **业务壳（Java + Vue）**：主题 / 子主题 / 文档 / 会话 / 图谱切片视图 / 提示词归档 / 管线队列
+- **AI 服务（llm-service）**：所有提示词、生成、重排、BM25 关键词召回、模型代理
+- **检索引擎（LightRAG fork）**：单实例 + 单 workspace `all_topics`，抽取与召回
+- **存储严格隔离**：MySQL（壳业务）/ PostgreSQL（LightRAG KV）/ Qdrant（向量）/ Neo4j（图）/ Redis（缓存+锁）/ RabbitMQ（队列）/ MinIO（原文件）/ ES（全文检索）
 
-- **壳层（Java + Vue）**：主题管理 / 子主题 / 文档 / 会话 / 图谱剪裁视图 / 提示词归档
-- **检索引擎（LightRAG fork）**：单实例 + 单 workspace `all_topics` + Neo4j 标签切片
-- **存储（严格隔离）**：MySQL（壳业务） / PostgreSQL（LightRAG KV + DocStatus） / Qdrant（向量） / Neo4j（图） / Redis（缓存 + 队列 + 占用锁） / MinIO（原始文件） / Elasticsearch（文档关键词检索）
-
-设计目标：**让 LightRAG 当成一个唯一实例的抽取 + 图查询工具**；壳在外面做编排 / 缓存 / 持久化 / 权限 / 主题隔离。
+设计目标：LightRAG 只当"抽取 + 召回"工具，编排、持久化、主题隔离都在 Java 壳。
 
 ---
 
 ## 2. 启动
 
-```bash
-# 1) 起所有中间件
-docker compose -f docker-compose.yml up -d
+```powershell
+# 0) 准备环境变量
+copy ..\.env.example ..\.env
+notepad ..\.env        # 填模型 Key 与数据库密码
 
-# 2) 构建并起后端（vendored gradle，无需联网下载）
-cd backend
-.\gradle-8.10.2\bin\gradle.bat bootJar --no-daemon
-docker build -t easygraph-backend:latest .
-docker compose -f ../docker-compose.yml up -d backend
+# 1) 构建 4 个本地镜像并启动全部服务
+cd easygraph
+.\local-start.ps1
 
-# 3) 构建并起前端
-cd ../frontend
-npm install
-npm run build
-
-# 4) 浏览器访问唯一对外入口
+# 2) 访问唯一对外入口
 # http://localhost:12800
 ```
 
-详细字段、端口、命名见 `../docs/03-config.md`（本地文档，不入库）；验证步骤见 [VERIFY.md](VERIFY.md)。
+只改后端时（用本地已打的 jar，不联网）：
+
+```powershell
+cd backend
+.\gradle-8.10.2\bin\gradle.bat bootJar --no-daemon -x test
+docker build -f Dockerfile.fast -t easygraph-backend:latest .
+cd ..
+docker compose -p easygraph -f docker-compose.yml up -d backend
+```
+
+停止（保留数据卷）：`docker compose -p easygraph -f docker-compose.yml down`。
 
 ---
 
 ## 3. 命名约定（不带版本号）
 
 | 东西 | 命名 |
-| --- | --- |
+|---|---|
 | compose project | `easygraph` |
-| 容器名 | `easygraph-*` |
+| 容器 | `easygraph-*` |
 | 数据卷 | `easygraph_*` |
 | 网络 | `easygraph-net` |
-| 镜像 | `easygraph-*:latest`（后端 / 前端 / lightrag / llm-service / minio 统一） |
+| 镜像 | `easygraph-*:latest` |
 | Java 包名 | `com.lightrag.easygraph` |
-| 数据库 | MySQL 库名 `easygraph`（业务） / PostgreSQL 库名 `lightrag`（LightRAG） |
-
-> 早期文档里出现的 `easygraph-v5-*` / `lightrag_v4` / `easygraph-mysql`（旧）都是历史命名，本仓库已删除。请勿复用。
+| 数据库 | MySQL `easygraph`（业务）/ PostgreSQL `lightrag`（LightRAG） |
 
 ---
 
 ## 4. 关键 API
 
 | 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| GET  | `/api/topics`                          | 列全部未删主题 |
-| POST | `/api/topics`                          | 创建主题（占用 LLM + prompt 归档） |
-| GET  | `/api/topics/{id}/stats`               | 主题统计（Redis 缓存） |
-| POST | `/api/docs/upload`                     | 上传文档（多模态 PDF / MD / DOCX） |
-| POST | `/api/docs/{id}/reextract`             | 重抽取 |
-| POST | `/api/chat`                             | 同步问答，支持 mode=`llm|local|global|hybrid|naive|mix|bypass|exact` |
-| POST | `/api/chat/stream`                      | 流式问答（NDJSON） |
-| GET  | `/api/chunks/{chunkId}/detail`          | 块原文（仅查询） |
-| GET  | `/api/topics/{id}/graph/subgraph`       | 主题子图（Neo4j 按 `topic_<id>` label 切片） |
-| POST | `/api/admin/log/ingest`                 | llm-service 等外部服务推日志到 service_log |
+|---|---|---|
+| GET/POST | `/api/topics` | 列主题 / 建主题 |
+| GET | `/api/topics/{id}/stats` | 主题统计（Redis 缓存） |
+| GET | `/api/topics/{id}/graph` | 主题图（Neo4j 按 label 切片） |
+| POST | `/api/docs/upload` | 上传文档（入队抽取） |
+| POST | `/api/docs/{id}/reextract` | 重抽取 |
+| GET | `/api/docs/by-file` | 按文件名反查文档 |
+| GET | `/api/chunks/corpus` | 块级语料（BM25 数据源） |
+| POST | `/api/chat/stream` | 流式问答（SSE） |
+| GET | `/api/pipeline/{runId}` | 管线进度 |
+| GET | `/api/admin/log` | 统一日志视图 |
 
-完整端点：`../docs/01-backend.md`（本地文档，不入库）。
+问答模式：`mix` / `mix_bm25` / `naive_bm25` / `bm25` / `hybrid` / `local` / `global` / `naive` / `exact` / `llm`。
 
 ---
 
@@ -80,37 +83,17 @@ npm run build
 
 ```
 easygraph/
-├── docker-compose.yml         # 12 个服务（neo4j / qdrant / mysql / redis / minio / elasticsearch / rabbitmq / postgres / lightrag / llm-service / backend / frontend）
-├── backend/                   # Spring Boot 3.3.5 + Java 23 + Flyway + langchain4j
-├── frontend/                  # Vue3 + Element Plus + Vite
-├── llm-service/               # FastAPI + langgraph（LLM 统一网关，备用）
-├── lightrag/lightrag/         # upstream LightRAG fork（含 prompt.py 热加载改造，随仓库提交）
-├── minio/                     # MinIO 源码 + build 脚本（源码随仓库提交，便于离线构建镜像；许可证 AGPL-3.0）
-├── data/demo/                 # 演示用 Markdown 语料
-└── README.md / VERIFY.md / DEPLOY.md
+├── docker-compose.yml         # 12 个服务，唯一部署入口
+├── local-start.ps1            # 构建 4 个镜像 → 启动 → 自检
+├── backend/                   # Spring Boot 3.3.5 + Java 23 + MyBatis-Plus + Flyway(V1~V13)
+├── frontend/                  # Vue 3 + Element Plus + Vite + nginx
+├── llm-service/               # FastAPI + langgraph，所有 AI 能力与 BM25
+├── lightrag/lightrag/         # LightRAG fork（prompt 热加载改造）
+├── minio/                     # MinIO 源码（离线构建，AGPL-3.0）
+├── scripts/                   # 演示数据构建脚本
+└── data/demo/                 # 演示语料（大学物理）
 ```
 
-包名 `com.lightrag.easygraph`：与制品名、容器名保持一致，不带任何版本号后缀。
-
----
-
-## 6. 文档索引
-
-详细技术文档（后端 / 前端 / 配置 / 中间件 / 错误码 / 交接）放在**仓库外**的
-`../docs/`（与 `.env` 同级的项目根目录），已在 `.gitignore` 中排除，随本地环境维护。
-
-| 文档 | 干什么 |
-| --- | --- |
-| `../docs/01-backend.md` | 后端架构 + 13 个 Controller 端点 + Neo4j 标签切片机制 + 逐文件清单 |
-| `../docs/02-frontend.md` | 前端路由、组件与逐文件清单 |
-| `../docs/03-config.md` | compose / 环境变量 / Dockerfile / nginx 缓存策略 |
-| `../docs/05-ask-modes.md` | 问答模式的原理 + 代码链路 |
-| `../docs/06-cache-and-perf.md` | nginx 静态缓存 + Redis 加速 + RabbitMQ 队列 |
-| `../docs/07-middleware-landscape.md` | 中间件全景：12 个中间件各存什么、谁写谁读、卷与端口、排障速查 |
-| `../docs/08-ai-and-llm.md` | AI 能力全景：执行主体 + 能力入口 + 可调参数 |
-| `../docs/09-error-codes-and-fallback.md` | 错误码体系 + 兜底话术 + 前端双层展示 |
-| `../docs/10-llm-service.md` | LLM-Service 详解：提示词、端点、问答子管道、配置与排障 |
-| `../docs/CODE_NOTES_INDEX.md` | 代码改动位置索引 |
-| `../docs/USER_GUIDE.md` | 使用与上手手册 |
-| `../docs/COMPLETE-HANDOFF.md` | 完整交接清单 |
-| `VERIFY.md` | 部署后跑一遍的验证步骤 |
+端口：前端 12800 / llm-service 18000 / LightRAG 19621 / MySQL 33308 / PostgreSQL 5433 /
+Qdrant 16335 / Neo4j 17476+17689 / Redis 6391 / RabbitMQ 5673+15673 / MinIO 19000+19001 /
+Elasticsearch 19200。backend 仅内网 11450，不发布。

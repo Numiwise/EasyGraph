@@ -176,11 +176,9 @@ lightrag-deploy/
 │   ├── lightrag/                  # upstream LightRAG fork（prompt 热加载改造，随仓库提交）
 │   ├── minio/                     # MinIO 源码 + 构建脚本（随仓库提交，许可证 AGPL-3.0）
 │   ├── scripts/                   # demo 数据构建脚本
-│   ├── data/demo/                 # 演示用 Markdown 语料
-│   ├── README.md                  # 详细项目说明（从这里开始看）
-│   ├── DEPLOY.md                  # 逐步部署记录
-│   └── VERIFY.md                  # 部署后验证步骤
-├── docs/                          # 本地技术文档（gitignore，不提交）
+│   ├── data/demo/                 # 演示语料（大学物理 4 篇 Markdown）
+│   └── README.md                  # 子项目速览
+├── docs/PROJECT_GUIDE.md          # 完整技术手册（架构 / 目录 / 设计 / 流程 / 排障）
 ├── .env.example                   # 环境变量模板（复制成 .env 使用）
 ├── THIRD_PARTY_NOTICES.md         # 第三方组件清单与开源许可说明
 ├── LICENSE                        # 本项目 MIT 许可
@@ -211,10 +209,18 @@ Neo4j 标签 `topic_<id>` / `sub_<id>` 切片，前端按标签取子图。
 `processing` 列表。队列设 `x-max-length`，满时拒绝投递，接口返回 503。
 Redis 只保留图缓存与抽取占用锁。
 
-### 双通道 LLM
+### 所有 AI 能力收口到 llm-service
 
-`LlmClient` 优先走 `llm-service`（18000）；`ping()` 失败时回退到
-langchain4j 直连 OpenAI 兼容端点。网关挂掉不影响问答可用性。
+Java 壳不持有提示词、不直连模型，所有生成、重排、描述、归类、摘要、关键词检索
+都经 `LlmServiceClient` 调 `llm-service`（18000）；真实模型 Key 只存在于该容器。
+LightRAG 的 LLM / Embedding / Rerank 也指向它的 `/v1/*` 代理。
+
+### 多路召回：图谱 + 向量 + BM25 关键词
+
+`llm-service` 用 `bm25s` 建持久化倒排索引（`jieba` 中文分词），索引落
+`easygraph_llm_storage` 卷，重启直接加载；语料由 Java 的 `/api/chunks/corpus`
+提供，文档抽取完成自动重建。问答支持 `mix` / `mix_bm25` / `naive_bm25` /
+`bm25` / `hybrid` / `local` / `global` / `naive` / `exact` / `llm` 十种模式。
 
 ### 提示词归档 + 热加载
 
@@ -226,19 +232,13 @@ LightRAG 侧热加载，无需重启容器。
 
 ## 文档索引
 
-先看 [easygraph/README.md](easygraph/README.md)，再看具体篇目。
-
-> 详细文档（`docs/`）放在仓库根目录、与 `.env` 同级，**已在 `.gitignore` 中排除**，
-> 属于本地技术笔记，不随仓库分发；clone 下来只有 README / DEPLOY / VERIFY 三份交付文档。
-
 | 文档 | 内容 |
 |---|---|
-| [easygraph/README.md](easygraph/README.md) | 服务职责、端点清单、命名约定、构建方式 |
-| [VERIFY.md](easygraph/VERIFY.md) | 部署后验证步骤（健康检查 / 检索 / 抽取 / 问答） |
-| [DEPLOY.md](easygraph/DEPLOY.md) | 逐步部署记录（镜像构建顺序、踩坑） |
-| `docs/01-backend.md` | 本地文档：后端架构、Controller 端点、管线与队列、Neo4j 切片 |
-| `docs/03-config.md` | 本地文档：compose、环境变量、Dockerfile、nginx 缓存 |
-| `docs/07-middleware-landscape.md` | 本地文档：12 个中间件各存什么、谁写谁读、排障速查 |
+| [docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md) | **完整技术手册**：项目定位、目录地图、存储分工、核心设计、四条主流程、十种问答模式与 BM25、前端、llm-service、错误码、部署运维、使用手册、改代码索引、已知限制 |
+| [easygraph/README.md](easygraph/README.md) | 子项目速览：启动命令、命名约定、关键 API |
+| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 第三方组件与开源许可 |
+
+先读技术手册；要动手时直接查手册第 14 节「按任务找代码」。
 
 ---
 

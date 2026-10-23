@@ -154,6 +154,8 @@ import { ElMessage } from 'element-plus';
 import { wsMeta } from '../../composables/useNeo4j.js';
 // 从 composables/useLightragApi.js 引入 splitSep / openOriginal
 import { splitSep, openOriginal } from '../../composables/useLightragApi.js';
+// 由文件路径精确反查文档 id：与问答页"查看原文"共用同一套逻辑
+import { resolveDocIdByPath } from '../../utils/docLink.js';
 // EasyGraph 主题/子图选择器要用的主题 API（列主题 + 列子图）+ 图端点
 import { listTopics, listSubTopics, getTopicGraph } from '../../composables/useTopics.js';
 // 图谱共用工具函数（与 QueryView 共享）：prettifyKey / extractExtraProps / formatPropValue /
@@ -667,7 +669,7 @@ async function onTraceChange(qaId) {
  *  且"跳到原文页签，而不是块页签"）
  * ============================================================
  * 流程：
- *   1) 用文件名（fp）查文档列表（pageSize=1 只取第一条匹配）
+ *   1) 用 /api/docs/by-file 精确反查文档 id（先带当前主题，查不到再去掉主题兜底）
  *   2) 找到 → 跳 /doc/<id>?tab=origin（新页签，直接置原文页签）
  *   3) 找不到文档记录 → 降级用 openOriginal() 调后端透传文件
  *      （兜底不会到这，除非 lightrag-internal 这种文档未建库）
@@ -677,20 +679,15 @@ async function openOriginalFile(fp) {
   if (!fp) return;
   // 查文档 + 打开原文的过程中任何一步都可能失败，统一在这里兜住
   try {
-    // 用文件名查文档列表（pageSize=1 只取第一条匹配）
-    const params = new URLSearchParams({ search: fp, pageSize: '1' });
-    // 请求文档列表接口，用文件名做模糊搜索
-    const r = await fetch('/api/docs?' + params.toString());
-    // 解析响应体，后面取第一条匹配记录
-    const j = await r.json();
-    // 后端约定 { files: [...] }，这里只关心第一条
-    const doc = j && j.files && j.files[0];
+    // 用 /api/docs/by-file 精确反查（比按文件名模糊搜索可靠，不会命中同名文件的错误记录）
+    // ws 可能是 topicId 或 subTopicId：带它查不到时函数内部会自动去掉主题再查一次
+    const docId = await resolveDocIdByPath(fp, ws.value);
     // 真找到了文档记录（带 id 才算）
-    if (doc && doc.id) {
-      // 找到 → 跳文档详情页 + 原文页签（用户最新要求）
+    if (docId) {
+      // 找到 → 跳文档详情页 + 原文页签（用户要求：点"查看原文"必须落在原文，不是文档列表）
       //   DocDetailView 在 onMounted 时会读取 ?tab= 直接激活 origin 页签，
       //   用户不会看到从 chunks 闪到 origin 的过程。
-      openTab('/doc/' + encodeURIComponent(doc.id) + '?tab=origin');
+      openTab('/doc/' + encodeURIComponent(docId) + '?tab=origin');
     // 文档库里没有这条记录
     } else {
       // 未找到文档记录 → 降级：用旧方式尝试打开原文

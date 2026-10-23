@@ -351,6 +351,8 @@ import { loadChatParams } from '../../composables/useChatParams.js';
 import HistoryDrawer from '../../components/chat/HistoryDrawer.vue';
 // 聊天主体（消息列表 + 输入框）：对外 expose 滚动容器和聚焦输入框的方法
 import ChatPane from '../../components/chat/ChatPane.vue';
+// 由文件路径反查文档 id：引用角标与"查看原文"共用同一套定位逻辑
+import { resolveDocIdByPath } from '../../utils/docLink.js';
 
 /* ============================================================
  * vis-network 异步加载
@@ -759,14 +761,24 @@ function goHome() { router.push('/'); }
 // 导航：跳到图谱视图（页面级跳转，新开页签——用户要求）
 function goGraph() { openTab('/graph/' + ws.value); }
 
-// 打开原文（chunk 旁的按钮）：openOriginal 自己处理 _origin、docx 等
+// 打开原文（chunk 旁的按钮）：优先打开该文档详情页的"原文"页签
 async function openOriginalFile(fp) {
   // 没有文件路径就没法打开：直接返回，避免拼出无效链接
   if (!fp) return;
-  // 优先走 openOriginal：它会自己处理 _origin 原始网页、docx 等各种格式
+  // 1) 先按文件名反查文档台账 id：命中就打开这份文档的详情页，
+  //    并用 ?tab=origin 直接落在"原文"页签（与正文 [n] 引用的跳转保持一致）
+  const docId = await resolveDocIdByPath(fp, primaryTopicId.value);
+  // 查到 id：新页签打开文档详情，用户看到的是原文而不是文档列表
+  if (docId) {
+    openTab('/doc/' + encodeURIComponent(docId) + '?tab=origin');
+    return;
+  }
+  // 2) 台账里没有记录（文件未入库 / 路径异常）才退回原始网页
   const ok = await openOriginal(fp, ws.value);
-  // 打开失败（比如原始文件不存在）就退回 DocView 在线预览，保证用户至少能看到内容
-  if (!ok) openDoc(fp);
+  // 原始网页能打开就到此为止
+  if (ok) return;
+  // 3) 最后才退回文档管理页按文件名过滤，保证按钮不会点了没反应
+  openDoc(fp);
 }
 // 新页签打开 DocView 预览（页面级跳转——用户要求全部开新页签）
 function openDoc(fp) {
@@ -1211,36 +1223,8 @@ function closeHistory() {
   });
 }
 
-/**
- * resolveDocIdByPath —— 用引用里的 file_path 反查 topic_file.id。
- * 找到返回文档 id，找不到返回 null（调用方退回旧的打开逻辑）。
- */
-async function resolveDocIdByPath(fp) {
-  // 单次查询封装：withTopic=true 时带上当前主主题做优先匹配
-  const ask = async (withTopic) => {
-    // path 是 LightRAG 的 file_path，可能带目录前缀；后端只取 basename 做匹配
-    const qs = new URLSearchParams({ path: fp });
-    // 同一份文件可能被多个主题引用：优先命中当前主主题下的那条
-    if (withTopic && primaryTopicId.value) qs.set('topicId', primaryTopicId.value);
-    // 后端接口：GET /api/docs/by-file → {ok, id, filename, topicId}
-    const r = await fetch('/api/docs/by-file?' + qs.toString());
-    // HTTP 失败按"没查到"处理
-    if (!r.ok) return null;
-    // 解析响应：ok=true 且带 id 才算查到
-    const j = await r.json();
-    return (j && j.ok && j.id) ? j.id : null;
-  };
-  try {
-    // 第一轮：带主题查，命中同一主题下的那份文档
-    const hit = await ask(true);
-    if (hit) return hit;
-    // 第二轮：会话主题与台账主题不一致时，去掉主题过滤再查一次
-    return await ask(false);
-  } catch (e) {
-    // 网络异常 / JSON 解析失败都走兜底，不影响主流程
-    return null;
-  }
-}
+// 引用角标与"查看原文"按钮共用 utils/docLink.js 里的反查逻辑：
+// 先带当前主主题查，再不带主题兜底；查到就打开文档详情页的原文页签。
 
 // 点击 [n] 引用：打开这份文档的详情页，并直接落在"原文"页签
 async function openRef(n) {
@@ -1256,7 +1240,7 @@ async function openRef(n) {
     return;
   }
   // 先把 file_path 反查成文档 id：查到就开"这份文档"的详情页
-  const docId = await resolveDocIdByPath(ref.file_path);
+  const docId = await resolveDocIdByPath(ref.file_path, primaryTopicId.value);
   // 查到 id：新页签打开 /doc/{id}?tab=origin，进页即显示原文页签
   if (docId) {
     openTab('/doc/' + encodeURIComponent(docId) + '?tab=origin');

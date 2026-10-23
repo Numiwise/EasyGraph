@@ -258,7 +258,8 @@ defineExpose({ scrollEl, textareaEl: () => inputComp.value?.textarea, focusInput
   min-height: 0;
   overflow-y: auto;
   padding: 18px 20px;
-  background: var(--surface);
+  /* 浅灰蓝底：让白色 AI 卡片与深蓝用户气泡都能拉开层次 */
+  background: #f6f8fc;
 }
 
 /* 气泡列表 */
@@ -299,7 +300,8 @@ defineExpose({ scrollEl, textareaEl: () => inputComp.value?.textarea, focusInput
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
-  max-width: 78%;
+  /* AI 回答经常包含表格 / 公式 / 图，给足宽度，避免频繁横向滚动 */
+  max-width: 88%;
   min-width: 0;
 }
 /* 回答下方的小动作区（模式标签 + 看 AI 走过的图） */
@@ -313,25 +315,32 @@ defineExpose({ scrollEl, textareaEl: () => inputComp.value?.textarea, focusInput
 /* 模式标签：小号描边样式，悬停可看该模式的通俗解释 */
 .mode-tag { font-size: 11.5px; cursor: help; }
 .bubble {
-  max-width: 78%;
-  padding: 10px 14px;
-  border-radius: 12px;
-  font-size: 13.5px;
-  line-height: 1.7;
+  max-width: 88%;
+  padding: 11px 15px;
+  border-radius: 14px;
+  font-size: 14px;
+  line-height: 1.8;
   word-break: break-word;
 }
 /* 气泡在 bubble-col 里时宽度由列决定，不再重复限制百分比 */
 .bubble-col .bubble { max-width: 100%; }
+/* 用户消息：品牌深蓝实底 + 白字，与 AI 的浅色卡片形成明确对比 */
 .bubble.user {
-  background: var(--primary-soft);
-  color: var(--text-1);
-  border-top-right-radius: 4px;
+  max-width: 76%;
+  background: linear-gradient(135deg, #2d7bf0, #1857c0);
+  color: #ffffff;
+  border: 1px solid #1857c0;
+  border-radius: 14px 14px 4px 14px;
+  box-shadow: 0 4px 12px rgba(24, 87, 192, .22);
 }
+/* AI 回答：白色纸面 + 左侧主色书脊 + 轻投影，接近论文卡片的阅读观感 */
 .bubble.ai {
-  background: var(--surface-2);
+  background: #ffffff;
   color: var(--text-1);
   border: 1px solid var(--border);
-  border-top-left-radius: 4px;
+  border-left: 3px solid var(--primary);
+  border-radius: 4px 14px 14px 14px;
+  box-shadow: 0 2px 10px rgba(15, 26, 42, .06);
 }
 .bubble.ai :deep(.cite) {
   color: var(--primary);
@@ -343,15 +352,15 @@ defineExpose({ scrollEl, textareaEl: () => inputComp.value?.textarea, focusInput
   text-decoration: underline;
 }
 /* Markdown 正文：字号跟随气泡，首尾元素去掉多余外边距，避免气泡上下留白过大 */
-.bubble.ai :deep(.md-body) { font-size: 13.5px; line-height: 1.7; }
+.bubble.ai :deep(.md-body) { font-size: 14px; line-height: 1.9; }
 .bubble.ai :deep(.md-body > :first-child) { margin-top: 0; }
 .bubble.ai :deep(.md-body > :last-child) { margin-bottom: 0; }
-/* KaTeX 块级公式：允许横向滚动，避免长公式把气泡撑破 */
+/* KaTeX 块级公式：与全局卡片样式一致，长公式可横向滚动 */
 .bubble.ai :deep(.katex-display) {
-  margin: 6px 0;
+  margin: 0.9em 0;
+  padding: 0.7em 1em;
   overflow-x: auto;
   overflow-y: hidden;
-  padding: 2px 0;
 }
 
 /* ============================================================

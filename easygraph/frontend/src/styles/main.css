@@ -251,8 +251,10 @@ label.lbl { font-size: 12px; color: var(--chrome-dim); }
  * ============================================================ */
 .md-body {
   color: var(--text-1);
-  line-height: 1.85;
+  /* 字号不写死：由所在容器决定（AI 气泡 14px / 文档原文继承各自字号） */
+  line-height: 1.9;
   word-break: break-word;
+  letter-spacing: .01em;
   /* marked 输出的是普通 HTML，空白交给浏览器折叠（覆盖旧版 pre-wrap 容器） */
   white-space: normal;
 }
@@ -260,26 +262,39 @@ label.lbl { font-size: 12px; color: var(--chrome-dim); }
 .md-body > :first-child { margin-top: 0; }
 .md-body > :last-child { margin-bottom: 0; }
 
-/* 段落与标题 */
-.md-body p { margin: 0 0 .75em; }
+/* 段落与标题：小标题带左侧色条，形成论文式小节层次 */
+.md-body p { margin: 0 0 .85em; }
 .md-body h1, .md-body h2, .md-body h3,
 .md-body h4, .md-body h5, .md-body h6 {
-  margin: 1.1em 0 .5em;
-  font-weight: 700;
-  line-height: 1.4;
+  margin: 1.35em 0 .6em;
+  font-weight: 800;
+  line-height: 1.45;
   color: var(--text-1);
 }
-.md-body h1 { font-size: 1.5em; }
-.md-body h2 { font-size: 1.3em; }
-.md-body h3 { font-size: 1.14em; }
-.md-body h4 { font-size: 1.05em; }
-.md-body h5, .md-body h6 { font-size: 1em; }
+.md-body h1 {
+  font-size: 1.42em;
+  padding-bottom: .35em;
+  border-bottom: 1px solid var(--border);
+}
+.md-body h2 {
+  font-size: 1.24em;
+  padding-left: .55em;
+  border-left: 3px solid var(--primary);
+}
+.md-body h3 {
+  font-size: 1.08em;
+  padding-left: .55em;
+  border-left: 3px solid #8fb4f5;
+  color: var(--primary-strong);
+}
+.md-body h4 { font-size: 1.02em; }
+.md-body h5, .md-body h6 { font-size: 1em; color: var(--text-2); }
 
 /* 列表 */
-.md-body ul, .md-body ol { margin: .35em 0 .8em; padding-left: 1.5em; }
-.md-body li { margin: .22em 0; }
+.md-body ul, .md-body ol { margin: .45em 0 .9em; padding-left: 1.45em; }
+.md-body li { margin: .3em 0; }
 .md-body li > p { margin: 0 0 .3em; }
-.md-body li::marker { color: var(--primary); }
+.md-body li::marker { color: var(--primary); font-weight: 700; }
 /* GFM 任务列表：隐藏默认圆点，复选框与文字对齐 */
 .md-body li.task-list-item { list-style: none; margin-left: -.4em; }
 .md-body input[type="checkbox"] { margin-right: .4em; }
@@ -294,14 +309,14 @@ label.lbl { font-size: 12px; color: var(--chrome-dim); }
 .md-body a.md-link:hover { color: var(--primary-strong); }
 .md-body img { max-width: 100%; height: auto; border-radius: 6px; margin: .4em 0; }
 
-/* 引用块 */
+/* 引用块：论文式摘引，左侧粗色条 + 浅蓝底 */
 .md-body blockquote {
-  margin: .6em 0;
-  padding: .4em .9em;
-  border-left: 3px solid var(--primary);
-  background: var(--surface-2);
+  margin: .8em 0;
+  padding: .65em 1em;
+  border-left: 4px solid var(--primary);
+  background: linear-gradient(90deg, var(--primary-soft), #ffffff);
   color: var(--text-2);
-  border-radius: 0 6px 6px 0;
+  border-radius: 0 8px 8px 0;
 }
 .md-body blockquote > :last-child { margin-bottom: 0; }
 
@@ -365,30 +380,51 @@ label.lbl { font-size: 12px; color: var(--chrome-dim); }
   color: inherit;
 }
 
-/* 表格：外层可横向滚动，避免宽表撑破气泡 */
+/* 表格：白底卡片 + 主色表头 + 斑马纹 + hover 行，宽表可横向滚动 */
 .md-body table {
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   width: 100%;
-  margin: .6em 0 .9em;
-  font-size: .92em;
+  margin: .8em 0 1em;
+  font-size: .93em;
   display: block;
   overflow-x: auto;
-}
-.md-body thead { background: var(--surface-2); }
-.md-body th, .md-body td {
   border: 1px solid var(--border);
-  padding: 6px 10px;
+  border-radius: 8px;
+  background: #ffffff;
+}
+.md-body thead { background: var(--primary-soft); }
+.md-body th, .md-body td {
+  border: none;
+  border-bottom: 1px solid var(--border);
+  padding: 8px 12px;
   text-align: left;
   vertical-align: top;
 }
-.md-body th { font-weight: 700; color: var(--text-1); }
-.md-body tbody tr:nth-child(even) td { background: rgba(148, 163, 184, .08); }
+.md-body th {
+  font-weight: 700;
+  color: var(--primary-strong);
+  white-space: nowrap;
+}
+.md-body tbody tr:last-child td { border-bottom: none; }
+.md-body tbody tr:nth-child(even) td { background: #f8faff; }
+.md-body tbody tr:hover td { background: #eef5ff; }
 
-/* 公式：块级公式允许横向滚动，长公式不会把容器撑破 */
-.md-body .katex-display { margin: .6em 0; padding: 2px 0; overflow-x: auto; overflow-y: hidden; }
+/* 公式：行内保持正文节奏；块级公式单独成卡片，居中且可横向滚动 */
+.md-body .katex { font-size: 1.02em; }
+.md-body .katex-display {
+  margin: .9em 0;
+  padding: .7em 1em;
+  background: #f8faff;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.md-body .katex-display > .katex { font-size: 1.1em; }
 
-/* Mermaid：源码态是浅色代码块，渲染成功后居中显示 SVG */
-.md-body .md-mermaid { margin: .6em 0; }
+/* Mermaid：源码态是浅色代码块，渲染成功后放进白底卡片并居中 */
+.md-body .md-mermaid { margin: .9em 0; }
 .md-body pre.mermaid {
   margin: 0;
   padding: 10px 12px;
@@ -403,7 +439,10 @@ label.lbl { font-size: 12px; color: var(--chrome-dim); }
 .md-body .md-mermaid-svg {
   overflow-x: auto;
   text-align: center;
-  padding: 4px 0;
+  padding: 12px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 10px;
 }
 .md-body .md-mermaid-svg svg { max-width: 100%; height: auto; }
 /* 渲染失败：保留源码并给一条明确提示 */
