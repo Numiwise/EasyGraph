@@ -11,19 +11,19 @@
 -->
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
         "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
-<mapper namespace="com.lightrag.v4.repository.mapper.SubTopicMapper">
+<mapper namespace="com.lightrag.easygraph.repository.mapper.SubTopicMapper">
 
     <!--
       selectByTopicId 实现
       id 必须等于接口方法名 selectByTopicId。
-      resultType = com.lightrag.v4.domain.SubTopic
+      resultType = com.lightrag.easygraph.domain.SubTopic
         —— 每行映射成 SubTopic 对象。
       SQL：
         SELECT * FROM sub_topic
         WHERE topic_id = #{topicId}
         ORDER BY order_idx ASC
     -->
-    <select id="selectByTopicId" resultType="com.lightrag.v4.domain.SubTopic">
+    <select id="selectByTopicId" resultType="com.lightrag.easygraph.domain.SubTopic">
         SELECT id,
                topic_id,
                name,
@@ -32,6 +32,8 @@
                lightrag_instance_id,
                neo4j_label,
                status,
+               is_system,
+               icon,
                updated_at
         FROM sub_topic
         WHERE topic_id = #{topicId}

@@ -1,5 +1,7 @@
 /* ============================================================
- * entityTypePalette.js —— 实体类型全局配色板（V2.3）
+ * entityTypePalette.js —— 实体类型全局配色板（唯一配色来源）
+ *   注：这里的"全局"指全站共用一套（不按主题/页面各自配），早期按页面
+ *   各写一份配色的做法已废弃，统一收敛到本文件。
  * ------------------------------------------------------------
  * 业务背景：
  *   用户最新要求："未来新增主题，每个主题都有自己实体类型，对应图例配色如何，
@@ -28,43 +30,70 @@
  *   bg = 浅色背景（rgb ≈ 245-250 范围）；fg = 主色（饱和度中等，亮度足够深）
  *   兼顾深色背景（白字）和浅色背景（深字）都能用
  */
+// 预置色板：顺序决定 hash 兜底时的分色结果，调整顺序会改变未收录类型的颜色
 export const ENTITY_TYPE_PALETTE = [
   // 红系 - 人物 / 角色
+  // 人物：最常用的核心实体，用红系浅粉底 + 正红字，在图例里第一眼就能找到
   { type: '人物',   bg: '#fee2e2', fg: '#dc2626' },
+  // 角色：比"人物"偏虚拟身份，用再淡一点的玫瑰红，与人物同色系但可区分
   { type: '角色',   bg: '#ffe4e6', fg: '#e11d48' },
   // 橙系 - 朝代 / 时代
+  // 朝代：时间跨度类实体，用浅橙底 + 深橙字，暖色暗示"很久以前"
   { type: '朝代',   bg: '#ffedd5', fg: '#ea580c' },
+  // 事件：突发、有节点属性的实体，用更饱和一点的橙色，和朝代区分开
   { type: '事件',   bg: '#fed7aa', fg: '#c2410c' },
   // 黄系 - 制度 / 文化
+  // 制度：规则类实体，浅黄底 + 土黄字，观感偏"文书"
   { type: '制度',   bg: '#fef3c7', fg: '#ca8a04' },
+  // 官职：与制度相邻但偏身份，用更深一点的琥珀色避免与制度撞色
   { type: '官职',   bg: '#fde68a', fg: '#b45309' },
   // 绿系 - 地点 / 路线
+  // 地点：空间类实体，浅绿底 + 翠绿字，符合"地图/地理"的心理预期
   { type: '地点',   bg: '#d1fae5', fg: '#059669' },
+  // 城市：地点的下级概念，用青绿底区分于普通地点
   { type: '城市',   bg: '#ccfbf1', fg: '#0d9488' },
+  // 路线：连接两地的东西，用偏黄的草绿，和图谱里的边颜色呼应
   { type: '路线',   bg: '#dcfce7', fg: '#16a34a' },
   // 青系 - 机构 / 组织
+  // 机构：有实体的组织，浅青底 + 青蓝字，冷色显得正式
   { type: '机构',   bg: '#cffafe', fg: '#0891b2' },
+  // 组织：比机构更宽泛，用同底不同字色，靠文字色深浅区分
   { type: '组织',   bg: '#cffafe', fg: '#0e7490' },
   // 蓝系 - 文献 / 诗词 / 著作
+  // 文献：资料类实体，浅蓝底 + 蓝字，最容易被识别为"参考资料"
   { type: '文献',   bg: '#dbeafe', fg: '#2563eb' },
+  // 诗词：文艺类内容，用偏靛蓝的底色，与文献同系但带一点紫
   { type: '诗词',   bg: '#e0e7ff', fg: '#4f46e5' },
+  // 著作：成书的作品，用更深的蓝字，强调"重量级资料"
   { type: '著作',   bg: '#dbeafe', fg: '#1d4ed8' },
   // 紫系 - 典故 / 神话
+  // 典故：成语/故事来源，浅紫底 + 紫字，带"文学典藏"的联想
   { type: '典故',   bg: '#f3e8ff', fg: '#9333ea' },
+  // 传说：虚实难辨的内容，用更淡的紫底 + 深紫字，与典故区分
   { type: '传说',   bg: '#faf5ff', fg: '#7e22ce' },
   // 粉系 - 民俗 / 习俗
+  // 民俗：民间文化，浅粉底 + 玫红字，与人物红系拉开明度差
   { type: '民俗',   bg: '#fce7f3', fg: '#be185d' },
+  // 习俗：与民俗同底不同字色，靠粉的深浅区分两类相近概念
   { type: '习俗',   bg: '#fce7f3', fg: '#db2777' },
   // 棕系 - 产品 / 品种 / 物品
+  // 产品：人造物，浅米黄底 + 棕字，像"货架标签"
   { type: '产品',   bg: '#fef3c7', fg: '#a16207' },
+  // 品种：农业/生物分类，用更黄的底 + 深棕字，和产品区分
   { type: '品种',   bg: '#fef9c3', fg: '#854d0e' },
+  // 物品：泛指器物，与产品同底但字色更深，保证同屏可分辨
   { type: '物品',   bg: '#fef3c7', fg: '#92400e' },
   // 灰蓝 - 技术 / 产业 / 概念
+  // 技术：方法论类实体，浅天蓝底 + 深青字，观感偏"工程"
   { type: '技术',   bg: '#e0f2fe', fg: '#0369a1' },
+  // 产业：比技术更宏观，用略亮的蓝字区分层级
   { type: '产业',   bg: '#e0f2fe', fg: '#0284c7' },
+  // 概念：抽象词汇，用中性灰蓝，避免抢走其它实体的视觉焦点
   { type: '概念',   bg: '#f1f5f9', fg: '#475569' },
   // 兜底
+  // 其他：类型未知时的最终落点，中性灰最不干扰阅读
   { type: '其他',   bg: '#e2e8f0', fg: '#475569' }
+// 色板数组收尾：新增实体类型时往上面按色系追加 {type, bg, fg} 三项即可
 ];
 
 /**
@@ -76,14 +105,21 @@ export const ENTITY_TYPE_PALETTE = [
  * @returns {{bg: string, fg: string, type: string}}
  */
 export function entityTypeColor(t) {
-  // 1) 精确匹配
+  // 1) 精确匹配：先查预置表，命中直接返回（性能最好的路径）
+  // 有类型名才查表：空字符串/undefined 直接走下面的 hash 兜底，省一次数组遍历
   if (t) {
+    // 全表线性查找同名类型；色板只有二十来条，线性查找的开销可忽略
     const hit = ENTITY_TYPE_PALETTE.find(p => p.type === t);
+    // 命中预置类型：直接复用那对 bg/fg，保证标签、图例、节点三处颜色完全一致
     if (hit) return hit;
   }
-  // 2) 兜底：hashStr 选一个相近色相
+  // 2) 兜底：hashStr 选一个相近色相；同一类型名每次算出的索引相同 → 颜色稳定不闪变
+  // 先取绝对值再取模，避免 hash 为负导致下标越界；同一类型名永远落到同一个色板槽位
   const idx = Math.abs(hashStr(String(t || ''))) % ENTITY_TYPE_PALETTE.length;
+  // 取出兜底槽位里的那对颜色
   const pick = ENTITY_TYPE_PALETTE[idx];
+  // type 字段回填原类型名（空时用 '其他'），方便上层显示 label
+  // 同时把 bg/fg 摊平成新对象，避免上层误改到共享的色板常量
   return { bg: pick.bg, fg: pick.fg, type: t || '其他' };
 }
 
@@ -92,8 +128,12 @@ export function entityTypeColor(t) {
  *   djb2 / java-style 31 倍数 hash；简单稳定，前端够用
  */
 export function hashStr(s) {
+  // h 从 0 起步；|0 把结果截断回 32 位有符号整数，防止超出 Number 精度后不稳定
   let h = 0;
+  // 逐字符累乘：h*31 + charCode 是经典 djb2/Java 变体，分布均匀且计算快
+  // 逐个字符滚动计算；|0 每步都截断成 32 位整数，保证不同机器算出的结果一致
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+  // 返回有符号整数，调用方再取绝对值取模落槽位
   return h;
 }
 
@@ -106,7 +146,11 @@ export function hashStr(s) {
  * @returns {{background: string, border: string}}
  */
 export function graphNodeColor(t) {
+  // 复用 entityTypeColor：保证节点颜色与标签/图例完全一致（"一套颜色"的约束点）
+  // 节点、标签、图例都走同一个函数，改色板时三处同步变化，不会出现"图例一个色、节点另一个色"
   const c = entityTypeColor(t);
+  // 映射成 vis-network 的 options.color 结构：浅底填充 + 主色描边
+  // vis-network 只认 background/border 这两个字段名，不能直接把 bg/fg 传进去
   return { background: c.bg, border: c.fg };
 }
 
@@ -115,9 +159,15 @@ export function graphNodeColor(t) {
  *   因为关系类型太多 + 图谱边需要区分性强，沿用原 palette 7 色 hash）
  */
 export function graphEdgeColor(rel) {
+  // 没有关系名时给浅灰，避免 undefined 参与运算后颜色随机
   if (!rel) return '#cbd5e1';
+  // 边专用的 7 色调色板（关系类型太多，不与实体类型共用以免撞色）
+  // 这七色与实体色板刻意错开色相，保证连线不会被误看成节点
   const palette = ['#94a3b8', '#64748b', '#ef4444', '#f59e0b', '#10b981', '#3b82f6', '#8b5cf6'];
+  // hash 取模保证同一条关系名永远拿到同一颜色（渲染稳定）
+  // 取绝对值防负数下标；取模把任意关系名映射到 0~6 的槽位
   const idx = Math.abs(hashStr(String(rel))) % palette.length;
+  // 返回该关系类型固定对应的颜色值
   return palette[idx];
 }
 
@@ -125,5 +175,7 @@ export function graphEdgeColor(rel) {
  * 导出已用配色给前端调试时方便比对 / 测试
  */
 export function paletteTypes() {
+  // map 只取 type 字段：返回 string[] 供测试断言 / 调试面板展示
+  // 只导出类型名不导出颜色，避免调用方以为可以改这份数组来改配色
   return ENTITY_TYPE_PALETTE.map(p => p.type);
 }

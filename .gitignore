@@ -31,7 +31,7 @@ dist/
 components.d.ts
 auto-imports.d.ts
 
-# ---- Spring Boot / Gradle (V4) ----
+# ---- Spring Boot / Gradle ----
 easygraph/backend/build/
 easygraph/backend/.gradle/
 easygraph/backend/gradle-8.10.2/
@@ -65,6 +65,16 @@ desktop.ini
 # ---- 后端运行日志（Spring Boot 跑出来的本地日志，不入仓库） ----
 backend-bootrun.log
 
-# ---- 嵌套第三方源码（独立 git 仓库，由各自 .git 管理，不入本仓库） ----
-easygraph/lightrag/lightrag/
-easygraph/minio/minio-master/
+# ---- 文档 ----
+# docs/ 下只提交合并后的技术手册；其他本地笔记、草稿不入仓库
+/docs/*
+!/docs/PROJECT_GUIDE.md
+
+# ---- 嵌套第三方源码 ----
+# minio 与 lightrag 都随仓库提交：
+#   - minio 上游源码虽未修改，但本项目的 compose 直接用 easygraph-minio 镜像，
+#     为了让 clone 下来就能构建、不依赖外网拉取，源码一并入库（许可证见 THIRD_PARTY_NOTICES.md）
+#   - lightrag 做过本项目定制改造（prompt 热加载），必须入库
+# 注：若后续只想保留构建产物，可把下面两行取消注释并 git rm -r --cached 对应目录
+# easygraph/minio/minio-master/
+# easygraph/lightrag/lightrag/

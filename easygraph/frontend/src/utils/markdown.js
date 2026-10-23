@@ -1,327 +1,582 @@
 /* ============================================================
- * utils/markdown.js —— 轻量 Markdown 渲染 + 引用归一 + 等待动画
+ * utils/markdown.js —— Markdown 渲染内核（marked + KaTeX + Mermaid + DOMPurify）
  * ------------------------------------------------------------
  * 文件作用：
- *   前端自己写的"迷你 Markdown 渲染器"，不依赖第三方库（marked / markdown-it）。
- *   主要功能：
- *     - mdToHtml(s)              LLM 输出 → 含 [n] cite 哨兵的 HTML（带引用处理）
- *     - renderMarkdown(s)        通用 markdown → HTML（DocView 显示原始资料）
- *     - waitingHtml()            「正在组织答案…」等待动画的 HTML
- *     - normCite(s)（内部）       剥离思考块 + 归一 [n] 编号
+ *   把模型输出 / 原始资料（Markdown 文本）渲染成可直接 v-html 的 HTML。
+ *   相比早期手写的"迷你渲染器"，这里全部交给成熟库：
+ *     - marked        Markdown → HTML（GFM：表格、任务列表、删除线、自动链接…）
+ *     - katex         LaTeX 公式（$...$ 行内 / $$...$$ 块级）
+ *     - mermaid       流程图 / 时序图 / 甘特图（```mermaid 代码块）
+ *     - highlight.js  代码块语法高亮
+ *     - dompurify     对最终 HTML 做 XSS 消毒（模型可能输出 <script>）
  *
- * 设计要点（初学者看这里）：
- *   - 不用真实 DOM，靠 replace() 把一行行文本替换成 HTML 字符串。
- *   - "哨兵"机制：先用不会出现在文本里的特殊字符 \u0000R 包裹引用编号，
- *     等所有 HTML escape / 标签替换完成后再还原成 <span class="cite">。
- *     这样可以避免把 [1] 转义后再替换的麻烦。
- *   - 引用归一：把 LLM 输出的 [REF 5] / REFxx 全部规整成 [n]，
- *     并按"首次出现顺序"重新编号为 [1][2][3]…
+ * 对外导出（保持旧接口名，调用方无需大改）：
+ *   - mdToHtml(s)             AI 回答专用：剥思考块 + 归一 [n] 引用 + 渲染
+ *   - renderMarkdown(s)       通用 Markdown 渲染（原文 / 块内容 / 日志回答）
+ *   - hydrateRichContent(el)  渲染后的 DOM 增强：Mermaid 出图 + 代码块复制按钮
+ *   - waitingHtml(stage)      「正在检索 / 生成 / 收尾」等待动画
+ *   - streamCaretHtml()       流式回答末尾的闪烁光标
  *
+ * 关键设计：
+ *   1) [1][2] 引用仍然保留：marked 的自定义 inline 扩展把 [n] 变成
+ *      <span class="cite" data-ref="n">[n]</span>，data-ref 存原始编号，
+ *      点击/悬浮逻辑（.cite / data-ref）完全不用改。
+ *   2) 公式走"占位符 + 后置回填"：KaTeX 输出是完整 HTML，如果先交给 DOMPurify
+ *      有被裁剪样式的风险，所以先用 @@KATEX_n@@ 占位，消毒完再替换成 KaTeX HTML。
+ *   3) Mermaid 是异步的：渲染函数只输出 <pre class="mermaid">源码</pre>，
+ *      组件挂载 / 数据更新后再调用 hydrateRichContent() 把它变成 SVG。
+ *      这样流式输出过程中不会对"半截 ```mermaid"反复解析导致报错。
  * ============================================================ */
 
-/* ---------- 1) 引用归一：剥离思考块 + 归一 [n] 编号 ----------
- * 内置辅助函数，不导出。被 mdToHtml() 调用。
- */
-function normCite(s) {
-  // 强制转字符串，避免传入 null/undefined 时崩
-  s = String(s);
+// marked：Markdown 解析器。用 Marked 类而不是全局单例，避免影响其它库
+import { Marked } from 'marked';
+// katex：LaTeX → HTML。本地依赖，不联网
+import katex from 'katex';
+// DOMPurify：把 HTML 洗干净，挡住模型输出里的 <script> / onerror 等
+import DOMPurify from 'dompurify';
+// highlight.js：代码块语法高亮。lib/common 只打包常用语言，体积可控
+import hljs from 'highlight.js/lib/common';
 
-  /* ============ 1.1 剥离"思考块" ============
-   * 不同 LLM 输出的"内心 OS"块长得都不一样，我们把常见的几种全部干掉，
-   * 让用户看到的是"干净的答案"。正则说明：
-   *   - ```thinking ... ``` ：Qwen 等用代码块包思考
-   *   - <think>...</think> : 一些模型用 XML 标签
-   *   - «thinking»...«/thinking» : 法语书名号形式（极少）
-   *   - 行首 "### 思考过程 / Thinking Process / 思考" 整段：DeepSeek 等用 markdown 标题
+/* ============================================================
+ * 一、基础工具
+ * ============================================================ */
+
+// HTML 文本转义：用于代码块、Mermaid 源码、属性值等"不能再当标签解析"的场景
+function escapeHtml(s) {
+  return String(s == null ? '' : s)
+    // & 必须第一个替换，否则后面生成的 &lt; 会被二次转义成 &amp;lt;
+    .replace(/&/g, '&amp;')
+    // 左尖括号 → 实体，堵住标签注入
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    // 引号也转：这些值可能被拼进属性
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/* ============================================================
+ * 二、公式：占位符仓库
+ * ------------------------------------------------------------
+ * marked 的解析是同步的，所以模块级仓库 + 每次渲染前清空是安全的。
+ * 为什么要占位：
+ *   KaTeX 输出包含大量 <span style="..."> 与 MathML，DOMPurify 默认会
+ *   保留它们，但为了 100% 不被裁剪，我们等消毒完成后再把占位符换成 HTML。
+ * ============================================================ */
+// 每次渲染的公式仓库：[tex, displayMode]
+let mathStore = [];
+
+// 把一条公式塞进仓库，返回一个"不会出现在正文里"的占位符
+function stashMath(tex, display) {
+  mathStore.push([tex, display]);
+  return '@@KATEX_' + (mathStore.length - 1) + '@@';
+}
+
+// KaTeX 渲染：失败时退化成源码，绝不让整段回答白屏
+function renderKatex(tex, display) {
+  try {
+    return katex.renderToString(tex, {
+      // $$...$$ 走块级（居中、独立成行），$...$ 走行内
+      displayMode: !!display,
+      // 语法错误时渲染成红色原文，而不是抛异常
+      throwOnError: false,
+      // 只输出 HTML（不输出 MathML），体积更小、样式统一（KaTeX CSS 已全局引入）
+      output: 'html',
+      // 宽松模式：允许 \text{} 里的中文等常见写法，避免控制台噪音
+      strict: 'ignore',
+    });
+  } catch (e) {
+    // 极端语法错误：至少把公式源码留给用户看
+    return escapeHtml(tex);
+  }
+}
+
+/* ============================================================
+ * 三、marked 自定义扩展
+ * ============================================================ */
+
+/* 3.0 辅助：判断某个下标是否落在行内代码（`...`）里
+ * 为什么需要：
+ *   marked 的 inline 扩展用 start() 提前"截断"普通文本，让扩展有机会匹配。
+ *   如果 start() 直接返回第一个 $ 的下标，而它恰好在一个 `代码段` 里，
+ *   marked 会先截断文本、再在代码段中间尝试数学公式，把 `$x$` 渲染成公式。
+ *   所以 start() 要跳过代码段里的候选位置。
+ */
+function isInsideCodeSpan(src, idx) {
+  // 从开头扫到 idx，维护"是否在代码段内"
+  let i = 0;
+  while (i < idx) {
+    // 反斜杠转义：跳过下一个字符，避免把 \` 当代码段起点
+    if (src[i] === '\\') { i += 2; continue; }
+    if (src[i] === '`') {
+      // 统计这一串反引号的长度（代码段用等长的反引号闭合）
+      let len = 1;
+      while (src[i + len] === '`') len++;
+      // 往后找等长的闭合串
+      const close = src.indexOf('`'.repeat(len), i + len);
+      // 没有闭合：说明只是普通文本里的一个反引号，继续往后扫
+      if (close === -1) { i += len; continue; }
+      // idx 在闭合串之前 → 落在代码段内部
+      if (idx < close + len) return true;
+      // 否则跳过整个代码段继续找
+      i = close + len;
+      continue;
+    }
+    i++;
+  }
+  return false;
+}
+
+// 在"非代码段"里查找第一个匹配下标；找不到返回 undefined
+function findOutsideCode(src, re) {
+  // 复制成正则的全局版本（start 里传进来的正则可能没有 g）
+  const g = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g');
+  let m;
+  while ((m = g.exec(src))) {
+    if (!isInsideCodeSpan(src, m.index)) return m.index;
+    // 防止零宽匹配导致死循环
+    if (g.lastIndex === m.index) g.lastIndex++;
+  }
+  return undefined;
+}
+
+/* 3.1 块级公式 $$...$$
+ * level: 'block' 表示只在"块起点"尝试匹配，所以不会把正文里的 $ 误判成公式。
+ * 匹配后返回 token，原始文本必须放在 raw 里（marked 靠它推进游标）。
+ */
+const blockMathExt = {
+  name: 'blockMath',
+  level: 'block',
+  // start：告诉 marked 下一个可能的匹配位置；找不到就返回 undefined
+  start(src) {
+    const i = src.indexOf('$$');
+    return i < 0 ? undefined : i;
+  },
+  tokenizer(src) {
+    // 必须从当前位置开头匹配；允许 $$ 前后有空白，公式体可跨行
+    const m = /^\$\$[ \t]*\n?([\s\S]+?)\n?[ \t]*\$\$[ \t]*(?:\n+|$)/.exec(src);
+    if (!m) return undefined;
+    return {
+      type: 'blockMath',
+      // raw 必须覆盖整段（含结尾换行），否则 marked 会把结尾换行再当一次段落
+      raw: m[0],
+      text: m[1].trim(),
+    };
+  },
+  renderer(token) {
+    // 返回占位符，等 DOMPurify 之后统一回填 KaTeX HTML
+    return stashMath(token.text, true);
+  },
+};
+
+/* 3.2 行内公式 $...$
+ * 排除：
+ *   - 转义的 \$
+ *   - $ 后紧跟空白（避免 "价格 $ 5" 被误判）
+ *   - 结尾 $ 前是空白（避免 "$5 到 $10" 整段被吃掉）
+ */
+const inlineMathExt = {
+  name: 'inlineMath',
+  level: 'inline',
+  start(src) {
+    // 找下一个未被转义的 $（跳过行内代码里的 $）
+    return findOutsideCode(src, /(?<![\\$])\$(?!\s)/);
+  },
+  tokenizer(src) {
+    // 先尝试同一行内的 $$...$$（有些模型会把块级公式写进段落中间）
+    let m = /^\$\$([^$\n]+?)\$\$/.exec(src);
+    if (m) return { type: 'inlineMath', raw: m[0], text: m[1], display: true };
+    // 再尝试普通行内 $...$
+    m = /^\$(?!\s)([^$\n]+?)(?<!\s)\$/.exec(src);
+    if (m) return { type: 'inlineMath', raw: m[0], text: m[1], display: false };
+    return undefined;
+  },
+  renderer(token) {
+    return stashMath(token.text, token.display);
+  },
+};
+
+/* 3.3 引用编号 [n]
+ * 渲染成 <span class="cite" data-ref="n">[n]</span>，与旧版完全一致：
+ *   - 悬浮气泡靠 .cite + data-ref 找 lastRefs[n-1]
+ *   - 样式复用 ChatPane / main.css 里的 .cite
+ * 注意：不匹配 [n](url)，那是链接语法，不能被引用扩展抢走。
+ */
+const citeExt = {
+  name: 'cite',
+  level: 'inline',
+  start(src) {
+    // 找下一个 [n]（跳过行内代码里的 [n]）
+    return findOutsideCode(src, /\[\d+\](?!\()/);
+  },
+  tokenizer(src) {
+    const m = /^\[(\d+)\](?!\()/.exec(src);
+    if (!m) return undefined;
+    return { type: 'cite', raw: m[0], num: m[1] };
+  },
+  renderer(token) {
+    return '<span class="cite" data-ref="' + token.num + '">[' + token.num + ']</span>';
+  },
+};
+
+/* 3.4 代码块 / 行内代码 / 链接
+ * 代码块：
+ *   - ```mermaid → 只输出源码占位，等 hydrateRichContent 异步出图
+ *   - 其它语言   → highlight.js 高亮 + 顶部语言标签 + 复制按钮
+ * 链接：
+ *   - http(s) 外链自动 target=_blank + rel=noopener
+ *   - 相对链接保持普通行为（避免打开新窗口把 SPA 状态丢掉）
+ */
+const renderer = {
+  code(token) {
+    // 语言标记可能带额外信息（```js title="x"），只取第一个词
+    const lang = String(token.lang || '').trim().split(/\s+/)[0].toLowerCase();
+    // 代码正文（marked 已把缩进/围栏剥掉）
+    const code = token.text || '';
+
+    // Mermaid：输出可被 JS 找到的 <pre class="mermaid">，先显示源码，再异步替换成 SVG
+    if (lang === 'mermaid') {
+      return '<div class="md-mermaid"><pre class="mermaid">' + escapeHtml(code) + '</pre></div>';
+    }
+
+    // 代码高亮：语言已知才高亮，未知语言原样转义显示
+    let body;
+    if (lang && hljs.getLanguage(lang)) {
+      try {
+        // highlight() 返回的是已转义的安全 HTML
+        body = hljs.highlight(code, { language: lang }).value;
+      } catch (e) {
+        // 高亮失败不能影响代码展示，退化为纯文本
+        body = escapeHtml(code);
+      }
+    } else {
+      body = escapeHtml(code);
+    }
+
+    // 语言标签：没有语言时显示 text，避免标题栏空着
+    const label = lang ? escapeHtml(lang) : 'text';
+    // 复制按钮用事件委托统一处理（见 bindCopyHandler），这里只放标记
+    return '<div class="md-code-card">' +
+      '<div class="md-code-head">' +
+        '<span class="md-code-lang">' + label + '</span>' +
+        '<button type="button" class="md-copy">复制</button>' +
+      '</div>' +
+      '<pre class="md-code-block"><code class="hljs' +
+        (lang ? ' language-' + escapeHtml(lang) : '') + '">' + body + '</code></pre>' +
+      '</div>';
+  },
+
+  codespan(token) {
+    // 行内代码：内容必须转义，否则 ` <img onerror> ` 会被当标签执行
+    return '<code class="md-inline-code">' + escapeHtml(token.text) + '</code>';
+  },
+
+  link(token) {
+    // token.tokens 是链接文字的 inline token，交给 parser 递归渲染（支持粗体等）
+    const text = this.parser.parseInline(token.tokens || []);
+    const href = token.href || '';
+    // 只给 http(s) 外链加新窗口，避免把页内锚点/相对路径也弹新页
+    const external = /^https?:\/\//i.test(href);
+    const attrs = external ? ' target="_blank" rel="noopener noreferrer"' : '';
+    const title = token.title ? ' title="' + escapeHtml(token.title) + '"' : '';
+    // href 交给 DOMPurify 再做一次协议校验（javascript: 会被清掉）
+    return '<a href="' + escapeHtml(href) + '" class="md-link"' + title + attrs + '>' + text + '</a>';
+  },
+};
+
+/* 3.5 创建解析器实例
+ * breaks: true —— 单个换行也当 <br>，与旧版渲染行为一致（模型回答里常用单换行分行）
+ * gfm: true    —— 表格 / 任务列表 / 删除线 / 自动链接
+ * 两个实例：
+ *   mdCited —— AI 回答用，带 [n] 引用角标扩展
+ *   mdPlain —— 原始资料用，不把正文里的 [n] 变成"看起来能点但点了没反应"的角标
+ */
+function createParser(withCitations) {
+  const parser = new Marked();
+  parser.use({
+    gfm: true,
+    breaks: true,
+    renderer,
+    extensions: withCitations
+      ? [blockMathExt, inlineMathExt, citeExt]
+      : [blockMathExt, inlineMathExt],
+  });
+  return parser;
+}
+// AI 回答：带引用角标
+const md = createParser(true);
+// 原始资料 / chunk 原文：不带引用角标
+const mdPlain = createParser(false);
+
+/* ============================================================
+ * 四、HTML 消毒
+ * ------------------------------------------------------------
+ * 模型输出 = 不可信输入，必须过 DOMPurify 再 v-html。
+ * ADD_ATTR：链接新窗口属性 + 引用编号；data-* 默认放行，但显式写上更稳。
+ * ============================================================ */
+const SANITIZE_OPTS = {
+  ADD_ATTR: ['target', 'rel', 'data-ref'],
+  // 复制按钮是合法的交互元素，DOMPurify 默认允许，这里显式声明防止配置变化
+  ADD_TAGS: ['button'],
+  // 这些标签在回答里没有任何正当用途，直接禁止
+  FORBID_TAGS: ['style', 'form', 'input', 'textarea', 'select', 'iframe', 'object', 'embed'],
+};
+
+// 统一渲染入口：marked 解析 → DOMPurify 消毒 → 回填公式
+function renderHtml(src, parser) {
+  // 每次渲染重置公式仓库，避免上一次的公式串进这一次
+  mathStore = [];
+
+  // 1) Markdown → HTML
+  const rawHtml = (parser || md).parse(String(src == null ? '' : src));
+
+  // 2) XSS 消毒
+  const safeHtml = DOMPurify.sanitize(rawHtml, SANITIZE_OPTS);
+
+  // 3) 公式回填：只认本模块生成的占位符，普通文本里的 @@KATEX_x@@ 不会被误伤
+  //    （实际几乎不可能出现在模型输出里；即便出现也只是原样保留）
+  return safeHtml.replace(/@@KATEX_(\d+)@@/g, (m, idx) => {
+    const item = mathStore[Number(idx)];
+    // 仓库里没有就原样返回，避免输出空白
+    return item ? renderKatex(item[0], item[1]) : m;
+  });
+}
+
+/* ============================================================
+ * 五、思考块剥离 + 引用归一（仅 AI 回答需要）
+ * ============================================================ */
+function normCite(s) {
+  s = String(s == null ? '' : s);
+
+  /* 5.1 剥离"思考块"
+   * 不同模型输出"内心 OS"的方式不一样，这里把常见形式都干掉：
+   *   - ```thinking ... ``` 代码块
+   *   - <think>...</think> / <thinking>...</thinking>
+   *   - «thinking»...«/thinking»
+   *   - 行首 "### 思考过程 / Thinking Process" 开头的整段
    */
+  // 代码块包裹的思考内容
   s = s.replace(/```(?:thinking|reasoning|thought)[\s\S]*?```/gi, '');
+  // 成对标签包住的整段（必须放在"删裸标签"之前，否则再也匹配不到）
+  s = s.replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '');
+  // 没配成对的裸标签本身
   s = s.replace(/<\/?think(?:ing)?>/gi, '');
-  s = s.replace(/<think>[\s\S]*?<\/think>/gi, '');
-  s = s.replace(/<thinking>[\s\S]*?<\/thinking>/gi, '');
+  // 书名号包裹的思考段
   s = s.replace(/«(?:think|thinking|reasoning)»[\s\S]*?«\/(?:think|thinking|reasoning)»/gi, '');
+  // 行首"### 思考过程"整段：吃到下一个空行或文末
   s = s.replace(/^\s*(?:###\s*)?(?:思考过程|Thinking Process|Reasoning|思考|Thinking)\s*[:：]?[\s\S]*?(?=\n\s*\n|$)/i, '');
 
-  /* ============ 1.2 REFxx 标准化成 [n] ============
-   * 把 "REF 5"、"REFxx" 之类的"非标准引用"统一替换成 [5]（带方括号）。
-   * 注意大小写不敏感（/gi 标志）。
+  /* 5.2 REFxx → [n]
+   * 模型爱写 "REF 5" / "ref12"，统一改写成 [5] / [12]，
+   * 之后才能被 citeExt 识别成引用角标。
    */
   s = s.replace(/REF\s*(\d+)/gi, '[$1]');
 
-  /* ============ 1.3 按首次出现顺序重编号 ============
-   * LLM 可能输出 [7] [3] [7] …… 实际引用是 1-3（顺序）。
-   * 我们用一个对象 seen 把"原编号 → 新编号"映射起来，第一次遇到就分配新号。
-   *
-   * 这里用 \u0000R${oldStr}-${n}\u0000 当作"哨兵占位符"。
-   * \u0000 是 ASCII 控制字符，正常 Markdown 文本里不会出现；
-   * 这样可以保证后面做 HTML escape 时它不被误伤。
-   */
-  const seen = {};
-  let seq = 0;
-  s = s.replace(/\[(\d+)\]/g, (m, oldStr) => {
-    // 注意 oldStr 是字符串而不是数字（正则捕获组），所以用 in/[] 而不是 < 比较
-    if (!(oldStr in seen)) {
-      seq += 1;
-      seen[oldStr] = seq;
-    }
-    const n = seen[oldStr];
-    // 把哨兵写回去
-    return '\u0000R' + oldStr + '-' + n + '\u0000';
-  });
-
-  /* ============ 1.4 干掉 LightRAG 默认追加的 References 段 ============
-   * LightRAG 默认在回答末尾加一个 ### References 段，把引用的 file_path 列出来。
-   * 这个段在前端是多余的（前端自己已经有了"引用列表面板"），
-   * 所以检测到行尾的 References 段就直接删除。
+  /* 5.3 干掉 LightRAG 默认追加的 References 段
+   * 前端有独立的引用悬浮面板，这段列文件路径只会重复占版面。
    */
   s = s.replace(/\n{0,2}#{1,3}\s*References[\s\S]*$/i, '');
 
   return s;
 }
 
+/* ============================================================
+ * 六、对外渲染接口
+ * ============================================================ */
 
-/* ---------- 2) mdToHtml：LLM 输出 → 含 cite 哨兵的 HTML ----------
- * 公开导出，被 QueryView 的回答区使用。
- *
- * 整体流程：
- *   1. normCite 归一引用 + 删思考块
- *   2. 转义 HTML（但哨兵不会被 escape）
- *   3. 处理 ```代码块``` 和 `行内代码`
- *   4. 处理 **粗体** 和 *斜体*
- *   5. 处理 #/##/###/#### 标题
- *   6. 处理 "1. 2. 3." 这种有序列表
- *   7. 把空行分段，外面套 <p>
- *   8. 把哨兵 \u0000R...-... \u0000 替换成 <span class="cite" data-ref>
+/**
+ * mdToHtml(s) —— AI 回答专用
+ * 流程：剥思考块 → 归一引用 → Markdown/公式/Mermaid 渲染 → 消毒
+ * 返回的 HTML 里，[n] 已变成 <span class="cite" data-ref="n">，悬浮/点击逻辑不变。
  */
 export function mdToHtml(s) {
-  if (!s) return '';            // 空值直接返回空串
-  s = normCite(s);              // 步骤 1：归一引用
-
-  // 步骤 2：HTML 转义 —— 必须先做，避免 LLM 在回答里写 <script> 时被当作标签。
-  // & 也要先转义，否则后面的 &lt; 会被"二次转义"成 &amp;lt;
-  s = s.replace(/&/g, '&amp;')
-       .replace(/</g, '&lt;')
-       .replace(/>/g, '&gt;');
-
-  // 步骤 3：代码块 / 行内代码。注意 \u0000R 哨兵在自己内部，不会出现在代码块里。
-
-  // 3.1 三反引号代码块：```...``` → <pre class="md-code">...</pre>
-  s = s.replace(/```([\s\S]*?)```/g, (m, p1) => '<pre class="md-code">' + p1 + '</pre>');
-  // 3.2 单反引号行内代码：`code` → <code>
-  s = s.replace(/`([^`]+)`/g, '<code class="md-code">$1</code>');
-
-  // 步骤 4：粗体 / 斜体
-  s = s.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');     // **加粗**
-  // 斜体：排除左右已经是 * 的情况，以免和粗体冲突
-  s = s.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<i>$1</i>');
-
-  // 步骤 5：标题 (# ~ ####)
-  s = s.replace(/^#### (.+)$/gm, '<h4 class="md-h">$1</h4>');
-  s = s.replace(/^### (.+)$/gm, '<h3 class="md-h">$1</h3>');
-  s = s.replace(/^## (.+)$/gm, '<h2 class="md-h">$1</h2>');
-  s = s.replace(/^# (.+)$/gm, '<h1 class="md-h">$1</h1>');
-
-  // 步骤 6：有序列表 (1. 2. 3. ...)
-  //   匹配 "(1. xxx\n2. yyy\n3. zzz)\n+" 这样一整段作为一个列表
-  s = s.replace(/(?:^|\n)((?:\d+\.\s+.+(?:\n|$))+)/g, (m, block) => {
-    const items = block.trim().split(/\n/)          // 按行拆
-      .filter(l => /^\d+\.\s+/.test(l))            // 只要 "数字+点+空格" 开头的行
-      .map(l => '<li>' + l.replace(/^\d+\.\s+/, '') + '</li>')  // 去前缀，套 <li>
-      .join('');
-    return '\n<ol class="md-list">' + items + '</ol>';
-  });
-
-  // 步骤 7：把空行 (\n\n 或更多) 作为段落分隔
-  s = s.split(/\n{2,}/).map(blk => {
-    blk = blk.trim();
-    if (!blk) return '';                            // 空段忽略
-    if (/^<(h\d|pre)/.test(blk)) return blk;        // 已经是 h/pre 标签就不外包 <p>
-    if (/^<ol/.test(blk)) return blk;               // ol 也是
-    return '<p class="md-p">' + blk.replace(/\n/g, '<br>') + '</p>';  // 段内换行用 <br>
-  }).join('\n');
-
-  // 步骤 8：把哨兵还原为可点击的 cite 标签
-  //   \u0000R<old>-<new>\u0000 → <span class="cite" data-ref="<old>">[<new>]</span>
-  //   data-ref 里保存"旧编号"，用于点击时去 references 里找具体来源。
-  s = s.replace(/\u0000R(\d+)-(\d+)\u0000/g, (_, oldIdx, newIdx) =>
-    '<span class="cite" data-ref="' + oldIdx + '">[' + newIdx + ']</span>');
-
-  return s;
+  // 空值直接返回空串，避免模板里出现 "null"
+  if (s == null || s === '') return '';
+  return renderHtml(normCite(s));
 }
 
+/**
+ * renderMarkdown(s) —— 通用 Markdown 渲染
+ * 用于：文档原文、chunk 原文、日志里的历史回答、会话消息等。
+ * 不做思考块剥离（原文里出现 "思考" 二字不该被删），也不把 [n] 当引用角标
+ * （原始资料里的方括号数字不是回答引用，点不了会让人困惑）。
+ */
+export function renderMarkdown(s) {
+  if (s == null || s === '') return '';
+  return renderHtml(String(s), mdPlain);
+}
 
-/* ---------- 3) waitingHtml：等待回答时的占位动画 ----------
- * 公开导出。点击发送 → 流式首字节前的兜底动画。
- *
- * 业务流（与 QueryView 的 stepIdx 对齐）：
- *   - stage='search'    检索资料（默认）
- *   - stage='generate'  正在生成回答（流式响应到达后）
- *   - stage='finalize'  收尾（流结束、还在拼 markdown）
- *
- * 行业实践（参考 ChatGPT / Claude / Gemini）：
- *   - 三圆点"波浪跳"用 CSS animation，不靠 JS 定时器（性能更好）。
- *   - caret 用 CSS blink 比 ▍ 字符更精致（颜色与状态词一致）。
- *   - 用 data-stage 属性驱动样式切换，外层只需传一个 stage 参数。
- *
- * 配套样式在 main.css 里的 .typing/.typing-dots/.caret/.stream-caret。
+/* ============================================================
+ * 七、DOM 增强：Mermaid 出图 + 代码复制
+ * ============================================================ */
+
+// mermaid 体积较大（数百 KB），用动态 import 做成独立 chunk，首屏不加载
+let mermaidLoader = null;
+// mermaid.render 需要全局唯一 id，这里用递增序号生成
+let mermaidSeq = 0;
+
+// 懒加载 mermaid 并初始化（只初始化一次）
+function loadMermaid() {
+  if (!mermaidLoader) {
+    mermaidLoader = import('mermaid').then((mod) => {
+      const mermaid = mod.default || mod;
+      mermaid.initialize({
+        // 不自动扫描页面：由 hydrateRichContent 精确控制渲染时机
+        startOnLoad: false,
+        // 浅色主题，与项目整体配色一致
+        theme: 'default',
+        // strict：禁止 click 回调 / 内联 HTML 等危险特性
+        securityLevel: 'strict',
+      });
+      return mermaid;
+    }).catch((err) => {
+      // 加载失败后允许下一次重试
+      mermaidLoader = null;
+      throw err;
+    });
+  }
+  return mermaidLoader;
+}
+
+/* 7.1 代码复制：委托到 document 上，避免每个代码块都挂监听
+ * 只绑定一次；组件卸载后监听仍在，但它只处理 .md-copy 点击，开销可以忽略
+ */
+let copyBound = false;
+function bindCopyHandler() {
+  if (copyBound || typeof document === 'undefined') return;
+  copyBound = true;
+  document.addEventListener('click', (e) => {
+    // 事件目标可能不是元素（如文本节点），用 closest 前先做存在性判断
+    const target = e.target;
+    const btn = target && target.closest ? target.closest('.md-copy') : null;
+    if (!btn) return;
+    // 找到按钮所在的代码卡片，再取里面的 code
+    const card = btn.closest('.md-code-card');
+    const codeEl = card ? card.querySelector('code') : null;
+    if (!codeEl) return;
+    const text = codeEl.textContent || '';
+    // 复制成功后的反馈：按钮文字短暂变成"已复制"
+    const done = () => {
+      btn.textContent = '已复制';
+      setTimeout(() => { btn.textContent = '复制'; }, 1500);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+    } else {
+      fallbackCopy(text, done);
+    }
+  });
+}
+
+// 老浏览器 / 非安全上下文（http + 非 localhost）的复制兜底
+function fallbackCopy(text, done) {
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    // 移出视口，避免页面闪一下
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+    done();
+  } catch (e) {
+    // 复制失败就不做反馈，用户可手动选中
+  }
+}
+
+/* 7.2 hydrateRichContent(root)
+ * 在 v-html 写入 DOM 之后调用（nextTick），做两件事：
+ *   1) 绑定代码复制（一次性）
+ *   2) 把所有还没渲染的 pre.mermaid 换成 Mermaid 生成的 SVG
+ * 注意：
+ *   - 流式输出过程中不要调用（半截图会解析失败）；等 streaming=false 再调
+ *   - 已经渲染过的节点不会重复处理（data-mermaid-state）
+ */
+export async function hydrateRichContent(root) {
+  // root 可能是 null（组件还没挂载）或普通元素，做一次防御
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  // 复制按钮是纯 DOM 监听，和 mermaid 无关，先绑上
+  bindCopyHandler();
+
+  // 收集待渲染的 Mermaid 源码节点
+  const nodes = Array.from(root.querySelectorAll('pre.mermaid'))
+    .filter((n) => !n.getAttribute('data-mermaid-state'));
+
+  // 没有图就直接结束，不用加载 mermaid 那几百 KB
+  if (!nodes.length) return;
+
+  // 懒加载失败（网络/构建问题）时把所有节点标成 failed，避免反复重试卡顿
+  let mermaid;
+  try {
+    mermaid = await loadMermaid();
+  } catch (e) {
+    nodes.forEach((n) => n.setAttribute('data-mermaid-state', 'failed'));
+    return;
+  }
+
+  // 串行渲染：mermaid.render 内部会操作全局临时节点，并发容易互相踩
+  for (const node of nodes) {
+    // 等待期间节点可能已被 Vue 卸载（流式重渲染会整块替换）
+    if (!node.isConnected) continue;
+    // 源码：Mermaid 语法本体（renderer 里已转义，这里 textContent 拿回原文）
+    const code = (node.textContent || '').trim();
+    if (!code) continue;
+
+    // 标记 rendering，避免同一节点被两次 hydrate 并发处理
+    node.setAttribute('data-mermaid-state', 'rendering');
+    try {
+      // id 必须唯一且以字母开头
+      const id = 'md-mermaid-' + (++mermaidSeq);
+      const { svg } = await mermaid.render(id, code);
+      // render 是异步的，回来时节点可能已经不在文档里
+      if (!node.isConnected) continue;
+      // 用 div 包住 SVG：方便 CSS 控制最大宽度、居中、滚动
+      const holder = document.createElement('div');
+      holder.className = 'md-mermaid-svg';
+      holder.innerHTML = svg;
+      // 用 SVG 替换源码节点
+      node.replaceWith(holder);
+      // 清理 mermaid 内部残留的临时节点（mermaid 会临时建一个 id="d<id>" 的容器）
+      // 注意：不能按 id 本身去删——mermaid 生成的 <svg id="<id>"> 就在我们的 holder 里，
+      // 误删会把刚插入的图整个移除（表现为容器空着）
+      const tmp = document.getElementById('d' + id);
+      if (tmp && tmp.parentNode) tmp.parentNode.removeChild(tmp);
+    } catch (err) {
+      // 语法错误：保留源码 + 标记失败，CSS 会给一个"渲染失败"的提示条
+      node.setAttribute('data-mermaid-state', 'failed');
+      if (node.parentNode && node.parentNode.classList) {
+        node.parentNode.classList.add('md-mermaid-error');
+      }
+    }
+  }
+}
+
+/* ============================================================
+ * 八、等待动画 / 流式光标（原样保留）
+ * ============================================================ */
+
+/**
+ * waitingHtml(stage) —— 首字节到达前的占位动画
+ *   stage='search'   检索资料（默认）
+ *   stage='generate' 正在生成回答
+ *   stage='finalize' 收尾
+ * 配套样式：main.css 的 .typing / .typing-dots / .caret
  */
 export function waitingHtml(stage) {
-  // 阶段文案映射
   const txt = stage === 'generate' ? '正在生成回答'
-            : stage === 'finalize' ? '正在收尾'
-            : '正在检索资料';
+    : stage === 'finalize' ? '正在收尾'
+    : '正在检索资料';
   return '<div class="typing" data-stage="' + (stage || 'search') + '">' +
     '<span class="typing-dots"><i></i><i></i><i></i></span>' +
     '<span class="typing-text">' + txt + '<span class="caret"></span></span>' +
     '</div>';
 }
 
-/* ---------- 3.5) streamCaretHtml：流式响应末尾的闪烁光标 ----------
- * 公开导出。流式响应过程中跟在 markdown 后面，告诉用户"还在打字"。
- * 行业惯例：ChatGPT / Claude 在 streaming 阶段给一个 2px 宽的细竖条，
- * 用 CSS animation: typing-blink 1s steps(1) infinite（详见 main.css）。
- * 之所以做成单独函数而不是模板里写死字符串，是为了避免 v-html 属性解析问题
- * （v-html 字符串里的双引号会让模板 attribute 提前闭合）。
+/**
+ * streamCaretHtml() —— 流式回答末尾的闪烁光标
+ * 单独成函数是为了避免模板 v-html 属性里双引号提前闭合。
  */
 export function streamCaretHtml() {
   return '<span class="stream-caret"></span>';
-}
-
-
-/* ---------- 4) renderMarkdown：DocView 用的通用渲染 ----------
- * 公开导出，给"打开 .md 原始资料"页用，比 mdToHtml 兼容更多 GFM 语法
- * （链接、引用块、列表嵌套等），因为它走的是逐行扫描的状态机方式。
- *
- * 涉及的数据结构：
- *   - lines      ：按行拆好的输入数组
- *   - html       ：累积的输出 HTML
- *   - listType   ：当前在累积 <ul> 还是 <ol>，null 表示没在列表中
- *   - listItems  ：当前列表里 <li> 字符串数组
- */
-
-/* ====== 内部工具：HTML 转义 ====== */
-function escapeHtml(s) {
-  return String(s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-}
-
-/* ====== 内部工具：行内 Markdown → HTML ======
- *   - `code`   → <code>
- *   - [text](url) → <a>
- *   - **bold** → <b>
- *   - *ita*    → <i>
- *   - [n]      → <span class="cite" data-ref="n">[n]</span>
- */
-function inline(text) {
-  let t = escapeHtml(text);
-  t = t.replace(/`([^`]+)`/g, (_, c) => '<code class="md-code">' + c + '</code>');
-  // 链接：只匹配 http(s) URL，避免被误用到 chunk 路径上
-  t = t.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener" class="md-link">$1</a>'
-  );
-  t = t.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
-  t = t.replace(/\*([^*]+)\*/g, '<i>$1</i>');
-  t = t.replace(/\[(\d+)\]/g, '<span class="cite" data-ref="$1">[$1]</span>');
-  return t;
-}
-
-/**
- * renderMarkdown(md) —— 把 Markdown 按行扫描成 HTML
- *
- * 处理块级元素：
- *   - # / ## / ### / #### ：h1 ~ h4
- *   - > 引用块           ：<blockquote>
- *   - 无序列表 (- *)     ：<ul>
- *   - 有序列表 (1. 2.)   ：<ol>
- *   - 段落              ：<p>
- *
- * 用法（DocView）：
- *   const html = renderMarkdown(mdText);
- *   document.querySelector('#md').innerHTML = html;
- */
-export function renderMarkdown(md) {
-  if (!md) return '';
-  // 1) 把 CRLF 统一成 LF，拆成行数组
-  const lines = String(md).replace(/\r\n/g, '\n').split('\n');
-  let html = '';
-  let listType = null;       // 当前列表类型（'ul' / 'ol' / null）
-  let listItems = [];        // 当前列表里 <li> 集合
-
-  /* ===== 辅助：把累计的 listItems 拼成 html，然后清空状态 ===== */
-  const flushList = () => {
-    if (listItems.length) {
-      html += '<' + listType + ' class="md-list">' + listItems.join('') + '</' + listType + '>';
-      listItems = [];
-      listType = null;
-    }
-  };
-
-  // 2) 状态机主循环：按行扫描，遇到块级元素就 flush + 输出块。
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-
-    // 标题：正则捕获组 [1] = '#' 个数 [2] = 文本
-    const h = line.match(/^(#{1,4})\s+(.*)$/);
-    if (h) {
-      flushList();
-      const lvl = h[1].length;          // 1~4
-      html += '<h' + lvl + ' class="md-h">' + inline(h[2]) + '</h' + lvl + '>';
-      i++;
-      continue;
-    }
-
-    // 引用块："> xxx"，支持连续多行
-    if (/^>\s?/.test(line)) {
-      flushList();
-      const buf = [];
-      while (i < lines.length && /^>\s?/.test(lines[i])) {
-        buf.push(lines[i].replace(/^>\s?/, ''));
-        i++;
-      }
-      html += '<blockquote class="md-quote">' + inline(buf.join(' ')) + '</blockquote>';
-      continue;
-    }
-
-    // 列表项： "- item" / "* item" / "1. item"
-    //   [1] = 缩进 [2] = 标记 [3] = 内容
-    const lm = line.match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
-    if (lm) {
-      const t = /^\d+\./.test(lm[2]) ? 'ol' : 'ul';
-      // 如果当前列表类型跟新项不一样（比如 ul 中突然出现 1.），先 flush 再起新列表
-      if (listType && t !== listType) flushList();
-      listType = t;
-      listItems.push('<li>' + inline(lm[3]) + '</li>');
-      i++;
-      continue;
-    }
-
-    // 空行：flush 列表 + 跳过
-    if (/^\s*$/.test(line)) {
-      flushList();
-      i++;
-      continue;
-    }
-
-    // 其他：当作段落（吸收连续非空、非块级的行）
-    flushList();
-    const para = [line];
-    i++;
-    while (
-      i < lines.length &&
-      !/^\s*$/.test(lines[i]) &&     // 不是空行
-      !/^(#{1,4})\s+/.test(lines[i]) &&  // 不是标题
-      !/^>\s?/.test(lines[i]) &&    // 不是引用
-      !/^(\s*)([-*]|\d+\.)\s+/.test(lines[i])  // 不是列表
-    ) {
-      para.push(lines[i]);
-      i++;
-    }
-    html += '<p class="md-p">' + inline(para.join(' ')) + '</p>';
-  }
-  // 收尾：可能最后一次循环结束时还有未 flush 的列表项
-  flushList();
-  return html;
 }

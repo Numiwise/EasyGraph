@@ -1,4 +1,4 @@
-# V4 后端 .gitignore（v4-only）
+# EasyGraph 后端 .gitignore
 # backend/ 由 Spring Boot + Gradle 管理
 build/
 .gradle/
@@ -10,3 +10,14 @@ out/
 # 系统层级
 .DS_Store
 Thumbs.db
+
+# ---- 嵌套第三方源码 ----
+# 注意：.gitignore 的规则不能带行尾注释，否则整行会被当成"永远匹配不上"的模式。
+# minio 上游源码与 lightrag fork 都随仓库提交（原因见仓库根 .gitignore 与 THIRD_PARTY_NOTICES.md），
+# 因此这里不再忽略任何第三方目录；只忽略构建产物（见上方 build/ .gradle/ *.jar *.zip）。
+
+# ---- MinIO 构建产物 ----
+# build.sh / build-linux.ps1 用 Go 编译出来的可执行文件，各 140MB+，绝不能入库
+minio/minio-master/minio
+minio/minio-master/minio.exe
+minio/minio-master/minio-linux

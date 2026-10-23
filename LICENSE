@@ -24,14 +24,11 @@ SOFTWARE.
 
 ## 第三方组件
 
-本项目集成并依赖以下开源组件（各自的许可证随组件发布）：
+本项目使用大量开源组件（LightRAG、MinIO、Neo4j、Qdrant、PostgreSQL/pgvector、
+MySQL、Redis、Elasticsearch、RabbitMQ、Spring Boot、Vue、Element Plus 等）。
 
-- LightRAG — https://github.com/HKUDS/LightRAG
-- Neo4j 5.26
-- Qdrant
-- PostgreSQL 16 + pgvector
-- Element Plus
-- Vue.js 3
-- vis-network
+完整的组件清单、版本、许可证与合规注意事项见
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-使用本软件前请遵守各组件的协议。
+使用、分发或对外提供服务前，请遵守各组件的许可证条款；随源码入库的
+第三方项目（`easygraph/lightrag`、`easygraph/minio`）的许可证全文保留在各自目录内。

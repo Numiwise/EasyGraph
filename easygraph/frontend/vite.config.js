@@ -64,10 +64,17 @@ export default defineConfig({
         configure: (proxy) => {
           // 拦截代理请求，加 Connection: keep-alive 让长连接更稳
           proxy.on('proxyReq', (proxyReq) => {
+            // setHeader：在真正发出请求前改写请求头，避免中间层提前关闭长连接
             proxyReq.setHeader('Connection', 'keep-alive');
+          // proxyReq 回调结束
           });
+        // configure 函数结束：SSE 相关钩子注册完毕
         },
+      // '/api' 代理规则结束
       },
+    // proxy 映射表结束
     },
+  // server 配置结束
   },
+// defineConfig 参数对象结束
 })

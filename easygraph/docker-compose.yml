@@ -1,214 +1,734 @@
-name: easygraph   # 工程名去版本号：lightrag-v4 → easygraph（决定 compose 资源默认前缀）
+# 项目名：compose 用它给容器/网络/卷加归属标签，也是 `docker compose -p` 的默认值
+name: easygraph
 
 # ============================================================
-# LightRAG EasyGraph 全栈本地开发 - 中间件（Spring Boot EasyGraph + Vue3）
+# EasyGraph 部署 compose
 # ============================================================
-# 端口分配（EasyGraph 独立段，避开 V2 的 9621-9627、V3 的 10621、5806）：
-#   Neo4j          : 7476 (http) + 7689 (bolt)
-#   Qdrant         : 6335 (http) + 6336 (grpc)
-#   MySQL          : 33307 (避开本机 3306)
-#   MinIO          : 9000 (api) + 9001 (console)
-#   Redis          : 6390
-#   Spring Boot EasyGraph : 11450 (在 .env 里给后端调)
-#   Vite EasyGraph dev    : 5173
-#   Nginx 反代     : 11800 (浏览器唯一入口)
-#   LightRAG 池    : 9721+ (docker-java 动态分配)
+# 架构（4 层）：
+#   浏览器 → nginx(frontend) → backend(Java 壳) → llm-service / lightrag
+#
+# 存储分工（两套体系严格隔离）：
+#   MySQL       —— 壳的业务库（主题/子主题/文档/会话/管线），与 LightRAG 无关
+#   Redis       —— 壳的缓存 + 管线队列，与 LightRAG 无关
+#   Elasticsearch —— 壳的文档关键词检索，与 LightRAG 无关
+#   PostgreSQL  —— LightRAG 专用：KV + DocStatus（LightRAG 进程直连，壳不碰）
+#   Qdrant      —— LightRAG 专用：向量
+#   Neo4j       —— LightRAG 专用：实体与关系图（真图谱）
+#   MinIO(S3)   —— 壳的原始文件
+#
+# 端口（宿主）：
+#   nginx      12800
+#   neo4j      17476/17689
+#   qdrant     16335/16336
+#   mysql      33308
+#   redis      6391
+#   minio      19000/19001
+#   lightrag   19621
+#   llm        18000
+#   postgres   5433
+#   es         19200
 # ============================================================
 
+# services 是 compose 的核心键：下面每个缩进 2 空格的键名就是一个服务，
+# 服务名同时充当容器间 DNS 主机名（例如 backend 里写 http://lightrag:9621 就能解析到 lightrag 容器）
 services:
-  # 知识图谱（服务名去掉 v4- 前缀：容器内互访直接用 neo4j）
+  # neo4j：LightRAG 用的图数据库，存实体、关系与社区摘要，壳按 topic label 切子图
   neo4j:
+    # 使用 Neo4j 官方镜像；图查询语言是 Cypher，LightRAG 的图谱存储后端
     image: neo4j:5.26
-    container_name: easygraph-neo4j   # 容器名带 easygraph- 前缀，避免与其他栈同名容器冲突
+    # 固定容器名，方便 docker logs / docker exec 时不用先查随机名
+    container_name: easygraph-neo4j
+    # 重启策略：除非手动 stop，否则崩溃或宿主重启后自动拉起
     restart: unless-stopped
+    # ports 把容器端口映射到宿主机，格式 "宿主端口:容器端口"
     ports:
-      - "7476:7474"   # http
-      - "7689:7687"   # bolt
+      # 7474 是 Neo4j Browser 的 HTTP 端口，映射到宿主 17476，避免与本机其它 Neo4j 抢端口
+      - "17476:7474"
+      # 7687 是 Bolt 协议端口，Java 壳与 LightRAG 都通过它执行 Cypher
+      - "17689:7687"
+    # environment 以环境变量方式配置容器；${VAR:-默认值} 表示优先取 .env/宿主环境，取不到用默认值
     environment:
-      NEO4J_AUTH: neo4j/LightRAG2026neo4j
+      # NEO4J_AUTH 的格式是 "用户名/密码"，这里账号固定 neo4j，密码由 NEO4J_PASSWORD 注入
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-LightRAG2026neo4j}
+      # 空数组表示不安装任何插件（APOC 等）；本项目不依赖插件过程，关掉启动更快
       NEO4J_PLUGINS: "[]"
-      NEO4J_dbms_security_procedures_unrestricted: "apoc.*"
+    # volumes 把命名卷挂进容器，容器重建后数据仍在
     volumes:
-      - easygraph_neo4j_data:/data   # 数据卷 v4_ 前缀 → easygraph_，与其他环境的数据隔离
+      # 把命名卷 easygraph_neo4j_data 挂到 /data（Neo4j 默认数据目录，含 graph.db）
+      - easygraph_neo4j_data:/data
+    # networks 指定加入哪个自定义网络，同网络内容器可用服务名互访
     networks:
-      - easygraph-net   # 网络 lightrag-v4-net → easygraph-net
+      # 本项目所有服务统一挂在 easygraph-net 上
+      - easygraph-net
+    # healthcheck 定义健康探测，被其它服务的 depends_on.condition: service_healthy 使用
     healthcheck:
-      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "LightRAG2026neo4j", "RETURN 1"]
+      # 探测命令：用 cypher-shell 执行 RETURN 1，能正常返回说明数据库已可接受查询
+      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "${NEO4J_PASSWORD:-LightRAG2026neo4j}", "RETURN 1"]
+      # 每 10 秒探测一次
       interval: 10s
+      # 单次探测超过 5 秒算失败，避免探测线程卡住
       timeout: 5s
+      # 连续失败 10 次才标记 unhealthy，给数据库启动留出余量
       retries: 10
 
-  # 向量库（服务名去掉 v4- 前缀：容器内互访直接用 qdrant）
+  # ====== Qdrant：LightRAG 的向量库 ======
+  # qdrant：存实体/关系/文本块的向量，LightRAG 的语义检索靠它做近邻搜索
   qdrant:
+    # Qdrant 官方镜像；向量检索性能好、自带 REST 与 gRPC 两套接口
     image: qdrant/qdrant:latest
-    container_name: easygraph-qdrant   # 容器名带 easygraph- 前缀，避免与其他栈同名容器冲突
+    # 固定容器名，便于排查日志
+    container_name: easygraph-qdrant
+    # 异常退出或宿主重启后自动恢复
     restart: unless-stopped
+    # 端口映射：REST 与 gRPC 各一个
     ports:
-      - "6335:6333"   # http
-      - "6336:6334"   # grpc
+      # 6333 是 REST/HTTP 端口，宿主用 16335；壳和 LightRAG 的普通请求走这里
+      - "16335:6333"
+      # 6334 是 gRPC 端口，宿主用 16336，高频批量写入时性能更好
+      - "16336:6334"
+    # 向量数据落盘，容器重建不丢索引
     volumes:
-      - easygraph_qdrant_data:/qdrant/storage   # 数据卷 v4_ 前缀 → easygraph_，与其他环境的数据隔离
+      # Qdrant 默认存储目录是 /qdrant/storage，挂命名卷做持久化
+      - easygraph_qdrant_data:/qdrant/storage
+    # 加入同一网络，服务名 qdrant 可被解析
     networks:
-      - easygraph-net   # 网络 lightrag-v4-net → easygraph-net
+      # 挂到 easygraph-net，LightRAG 才能用 qdrant 这个主机名访问向量库
+      - easygraph-net
+    # 健康探测：确认 6333 端口已监听
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:6333/ 2>&1 | grep -q 'qdrant' || exit 1"]
+      # 用 bash 的 /dev/tcp 做端口连通性探测，连不上就 exit 1 判失败
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
+      # 每 10 秒探一次
       interval: 10s
+      # 单次超时 5 秒
       timeout: 5s
+      # 连续失败 10 次判 unhealthy
       retries: 10
-
-  # KV + DocStatus 存储（EasyGraph demo 用 MySQL 替代 Postgres）
-  mysql:                                # 服务名去掉 v4- 前缀：容器内互访直接用 mysql
-    image: mysql:8.0
-    container_name: easygraph-mysql     # 容器名带 easygraph- 前缀，避免与其他栈同名容器冲突
-    restart: unless-stopped
-    ports:
-      - "33307:3306"
-    environment:
-      MYSQL_ROOT_PASSWORD: LightRAG2026v4root
-      MYSQL_USER: lightrag
-      MYSQL_PASSWORD: LightRAG2026v4mysql
-      MYSQL_DATABASE: lightrag_v4       # 库名保持不变，避免与既有 MySQL 数据卷里的数据脱节
-    command:
-      - --character-set-server=utf8mb4
-      - --collation-server=utf8mb4_unicode_ci
-      - --default-authentication-plugin=caching_sha2_password
-    volumes:
-      - easygraph_mysql_data:/var/lib/mysql   # 数据卷 v4_ 前缀 → easygraph_，与其他环境的数据隔离
-    networks:
-      - easygraph-net   # 网络 lightrag-v4-net → easygraph-net
-    healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "lightrag", "-pLightRAG2026v4mysql"]
-      interval: 10s
-      timeout: 5s
-      retries: 20
-      start_period: 30s
-
-  # 对象存储（S3 兼容）：MinIO
-  # EasyGraph 自建方案：用 Go 1.23.4 在 Windows 上交叉编译 minio linux/amd64 静态二进制
-  # 封装进 alpine 镜像 → v4-minio:latest
-  # 之前 v4-s3mock 是 python 自制 S3 mock；现在替换成标准 MinIO
-  s3:                                   # 服务名去掉 v4- 前缀：容器内互访直接用 s3
-    image: v4-minio:latest              # 镜像 tag 保持不变（本地已按 v4-minio:latest 构建/打标）
-    container_name: easygraph-s3        # 容器名带 easygraph- 前缀，避免与其他栈同名容器冲突
-    restart: unless-stopped
-    environment:
-      # MinIO root 凭据（与后端 S3_ACCESS_KEY / S3_SECRET_KEY 对齐）
-      MINIO_ROOT_USER: lightrag
-      MINIO_ROOT_PASSWORD: LightRAG2026v4s3
-    ports:
-      - "9000:9000"        # S3 API（path-style）
-      - "9001:9001"        # MinIO console（Web UI，浏览器可访问）
-    volumes:
-      - easygraph_s3_data:/data   # 数据卷 v4_ 前缀 → easygraph_，与其他环境的数据隔离
-    networks:
-      - easygraph-net   # 网络 lightrag-v4-net → easygraph-net
-    healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:9000/minio/health/live >/dev/null 2>&1 || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 15
+      # 启动宽限期 10 秒：这段时间内的失败不计入 retries，避免刚启动就误判
       start_period: 10s
 
-  # 缓存（图渲染结果缓存到 Redis，避免每次打 Neo4j）
-  redis:                                # 服务名去掉 v4- 前缀：容器内互访直接用 redis
-    image: redis:7-alpine
-    container_name: easygraph-redis     # 容器名带 easygraph- 前缀，避免与其他栈同名容器冲突
+  # ====== MySQL：壳的业务库（与 LightRAG 无关）======
+  # mysql：存主题、子主题、文档元数据、会话、管线记录等壳自己的业务数据
+  mysql:
+    # MySQL 官方镜像；业务表由 Flyway 迁移脚本在应用启动时创建
+    image: mysql:8.0
+    # 固定容器名
+    container_name: easygraph-mysql
+    # 自动重启策略
     restart: unless-stopped
+    # 端口映射：宿主 33308 → 容器 3306，避免与宿主机已有 MySQL 冲突
     ports:
-      - "6390:6379"
-    command: ["redis-server", "--appendonly", "yes"]
+      # 冒号左边是宿主机端口（本机客户端连 33308），右边是容器内 mysqld 的标准端口
+      - "33308:3306"
+    # environment 初始化数据库账号与库名（只在数据目录为空时生效）
+    environment:
+      # root 密码；生产环境务必通过 .env 覆盖，不要用默认值
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-LightRAG2026root}
+      # 业务账号名，backend 与 Flyway 都用它连库
+      MYSQL_USER: ${MYSQL_USER:-easygraph}
+      # 业务账号密码，需与 backend 的 MYSQL_PASSWORD 一致
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-LightRAG2026mysql}
+      # 首次启动时自动创建的库名，与 backend 的 MYSQL_DB 对应
+      MYSQL_DATABASE: ${MYSQL_DB:-easygraph}
+    # command 覆盖镜像默认启动参数，逐项传给 mysqld
+    command:
+      # 服务端字符集 utf8mb4：完整支持中文与 emoji，避免 4 字节字符插入报错
+      - --character-set-server=utf8mb4
+      # 排序规则 utf8mb4_unicode_ci：大小写不敏感，中文排序更符合直觉
+      - --collation-server=utf8mb4_unicode_ci
+      # 认证插件用 caching_sha2_password（MySQL 8 默认），JDBC 连接串需带 allowPublicKeyRetrieval=true
+      - --default-authentication-plugin=caching_sha2_password
+    # 数据目录持久化，容器重建后业务数据不丢
     volumes:
-      - easygraph_redis_data:/data   # 数据卷 v4_ 前缀 → easygraph_，与其他环境的数据隔离
+      # /var/lib/mysql 是 MySQL 的数据目录（含 ibdata、表文件）
+      - easygraph_mysql_data:/var/lib/mysql
+    # 加入统一网络，backend 用服务名 mysql 连接
     networks:
-      - easygraph-net   # 网络 lightrag-v4-net → easygraph-net
+      # 挂到 easygraph-net，backend 的 MYSQL_HOST=mysql 才能解析到这个容器
+      - easygraph-net
+    # 健康探测：mysqladmin ping 能通说明服务已能接受连接
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      # 用业务账号在容器内 ping；-p 后紧跟密码（无空格）
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "${MYSQL_USER:-easygraph}", "-p${MYSQL_PASSWORD:-LightRAG2026mysql}"]
+      # 每 10 秒探一次
       interval: 10s
+      # 单次超时 5 秒
       timeout: 5s
+      # 连续失败 20 次判 unhealthy，给首次初始化（建库建用户）留足时间
+      retries: 20
+      # 启动宽限期 30 秒，初始化期间失败不计入重试次数
+      start_period: 30s
+
+  # ====== Redis：壳的图缓存 + 管线队列（与 LightRAG 无关）======
+  # redis：缓存 Neo4j 图渲染结果、维护抽取占用锁，队列本体已迁到 RabbitMQ
+  redis:
+    # alpine 版镜像体积小、启动快，功能与标准版一致
+    image: redis:7-alpine
+    # 固定容器名
+    container_name: easygraph-redis
+    # 自动重启
+    restart: unless-stopped
+    # 端口映射：宿主 6391 → 容器 6379
+    ports:
+      # 宿主用 6391 连（本机调试 / 可视化工具），容器内仍是标准 6379
+      - "6391:6379"
+    # 覆盖启动命令：开启 AOF 持久化，重启后缓存/锁数据不丢
+    command: ["redis-server", "--appendonly", "yes"]
+    # 持久化目录挂卷，AOF 文件写在这里
+    volumes:
+      # /data 是 Redis 官方镜像约定的数据目录
+      - easygraph_redis_data:/data
+    # 加入统一网络
+    networks:
+      # 挂到 easygraph-net，backend 与 LightRAG 才能用 redis 这个主机名连过来
+      - easygraph-net
+    # 健康探测：redis-cli ping 返回 PONG 即正常
+    healthcheck:
+      # 最轻量的连通性判断，不依赖密码（当前未开鉴权）
+      test: ["CMD", "redis-cli", "ping"]
+      # 每 10 秒探一次
+      interval: 10s
+      # 单次超时 5 秒
+      timeout: 5s
+      # 连续失败 10 次判 unhealthy
       retries: 10
 
-  # ===== EasyGraph 后端（不暴露对外端口，只服务 frontend 内部访问）=====
-  backend:                              # 服务名去掉 v4- 前缀，容器内互访直接用 backend
-    image: v4-lightrag-backend:dev      # 镜像 tag 保持不变（本地预构建的 dev 镜像按此 tag 引用）
-    container_name: easygraph-backend   # 容器名带 easygraph- 前缀，避免与其他栈同名容器冲突
+  # s3：MinIO 对象存储，存用户上传的原始文件（PDF/Word 等），抽取时从这里读
+  s3:
+    # 使用本地构建的 MinIO 镜像（目录名 s3 是为了让服务名简短好记）
+    image: easygraph-minio:latest
+    # 固定容器名
+    container_name: easygraph-s3
+    # 自动重启
     restart: unless-stopped
-    # 注意：去掉了 11450:11450 端口映射，外部不能直接访问
-    expose:
-      - "11450"   # 只是 docker 网络内可访问（frontend 反代到此）
-    # 加载仓库根 / 项目根 / .env 文件，让 LLM_BINDING_API_KEY / EMBEDDING_MODEL 等透传进来
-    env_file:
-      - ../.env            # 仓库根 .env（用户本地配置 LLM/Embedding）
+    # environment 设置 MinIO 的根账号与根密码
     environment:
-      # 切 prod profile → 走 MySQL + Flyway + 对象存储
-      SPRING_PROFILES_ACTIVE: prod
-      # 容器内访问其他中间件用服务名（服务名已去掉 v4- 前缀）
-      NEO4J_HOST: neo4j        # 原 v4-neo4j → 按服务名 neo4j 访问
-      NEO4J_PORT: 7687
-      QDRANT_HOST: qdrant      # 原 v4-qdrant → 按服务名 qdrant 访问
-      QDRANT_PORT: 6333
-      REDIS_HOST: redis        # 原 v4-redis → 按服务名 redis 访问
-      REDIS_PORT: 6379
-      MYSQL_HOST: mysql        # 原 v4-mysql → 按服务名 mysql 访问
-      MYSQL_PORT: 3306
-      MYSQL_DB: lightrag_v4     # 库名保持不变，与既有 MySQL 数据卷一致
-      MYSQL_USER: lightrag
-      MYSQL_PASSWORD: LightRAG2026v4mysql
-      # 对象存储（用服务名）
-      S3_ENDPOINT: http://s3:9000   # 原 http://v4-s3:9000 → 按服务名 s3 访问
-      S3_ACCESS_KEY: lightrag
-      S3_SECRET_KEY: LightRAG2026v4s3
-      S3_BUCKET: lightrag-v4         # 桶名保持不变，避免 MinIO 数据卷里既有对象"失联"
-      # ===== 单例 LightRAG（EasyGraph 壳核心）=====
-      # 所有检索式问答转发给这一个实例（它持有全图：PG+Qdrant+Neo4j）。
-      # lightrag-server 与 backend 同在 easygraph-net 网络，用服务名访问。
-      LIGHTRAG_SINGLE_BASE_URL: http://lightrag-server:9621
-      LIGHTRAG_SINGLE_WORKSPACE: g00_master_all
-      LIGHTRAG_SINGLE_TIMEOUT: 180
-    volumes:
-      # prompt 文件持久化（容器内 /var/lightrag-v4/prompts → 宿主卷）
-      - easygraph_prompts:/var/lightrag-v4/prompts   # 卷名 v4_prompts → easygraph_prompts；容器内路径不变（后端按此路径读）
-      # 原文目录只读挂载（EasyGraph 后端用 POST /api/docs/import-originals 把它批量入 MinIO）
-      # 路径以 Docker Compose 工程根解析（easygraph/ 上级 = lightrag-deploy/）
-      - ../知识图谱:/var/lightrag-v4/originals:ro
-    networks:
-      - easygraph-net   # 网络 lightrag-v4-net → easygraph-net
-    depends_on:
-      mysql:                 # 依赖键随服务名去 v4- 前缀
-        condition: service_healthy
-      redis:                 # 依赖键随服务名去 v4- 前缀
-        condition: service_healthy
-      neo4j:                 # 依赖键随服务名去 v4- 前缀
-        condition: service_healthy
-      s3:                    # 依赖键随服务名去 v4- 前缀
-        condition: service_healthy
-
-  # ===== EasyGraph 前端（对外唯一端口：11800）=====
-  frontend:                             # 服务名去掉 v4- 前缀，容器内互访直接用 frontend
-    # 注意：build context 是 ./frontend（里面已经有 Dockerfile）
-    # image tag 用 "v4-frontend:latest" —— 与本地 `docker build -t v4-frontend:latest .` 输出一致
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
-    image: v4-frontend:latest           # 镜像 tag 保持不变（与本地 docker build 输出的 tag 一致）
-    container_name: easygraph-frontend  # 容器名带 easygraph- 前缀，避免与其他栈同名容器冲突
-    restart: unless-stopped
+      # 相当于 S3 的 access key，backend 的 S3_ACCESS_KEY 必须与它一致
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-easygraph}
+      # 相当于 S3 的 secret key，backend 的 S3_SECRET_KEY 必须与它一致
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-LightRAG2026s3}
+    # 端口映射：API 与控制台
     ports:
-      # 唯一对外端口（用户浏览器从这进来）
-      - "11800:80"
+      # 9000 是 S3 API 端口（后端 SDK 用），宿主 19000
+      - "19000:9000"
+      # 9001 是 Web 控制台端口，宿主 19001，浏览器可直接进去看桶和文件
+      - "19001:9001"
+    # 对象数据落盘，容器重建不丢文件
+    volumes:
+      # MinIO 默认数据目录 /data
+      - easygraph_s3_data:/data
+    # 加入统一网络
     networks:
-      - easygraph-net   # 网络 lightrag-v4-net → easygraph-net
-    depends_on:
-      - backend           # 依赖键随服务名去 v4- 前缀
+      # 挂到 easygraph-net，backend 才能用 s3 这个主机名访问对象存储
+      - easygraph-net
+    # 健康探测：请求 MinIO 自带的存活接口
+    healthcheck:
+      # /minio/health/live 返回 200 即存活；用 wget 静默请求，失败则 exit 1
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:9000/minio/health/live >/dev/null 2>&1 || exit 1"]
+      # 每 10 秒探一次
+      interval: 10s
+      # 单次超时 5 秒
+      timeout: 5s
+      # 连续失败 15 次判 unhealthy（MinIO 首次格式化磁盘较慢）
+      retries: 15
 
+  # ====== Elasticsearch：壳的文档关键词检索（文档管理页搜索走它）======
+  # elasticsearch：给文档标题/正文做倒排索引，搜索页的模糊匹配由它承担
+  elasticsearch:
+    # ES 官方镜像，版本与客户端依赖保持一致
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    # 固定容器名
+    container_name: easygraph-elasticsearch
+    # 自动重启
+    restart: unless-stopped
+    # 端口映射：宿主 19200 → 容器 9200（避开本机可能的 9200 占用）
+    ports:
+      # 宿主 19200 供本机调试/工具访问，容器内是 ES 标准 HTTP 端口 9200
+      - "19200:9200"
+    # environment 用列表写法，每项是 KEY=VALUE
+    environment:
+      # 节点名，单节点部署下仅用于日志/监控展示
+      - node.name=es01
+      # 单节点模式：跳过主节点选举，避免开发/小规模部署时集群选主卡住
+      - discovery.type=single-node
+      # 关闭 xpack 安全（HTTPS/账号密码），内网部署省去证书配置；公网部署务必打开
+      - xpack.security.enabled=false
+      # JVM 堆固定 512MB：小规模文档量够用，同时避免 ES 吃光宿主机内存
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      # 锁定内存：防止堆被换出到磁盘导致查询抖动（配合下面 ulimits 使用）
+      - bootstrap.memory_lock=true
+    # ulimits 控制容器内进程的资源上限
+    ulimits:
+      # memlock 设为无限制（-1），与 bootstrap.memory_lock 配套，否则 ES 启动会报错
+      memlock: {soft: -1, hard: -1}
+    # 索引数据落盘
+    volumes:
+      # ES 数据目录，挂命名卷保证重启后索引还在（无需重建）
+      - easygraph_es_data:/usr/share/elasticsearch/data
+    # 加入统一网络
+    networks:
+      # 挂到 easygraph-net，backend 才能用 elasticsearch 这个主机名做关键词检索
+      - easygraph-net
+    # 健康探测：查集群健康接口，返回 JSON 即说明 HTTP 服务可用
+    healthcheck:
+      # -fsS 表示失败不输出、静默但显示错误；请求不通或返回非 2xx 就 exit 1
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9200/_cluster/health || exit 1"]
+      # 每 15 秒探一次（ES 较重，探测不必太频繁）
+      interval: 15s
+      # 单次超时 10 秒，给慢响应留余量
+      timeout: 10s
+      # 连续失败 20 次判 unhealthy
+      retries: 20
+      # 启动宽限期 40 秒：ES 启动慢，期间失败不计入重试
+      start_period: 40s
+
+  # ====== RabbitMQ：壳的抽取管线任务队列 ======
+  # 为什么用 RabbitMQ 而不再是 Redis List：
+  #   抽取是"慢且贵"的任务（一次 30 秒~2 分钟，吃 LLM 额度），
+  #   需要的是可靠投递 —— worker 崩了任务不能丢、也不能悄悄重复。
+  #   Redis List 的 RPOPLPUSH 方案要壳自己实现"崩溃重投"，
+  #   而 AMQP 的手动 ack 让 broker 天然保证"未确认的消息会被重新投递"，
+  #   这正好是抽取任务需要的语义（at-least-once + 覆盖写幂等）。
+  # Redis 本身保留：图缓存 + 占用锁，与队列职责解耦。
+  # 管理 UI 宿主 15673，账号见 RABBITMQ_USER / RABBITMQ_PASSWORD，
+  # 便于看堆积量和消费者状态。
+  # rabbitmq：消息中间件，抽取任务以消息形式排队，worker 逐条消费
+  rabbitmq:
+    # 带 management 插件的镜像：多一个 Web 管理台，排障时能看队列堆积
+    image: rabbitmq:3.13-management-alpine
+    # 固定容器名
+    container_name: easygraph-rabbitmq
+    # 自动重启
+    restart: unless-stopped
+    # 端口映射：AMQP 协议端口 + 管理台端口
+    ports:
+      # 5672 是 AMQP 端口（程序连接用），宿主 5673 避开本机已装的 RabbitMQ
+      - "5673:5672"
+      # 15672 是管理台 HTTP 端口，宿主 15673，浏览器访问可看队列/消费者
+      - "15673:15672"
+    # environment 初始化默认账号（仅在首次启动、未初始化数据目录时生效）
+    environment:
+      # 默认用户，backend 的 RABBITMQ_USER 必须与之一致
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-easygraph}
+      # 默认密码，backend 的 RABBITMQ_PASSWORD 必须与之一致
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-LightRAG2026rabbitmq}
+    # 队列元数据与消息落盘，容器重启后未消费的消息不丢
+    volumes:
+      # RabbitMQ 的数据（含 mnesia 库）默认在 /var/lib/rabbitmq
+      - easygraph_rabbitmq_data:/var/lib/rabbitmq
+    # 加入统一网络
+    networks:
+      # 挂到 easygraph-net，backend 才能用 rabbitmq 这个主机名收发消息
+      - easygraph-net
+    # 健康探测：诊断命令 ping 通过说明节点已就绪
+    healthcheck:
+      # rabbitmq-diagnostics ping 是最轻量的节点存活检查
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      # 每 15 秒探一次
+      interval: 15s
+      # 单次超时 10 秒
+      timeout: 10s
+      # 连续失败 20 次判 unhealthy
+      retries: 20
+      # 启动宽限期 40 秒，覆盖 Erlang 节点启动时间
+      start_period: 40s
+
+  # ====== PostgreSQL：LightRAG 专用 KV / DocStatus ======
+  # 注意：壳不直连这个库，只有 LightRAG 进程用它。
+  # 向量不在这里（在 Qdrant），PG 只存 KV 与文档处理状态。
+  # postgres：LightRAG 的键值存储（文本块、摘要等）与文档处理状态表
+  postgres:
+    # pgvector 镜像自带 vector 扩展；本项目向量虽在 Qdrant，但保留扩展便于后续切换
+    image: pgvector/pgvector:pg16
+    # 固定容器名
+    container_name: easygraph-postgres
+    # 自动重启
+    restart: unless-stopped
+    # 端口映射：宿主 5433 → 容器 5432（避开本机已有的 PostgreSQL）
+    ports:
+      # 宿主 5433 供排查工具连接，容器内是 PG 标准端口 5432
+      - "5433:5432"
+    # environment 初始化数据库账号与库名
+    environment:
+      # 超级用户/业务用户，LightRAG 的 POSTGRES_USER 与它一致
+      POSTGRES_USER: ${PG_USER:-lightrag}
+      # 该用户密码，LightRAG 的 POSTGRES_PASSWORD 与它一致
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-LightRAG2026pg}
+      # 首次启动自动创建的库名
+      POSTGRES_DB: ${PG_DB:-lightrag}
+    # 数据目录持久化
+    volumes:
+      # PG 16 的数据目录，挂卷后容器重建数据仍在
+      - easygraph_postgres_data:/var/lib/postgresql/data
+    # 加入统一网络
+    networks:
+      # 挂到 easygraph-net，LightRAG 才能用 postgres 这个主机名读写 KV 与文档状态
+      - easygraph-net
+    # 健康探测：pg_isready 检查能否接受连接
+    healthcheck:
+      # -U 指定用户、-d 指定库；就绪时返回 0
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-lightrag} -d ${PG_DB:-lightrag}"]
+      # 每 10 秒探一次
+      interval: 10s
+      # 单次超时 5 秒
+      timeout: 5s
+      # 连续失败 10 次判 unhealthy
+      retries: 10
+      # 启动宽限期 20 秒，覆盖 initdb 初始化时间
+      start_period: 20s
+
+  # lightrag：图检索增强生成服务，负责实体抽取、图谱构建与召回（不生成最终答案）
+  lightrag:
+    # 使用本地构建的 LightRAG 镜像（源码在 lightrag/ 目录，属第三方，不在此改）
+    image: easygraph-lightrag:latest
+    # 固定容器名
+    container_name: easygraph-lightrag
+    # 自动重启
+    restart: unless-stopped
+    # 端口映射：宿主 19621 → 容器 9621（LightRAG 的 HTTP API 端口）
+    ports:
+      # 宿主端口供本机直接调 API 调试，容器内是 LightRAG 的监听端口 9621
+      - "19621:9621"
+    # env_file 从文件批量注入环境变量：上级目录的 .env 存放模型 key、各库密码等敏感配置
+    env_file:
+      # ../.env 相对本 compose 文件所在目录（easygraph/），密钥不入库、不写进 compose
+      - ../.env
+    # environment 优先级高于 env_file，用来做容器内网地址覆盖与固定参数
+    environment:
+      # LightRAG 的持久化工作目录：KV/图/向量元数据缓存在这里
+      WORKING_DIR: /app/data/rag_storage
+      # 待处理输入文件的目录：批量导入时从这里读原文
+      INPUT_DIR: /app/data/inputs
+      # 抽取提示词目录：与 backend 共享 easygraph_prompts 卷，壳写的提示词在这里被读到
+      PROMPT_DIR: /var/lightrag/prompts
+      # workspace（数据分区）名：单例大图，所有主题共享一张图，隔离靠节点 label
+      WORKSPACE: "all_topics"
+      # KV / 文档状态 → PostgreSQL（LightRAG 专用，壳不碰）
+      # 指定 KV 存储实现类：PG 版把键值对写进 PostgreSQL，重启不丢
+      LIGHTRAG_KV_STORAGE: PGKVStorage
+      # 文档处理状态（pending/processing/processed）也存 PG，便于断点续跑与查询
+      LIGHTRAG_DOC_STATUS_STORAGE: PGDocStatusStorage
+      # 向量 → Qdrant
+      # 向量存储实现类：把实体/关系/文本块向量写入 Qdrant 集合
+      LIGHTRAG_VECTOR_STORAGE: QdrantVectorDBStorage
+      # Qdrant 的 REST 地址，用服务名 qdrant + 容器内网端口 6333
+      QDRANT_URL: http://qdrant:6333
+      # 图 → Neo4j
+      # 图存储实现类：实体与关系写成 Neo4j 节点和边（真图谱）
+      LIGHTRAG_GRAPH_STORAGE: Neo4JStorage
+      # Bolt 连接串，容器内用服务名 neo4j + 7687
+      NEO4J_URI: bolt://neo4j:7687
+      # Neo4j 账号，与 neo4j 服务的 NEO4J_AUTH 前半段一致
+      NEO4J_USERNAME: neo4j
+      # Neo4j 密码，与 neo4j 服务的 NEO4J_AUTH 后半段一致
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-LightRAG2026neo4j}
+      # PG 主机名（服务名），LightRAG 的 KV/DocStatus 写到这里
+      POSTGRES_HOST: postgres
+      # PG 容器内网端口 5432（不是宿主映射的 5433）
+      POSTGRES_PORT: 5432
+      # PG 账号，与 postgres 服务的 POSTGRES_USER 一致
+      POSTGRES_USER: ${PG_USER:-lightrag}
+      # PG 密码，与 postgres 服务的 POSTGRES_PASSWORD 一致
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-LightRAG2026pg}
+      # PG 库名，与 postgres 服务的 POSTGRES_DB 一致
+      POSTGRES_DATABASE: ${PG_DB:-lightrag}
+      # Redis 连接串：LightRAG 用它做缓存/去重，服务名 redis + 内网 6379
+      REDIS_URI: redis://redis:6379
+      # 服务监听端口 9621，与上面 ports 的容器侧端口一致
+      PORT: "9621"
+      # 必须 0.0.0.0：llm-service / backend 要跨容器访问（默认 127.0.0.1 只听本容器）
+      # 绑定到所有网卡，否则同网络的其它容器连不上这个 9621
+      HOST: "0.0.0.0"
+      # ===== 模型出口统一收口到 llm-service =====
+      # .env 里的 LLM_BINDING_HOST / EMBEDDING_BINDING_HOST 是模型厂商地址，
+      # 这里用 environment 覆盖它（compose 的 environment 优先级高于 env_file）：
+      # LightRAG 只会打到 llm-service 的 OpenAI 兼容代理，真 key 只留在 llm-service。
+      # 指定 LLM 绑定的协议类型：openai 表示走 OpenAI 兼容接口
+      LLM_BINDING: openai
+      # 对话模型地址指向本项目的 llm-service 代理（/v1 是 OpenAI 协议的固定后缀）
+      LLM_BINDING_HOST: http://llm-service:8000/v1
+      # 代理要求的内部令牌，由 INTERNAL_LLM_TOKEN 注入；真实厂商 key 不下发到这里
+      LLM_BINDING_API_KEY: ${INTERNAL_LLM_TOKEN:-internal-llm}
+      # 向量模型同样走 OpenAI 兼容协议
+      EMBEDDING_BINDING: openai
+      # 向量接口地址同样指向 llm-service，保证与对话模型同一出口
+      EMBEDDING_BINDING_HOST: http://llm-service:8000/v1
+      # 向量接口的内部令牌，与对话接口共用同一个
+      EMBEDDING_BINDING_API_KEY: ${INTERNAL_LLM_TOKEN:-internal-llm}
+      # rerank 也走代理：LightRAG 的 cohere 绑定要求 host 是完整 URL
+      # 重排模型绑定类型，cohere 协议与 llm-service 暴露的 /rerank 对齐
+      RERANK_BINDING: cohere
+      # 重排接口的完整 URL（必须带 /rerank 路径，而不是只写域名）
+      RERANK_BINDING_HOST: http://llm-service:8000/v1/rerank
+      # 重排接口的内部令牌
+      RERANK_BINDING_API_KEY: ${INTERNAL_LLM_TOKEN:-internal-llm}
+    # 只挂提示词卷：与 backend 双向共享，壳写的提示词 LightRAG 能立刻读到
+    volumes:
+      # 命名卷挂到提示词目录；数据本身落在 PG/Qdrant/Neo4j，无需额外挂数据卷
+      - easygraph_prompts:/var/lightrag/prompts
+    # 加入统一网络，供 backend / llm-service 访问
+    networks:
+      # 挂到 easygraph-net，backend 的 LIGHTRAG_SINGLE_BASE_URL 才能解析到本容器
+      - easygraph-net
+    # 健康探测：确认 HTTP 服务能正常响应
+    healthcheck:
+      # slim 基础镜像没有 wget，用 python 做健康检查
+      # 请求 /health，能成功打开即认为服务可用（失败会抛异常，退出码非 0）
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:9621/health', timeout=5)\""]
+      # 每 15 秒探一次
+      interval: 15s
+      # 单次超时 10 秒（含 python 启动开销）
+      timeout: 10s
+      # 连续失败 10 次判 unhealthy
+      retries: 10
+      # 启动宽限期 40 秒：LightRAG 启动要连三个存储，给足时间
+      start_period: 40s
+    # depends_on 控制启动顺序；condition: service_healthy 表示对方健康后才启动本服务
+    depends_on:
+      # PG 存 KV/DocStatus，必须就绪
+      postgres: { condition: service_healthy }
+      # Qdrant 存向量，必须就绪
+      qdrant: { condition: service_healthy }
+      # Neo4j 存图，必须就绪
+      neo4j: { condition: service_healthy }
+      # Redis 做缓存，必须就绪
+      redis: { condition: service_healthy }
+      # 注意：这里不能 depends_on llm-service —— llm-service 的健康检查依赖
+      # lightrag 就绪（它的 /llm 会探 LightRAG），加上会形成依赖环。
+      # LightRAG 只在"真正抽取/问答"时才访问 llm-service，那时它早已启动。
+
+  # ====== llm-service：FastAPI + langgraph，壳的 LLM 出口 ======
+  # llm-service：统一代理模型调用（对话/向量/重排），真 key 只存在这个容器里
+  llm-service:
+    # build 表示本地构建镜像，而不是直接拉现成镜像
+    build:
+      # 构建上下文目录：./llm-service，Dockerfile 里的 COPY 路径相对它
+      context: ./llm-service
+      # 指定使用的 Dockerfile 文件名
+      dockerfile: Dockerfile
+    # 构建产物打的镜像标签，compose 用它缓存/复用镜像
+    image: easygraph-llm-service:latest
+    # 固定容器名
+    container_name: easygraph-llm-service
+    # 自动重启
+    restart: unless-stopped
+    # 端口映射：宿主 18000 → 容器 8000，便于本地直接调试这个服务
+    ports:
+      # 宿主 18000 供本机直连调试，容器内 uvicorn 监听 8000
+      - "18000:8000"
+    # 同样读取上级 .env，拿到厂商 key 与模型名（这些只在这个容器里可见）
+    env_file:
+      # 厂商 API key 从这里进容器，Java 壳与 LightRAG 都拿不到明文 key
+      - ../.env
+    # environment 覆盖内网地址与固定参数（优先级高于 env_file）
+    environment:
+      # LightRAG 的 API 地址，用服务名 + 内网端口（只用于健康探活）
+      LIGHTRAG_BASE_URL: http://lightrag:9621
+      # 说明：本服务不访问 MySQL/Neo4j/Qdrant/Redis/PG，业务数据读写全在 Java
+      # 注意：提示词已内置在镜像的 app/prompts/，不再从共享卷读取
+      # 工作目录：放在自己的卷里，存运行期缓存（与 LightRAG 的数据目录分开）
+      LIGHTRAG_WORKING_DIR: /var/lightrag/rag_storage
+      # 输入文件目录：与工作目录同处一个卷，导入时使用
+      LIGHTRAG_INPUT_DIR: /var/lightrag/inputs
+      # 日志回写目标：Java 壳的 /api/admin/log（必须带 /api 前缀）
+      # 服务名 backend + 容器端口 11450，日志统一进壳的日志表方便页面展示
+      LLM_SERVICE_JAVA_BACKEND_URL: "http://backend:11450/api"
+    # 卷挂载：只挂运行数据卷；提示词随镜像分发
+    volumes:
+      # 独立卷存放运行期缓存/中间文件，与 LightRAG 自身存储解耦
+      - easygraph_llm_storage:/var/lightrag
+    # 加入统一网络
+    networks:
+      # 挂到 easygraph-net，backend 才能用 llm-service 这个主机名走模型出口
+      - easygraph-net
+    # 健康探测：确认 FastAPI 已能响应
+    healthcheck:
+      # 健康路由是 /llm（prefix=/llm + @router.get("")）；slim 镜像无 wget 用 python
+      # 该路由会顺带探一下 LightRAG，所以 healthy 也意味着下游可达
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/llm', timeout=5)\""]
+      # 每 15 秒探一次
+      interval: 15s
+      # 单次超时 10 秒
+      timeout: 10s
+      # 连续失败 10 次判 unhealthy
+      retries: 10
+      # 启动宽限期 30 秒
+      start_period: 30s
+    # 启动顺序：这三个都健康后再启动 llm-service
+    depends_on:
+      # Neo4j 供图查询使用
+      neo4j: { condition: service_healthy }
+      # Redis 供缓存使用
+      redis: { condition: service_healthy }
+      # LightRAG 必须先就绪（健康检查会探它），但反过来不能依赖本服务，避免环
+      lightrag: { condition: service_healthy }
+
+  # backend：Java 壳，业务编排中心（主题/文档/会话/管线），并调 LightRAG 与 llm-service
+  backend:
+    # 使用本地构建的 jar 镜像（Dockerfile / Dockerfile.fast 构建产物）
+    image: easygraph-backend:latest
+    # 固定容器名
+    container_name: easygraph-backend
+    # 自动重启
+    restart: unless-stopped
+    # expose 只对内网暴露端口，不发布到宿主机；外部统一从 nginx 进
+    expose:
+      # 11450 是 Spring Boot 的监听端口，nginx 与 llm-service 通过服务名访问
+      - "11450"
+    # 读取 .env：模型地址、内部令牌等公共变量
+    env_file:
+      # 与 compose 同级的密钥/参数文件；环境变量在容器启动时注入进程
+      - ../.env
+    # environment 覆盖内网地址（服务名）与运行 profile
+    environment:
+      # 激活 prod profile：启用 MySQL 数据源与 Flyway 迁移
+      SPRING_PROFILES_ACTIVE: prod
+      # 业务库（壳专用）
+      # MySQL 服务名，Spring 的 datasource url 会拼成 jdbc:mysql://mysql:3306/...
+      MYSQL_HOST: mysql
+      # MySQL 容器内网端口
+      MYSQL_PORT: 3306
+      # 库名，与 mysql 服务的 MYSQL_DATABASE 一致
+      MYSQL_DB: ${MYSQL_DB:-easygraph}
+      # 业务账号
+      MYSQL_USER: ${MYSQL_USER:-easygraph}
+      # 业务密码
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-LightRAG2026mysql}
+      # 图 / 向量 / 缓存
+      # Neo4j 服务名：壳打 topic label、查子图都连这里
+      NEO4J_HOST: neo4j
+      # Neo4j Bolt 端口（容器内网）
+      NEO4J_PORT: 7687
+      # Qdrant 服务名：壳做向量统计/兜底检索时用
+      QDRANT_HOST: qdrant
+      # Qdrant REST 端口
+      QDRANT_PORT: 6333
+      # Redis 服务名：图缓存与占用锁
+      REDIS_HOST: redis
+      # Redis 容器内网端口
+      REDIS_PORT: 6379
+      # 对象存储
+      # MinIO 的 S3 端点，服务名 s3 + 内网 9000
+      S3_ENDPOINT: http://s3:9000
+      # 访问密钥，与 s3 服务的 MINIO_ROOT_USER 一致
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-easygraph}
+      # 密钥，与 s3 服务的 MINIO_ROOT_PASSWORD 一致
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-LightRAG2026s3}
+      # 桶名，原始文件都写到这里
+      S3_BUCKET: ${S3_BUCKET:-easygraph}
+      # 关键词检索
+      # ES 地址，用服务名 + 内网 9200
+      ES_URL: http://elasticsearch:9200
+      # 任务队列：RabbitMQ（抽取管线）
+      # 队列服务名
+      RABBITMQ_HOST: rabbitmq
+      # AMQP 内网端口（宿主是 5673，容器之间走 5672）
+      RABBITMQ_PORT: 5672
+      # 队列账号
+      RABBITMQ_USER: ${RABBITMQ_USER:-easygraph}
+      # 队列密码
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-LightRAG2026rabbitmq}
+      # 虚拟主机，默认 / 表示根 vhost
+      RABBITMQ_VHOST: ${RABBITMQ_VHOST:-/}
+      # LLM 出口：经 llm-service，不再直连模型
+      # 壳调 FastAPI 编排服务的根地址（不带 /v1）
+      LIGHTRAG_LLM_SERVICE_BASE_URL: http://llm-service:8000
+      # 壳不再直连任何模型：所有 LLM/提示词/重排都由 llm-service 处理，
+      # 因此这里不需要 LLM_BINDING_HOST / LLM_BINDING_API_KEY。
+      # LightRAG（图检索 + 实体关系抽取）
+      # LightRAG API 地址，召回请求发这里
+      LIGHTRAG_SINGLE_BASE_URL: http://lightrag:9621
+      # 召回使用的 workspace，与 LightRAG 的 WORKSPACE 一致
+      LIGHTRAG_SINGLE_WORKSPACE: all_topics
+      # 召回超时 180 秒，大图多跳检索较慢
+      LIGHTRAG_SINGLE_TIMEOUT: 180
+      # LightRAG 主机名，壳做连通性检查时用
+      LIGHTRAG_SINGLE_HOST: lightrag
+      # Java 端写抽取提示词的目录；与 lightrag 容器共享同一 volume
+      # 写入后 LightRAG 抽取时按 PROMPT_DIR 规则读取，因此两边必须同一个卷
+      LIGHTRAG_PROMPT_DIR: /var/lightrag/prompts
+    # 挂同一个提示词卷，实现壳写 / LightRAG 读
+    volumes:
+      # 双向可写：壳需要落盘提示词文件
+      - easygraph_prompts:/var/lightrag/prompts
+    # 加入统一网络
+    networks:
+      # 挂到 easygraph-net，backend 才能被 nginx 与 llm-service 按服务名访问
+      - easygraph-net
+    # 启动顺序：所有依赖健康后才启动，避免启动即报连接失败
+    depends_on:
+      # 业务库必须就绪（Flyway 迁移会立刻执行）
+      mysql: { condition: service_healthy }
+      # 缓存/占用锁依赖 Redis
+      redis: { condition: service_healthy }
+      # 队列依赖 RabbitMQ
+      rabbitmq: { condition: service_healthy }
+      # 图数据库依赖 Neo4j
+      neo4j: { condition: service_healthy }
+      # 文件存储依赖 MinIO
+      s3: { condition: service_healthy }
+      # 关键词检索依赖 ES
+      elasticsearch: { condition: service_healthy }
+      # 召回依赖 LightRAG
+      lightrag: { condition: service_healthy }
+      # LLM 编排依赖 llm-service
+      llm-service: { condition: service_healthy }
+
+  # frontend：nginx 容器，提供前端静态资源并把 /api 反代给 backend
+  frontend:
+    # 本地构建前端镜像（Vite 构建 + nginx 运行，见 frontend/Dockerfile）
+    build:
+      # 构建上下文是 ./frontend 目录
+      context: ./frontend
+      # Dockerfile 文件名
+      dockerfile: Dockerfile
+    # 构建产物镜像标签
+    image: easygraph-frontend:latest
+    # 固定容器名
+    container_name: easygraph-frontend
+    # 自动重启
+    restart: unless-stopped
+    # 端口映射：唯一对外的入口
+    ports:
+      # 容器内 nginx 监听 10200（见 frontend/nginx.conf），宿主 12800
+      - "12800:10200"
+    # 加入统一网络，才能用服务名反代 backend
+    networks:
+      # 挂到 easygraph-net，nginx 的 proxy_pass http://backend:11450 才能解析
+      - easygraph-net
+    # 只依赖 backend 启动（列表写法不等待健康状态，nginx 启动快、无外部依赖）
+    depends_on:
+      # 后端先启动（这里只保证启动顺序，不等待其健康检查通过）
+      - backend
+
+# networks 顶层键：声明自定义网络（不声明的服务只能用默认网络，无法按服务名互访）
 networks:
-  easygraph-net:          # 网络键：v4-net → easygraph-net
-    name: easygraph-net   # 实际网络名：lightrag-v4-net → easygraph-net
+  # 网络标识，services 里引用的就是这个名字
+  easygraph-net:
+    # 显式指定网络名，避免被 compose 加上项目前缀，便于其它工具/脚本按名字连接
+    name: easygraph-net
+    # driver bridge：单机默认的桥接网络，同网络内容器可直接通信并做 DNS 解析
     driver: bridge
 
+# volumes 顶层键：声明命名卷（由 docker 管理实际存储路径，比 bind mount 更可移植）
 volumes:
-  easygraph_neo4j_data:   # 原 v4_neo4j_data
-  easygraph_qdrant_data:  # 原 v4_qdrant_data
-  easygraph_mysql_data:   # 原 v4_mysql_data
-  easygraph_s3_data:      # 原 v4_s3_data
-  easygraph_redis_data:   # 原 v4_redis_data
-  easygraph_prompts:      # 原 v4_prompts（prompt 文件持久化）
+  # Neo4j 图数据（节点、关系、索引）
+  easygraph_neo4j_data:
+  # Qdrant 向量索引数据
+  easygraph_qdrant_data:
+  # MySQL 业务库数据文件
+  easygraph_mysql_data:
+  # PostgreSQL 的 LightRAG KV / DocStatus 数据
+  easygraph_postgres_data:
+  # Elasticsearch 索引数据
+  easygraph_es_data:
+  # MinIO 原始文件数据
+  easygraph_s3_data:
+  # Redis AOF 持久化数据
+  easygraph_redis_data:
+  # RabbitMQ 队列与消息数据
+  easygraph_rabbitmq_data:
+  # 抽取提示词：backend 写、lightrag 与 llm-service 读，三方共享同一份文件
+  easygraph_prompts:
+  # llm-service 的运行时缓存与中间文件
+  easygraph_llm_storage:

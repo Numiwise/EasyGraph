@@ -1,5 +1,5 @@
 # ============================================================
-# V4 后端快速镜像 —— 直接用本地已构建好的 jar（跳过容器内 Gradle 编译）
+# easygraph-backend 快速镜像 —— 直接用本地已构建好的 jar（跳过容器内 Gradle 编译）
 # ============================================================
 # 与 Dockerfile 的区别：
 #   - 原 Dockerfile 用多阶段，在容器内跑 gradle bootJar（依赖未缓存时极慢）
@@ -7,11 +7,13 @@
 #     直接 COPY 进极小 JRE 镜像。构建速度快一个数量级。
 # ============================================================
 
+# 基础镜像：官方 Temurin JRE（只含运行时，不含 JDK 编译器，镜像更小）
 FROM eclipse-temurin:23-jre
+# 容器内工作目录设为 /app，后续 COPY 与启动命令的相对路径都以它为基准
 WORKDIR /app
 
 # 拷本地构建产物（多阶段 Dockerfile 里是 COPY --from=builder）
-COPY build/libs/v4-lightrag-backend-0.1.0.jar /app/app.jar
+COPY build/libs/easygraph-backend-0.1.0.jar /app/app.jar
 
 # 时区
 ENV TZ=Asia/Shanghai
@@ -19,6 +21,8 @@ ENV TZ=Asia/Shanghai
 # JVM 默认参数（容器感知 + 最大堆 75% + UTF-8）
 ENV JAVA_OPTS="-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -Dfile.encoding=UTF-8"
 
+# 声明容器使用 11450 端口（仅文档作用，真正发布端口由 compose 的 expose/ports 决定）
 EXPOSE 11450
 
+# 启动命令：用 sh -c 包一层是为了让 $JAVA_OPTS 变量展开；exec 让 java 成为 1 号进程，能收到停止信号
 ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]

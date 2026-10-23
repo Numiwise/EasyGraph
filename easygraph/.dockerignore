@@ -1,8 +1,7 @@
 # ============================================================
-# V4 项目级 .dockerignore —— 让 docker build 不拷无用文件
+# 项目级 .dockerignore —— 让 docker build 不拷无用文件
 # ============================================================
-# 一句话：放在 lightrag-v4/ 根目录。build 上下文是 lightrag-v4/ 时生效，
-#        两个 Dockerfile 里 build context 都会用到。
+# 放在 easygraph/ 根目录。build 上下文是 easygraph/ 时生效。
 #
 # 谁用？
 #   - backend/Dockerfile  build context = backend/，这个文件不起作用

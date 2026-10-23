@@ -1,3 +1,4 @@
+<!-- 声明文档类型为 HTML5：浏览器据此启用标准模式，避免怪异模式下的盒模型差异 -->
 <!DOCTYPE html>
 <!--
   index.html —— EasyGraph 前端唯一入口 HTML。
@@ -10,7 +11,9 @@
 
   业务无关 —— 仅做"挂载点 + 字符集"。
 -->
+<!-- 根元素：lang="zh-CN" 告诉浏览器与读屏软件页面主语言是简体中文 -->
 <html lang="zh-CN">
+<!-- head：放不参与页面渲染的元信息（字符集、视口、标题、图标、预加载） -->
 <head>
   <!-- 字符集：UTF-8 才能正确显示中文 -->
   <meta charset="UTF-8" />
@@ -18,11 +21,30 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <!-- 浏览器标签页标题：应用名统一用 EasyGraph（不再带旧版本号后缀） -->
   <title>EasyGraph · 知识图谱问答</title>
+  <!--
+    页签图标（favicon）。浏览器默认会给没声明 favicon 的站点显示"灰色地球"图标，
+    看起来像网站加载失败，所以这里显式指定：
+      - rel="icon"       现代浏览器（Chrome/Edge/Firefox/Safari 14+）优先用它
+      - sizes="any"      声明这是任意尺寸的矢量图，浏览器不会再去 /favicon.ico 兜底
+    public/ 目录下的文件会被 Vite 原样拷贝到 dist 根目录，不经过打包处理。
+  -->
+  <!-- SVG 图标：矢量格式，任意缩放都不糊，且体积远小于多尺寸 ICO -->
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" sizes="any" />
+  <!--
+    旧浏览器兜底：仍然去找 /favicon.ico。多数情况下面这行不会生效，
+    留着是为了 Safari 等较老内核不会因为缺文件而报错。
+  -->
+  <!-- alternate icon：给不支持 SVG favicon 的旧内核一个回退声明 -->
+  <link rel="alternate icon" href="/favicon.svg" />
+<!-- head 结束：元信息声明完毕，后面进入真正渲染的 body -->
 </head>
+<!-- body：页面可见内容的容器，Vue 应用最终挂载在这里 -->
 <body>
   <!-- Vue app 挂载点：main.js 会找到这个 div，把整个应用塞进去 -->
   <div id="app"></div>
   <!-- 入口脚本：type="module" 让浏览器按 ES Module 解析（import/export） -->
   <script type="module" src="/src/main.js"></script>
+<!-- body 结束：所有可见内容与脚本已声明完 -->
 </body>
+<!-- html 结束：整个文档闭合 -->
 </html>

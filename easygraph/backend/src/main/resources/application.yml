@@ -1,198 +1,391 @@
+# server 段：内嵌 Tomcat 的 HTTP 行为，与具体业务无关
 server:
+  # 后端监听 11450；compose 里 backend 用 expose 暴露给内网，nginx 反代到这个端口
   port: 11450
+  # graceful 优雅停机：先停收新请求，等在途请求跑完再退出，避免抽取/问答被硬切断
   shutdown: graceful
+  # servlet 容器（Tomcat）层面的参数
   servlet:
+    # encoding 统一请求与响应的字符集，中文不乱码的关键
     encoding:
+      # 字符集固定 UTF-8
       charset: UTF-8
+      # 打开编码过滤器，强制请求/响应按上面的字符集处理
       enabled: true
+      # force=true：即使请求头里声明了别的 charset 也按 UTF-8 处理，防止客户端乱传
       force: true
 
+# spring 段：Spring Boot 与各中间件的标准配置入口
 spring:
+  # application 只用于标识服务名，会出现在日志、Actuator 指标 tag 里
   application:
-    name: v4-lightrag
-  # 默认 profile = prod（持久化到 v4-postgres；用户新建的主题/子主题不丢）
+    # 服务名 easygraph-backend；Actuator 的 metrics tag 也引用这个名字
+    name: easygraph-backend
+  # 默认 profile = prod（持久化到 MySQL；用户新建的主题/子主题不丢）
   # 调试时设 SPRING_PROFILES_ACTIVE=local 切到 H2 in-memory 模式（重启清空）
+  # profiles 决定额外加载哪份 application-<name>.yml
   profiles:
+    # ${SPRING_PROFILES_ACTIVE:prod}：环境变量优先，未设置时默认 prod（生产/容器场景）
     active: ${SPRING_PROFILES_ACTIVE:prod}
   # dev profile 关 Flyway：让 schema.sql（默认 H2 兼容）建表，避免 V1__init.sql 的 JSONB 在 H2 上炸
   # prod profile 会在 application-prod.yml 里重新 enable=true
+  # flyway 是数据库版本迁移工具，这里先全局关掉，由 prod 覆盖开启
   flyway:
+    # false：默认不跑迁移脚本，避免 dev 用 H2 时执行 MySQL 方言的 V*.sql 报错
     enabled: false
+  # servlet 段在 spring 下可重复出现，这里是文件上传相关限制
   servlet:
+    # multipart 配置文件上传的大小上限
     multipart:
+      # 单个文件最大 200MB：论文/PDF 可能较大，调到 200MB 够用又不至于被恶意大文件打爆
       max-file-size: 200MB
+      # 整个请求最大 200MB：保证一次只传一个文件时不会先被请求体上限拦住
       max-request-size: 200MB
+  # jackson 控制 JSON 序列化/反序列化行为，前后端交互格式由它决定
   jackson:
+    # serialization 只管"Java 对象 → JSON"
     serialization:
+      # false：日期输出 ISO-8601 字符串（如 2026-10-23T10:00:00），而不是毫秒时间戳，前端好读
       write-dates-as-timestamps: false
+      # false：不美化输出，减少响应体积（调试时可临时改 true）
       indent-output: false
+    # deserialization 只管"JSON → Java 对象"
     deserialization:
+      # false：遇到未知字段忽略而不是报错，前端多传字段不会导致 400
       fail-on-unknown-properties: false
 
-  # ============ 数据源（dev 默认 H2；prod 由 application-prod.yml 切 MySQL）============
+  # ============ RabbitMQ（抽取管线任务队列）============
+  # 壳侧专用的队列中间件，与 lightrag 无关。
+  # 选 RabbitMQ 而不是 Redis List：抽取任务需要"未确认就重投"的可靠语义，
+  # AMQP 手动 ack 天然提供。Redis 保留，只做图缓存和占用锁。
+  # 宿主机映射：AMQP 5673 → 容器 5672，管理 UI 15673 → 容器 15672。
+  # 消费者配置：手动 ack + 单条预取，异常不自动重投（见 RabbitPipelineConfig）。
+  # rabbitmq 段：Spring AMQP 的连接与监听容器参数
+  rabbitmq:
+    # broker 地址；本机直跑用 127.0.0.1，容器内会被 compose 覆盖成服务名 rabbitmq
+    host: ${RABBITMQ_HOST:127.0.0.1}
+    # 默认 5673 是宿主映射端口，方便本机 gradle bootRun 直接连 compose 里的 broker
+    port: ${RABBITMQ_PORT:5673}
+    # 账号，需与 compose 的 RABBITMQ_DEFAULT_USER 一致
+    username: ${RABBITMQ_USER:easygraph}
+    # 密码，来自 .env 的 RABBITMQ_PASSWORD
+    password: ${RABBITMQ_PASSWORD:LightRAG2026rabbitmq}
+    # 虚拟主机 / 为默认 vhost，队列与交换机都在这个命名空间内
+    virtual-host: ${RABBITMQ_VHOST:/}
+    # listener 配置消息监听容器
+    listener:
+      # simple = SimpleMessageListenerContainer，每条消息交给业务方法处理
+      simple:
+        # 手动 ack：处理成功才确认，worker 崩溃时消息回到队列重投，抽取任务不丢
+        acknowledge-mode: manual
+        # 预取 1：一次只取一条，抽取串行执行，避免并发把 LLM 额度打爆
+        prefetch: 1
+        # 业务抛异常时不自动重新入队，防止坏消息无限循环（重试策略交给业务层）
+        default-requeue-rejected: false
+
+  # ============ 数据源（dev 默认 H2；prod 由 application-prod.yml 切MySQL）============
+  # datasource：连接池与 JDBC 参数，dev 用内存库方便清空重来
   datasource:
-    url: jdbc:h2:mem:lightrag_v4;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE
+    # H2 内存库，MODE=MySQL 让 MySQL 方言的 SQL 也能跑；DB_CLOSE_DELAY=-1 保证连接断了库还在
+    url: jdbc:h2:mem:easygraph;MODE=MySQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE
+    # H2 的驱动类名，Spring 据此识别数据库类型
     driver-class-name: org.h2.Driver
+    # 内存库默认账号 sa
     username: sa
+    # 内存库默认空密码（保留该键表示"故意留空"）
     password:
+    # hikari：Spring Boot 默认连接池
     hikari:
+      # dev 最大 10 条连接，本机调试足够
       maximum-pool-size: 10
+      # 常驻空闲 2 条，避免频繁建连
       minimum-idle: 2
+      # 取连接最长等 30s，超时抛异常便于尽早发现连接泄漏
       connection-timeout: 30000
 
-  # ============ langchain4j OpenAI 兼容 ============
-  # 直接放在 langchain4j.* 下（非 spring.*），让 open-ai-spring-boot-starter 自动装配 ChatLanguageModel
-langchain4j:
-  open-ai:
-    chat-model:
-      base-url: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
-      api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
-      model-name: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
-      temperature: 0.7
-      max-tokens: 2048
-    streaming-chat-model:
-      base-url: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
-      api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
-      model-name: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
+  # ============ Redis（Spring 自动装配的 StringRedisTemplate 走这里）============
+  # 注意：业务侧 lightrag.redis.*（下方）只被 RedisCacheClient 手动读取；
+  # 而 PipelineQueue / LightRagOccupancyService 注入的是 Spring 自动装配的
+  # StringRedisTemplate，它只认 spring.data.redis.*（或 SPRING_DATA_REDIS_* 环境变量）。
+  # 两处必须指向同一个 Redis，否则会出现「缓存能连、队列连不上」的怪现象。
+  # data：Spring Boot 存放各类数据客户端配置的父键
+  data:
+    # redis：自动装配 Lettuce 连接工厂与 StringRedisTemplate 的入口
+    redis:
+      # 主机名；本机直跑连 127.0.0.1，容器内被 compose 覆盖成服务名 redis
+      host: ${REDIS_HOST:127.0.0.1}
+      # 默认 6391 是宿主映射端口，方便本机 gradle bootRun 连 compose 里的 Redis
+      port: ${REDIS_PORT:6391}
+      # 密码为空表示未开鉴权
+      password: ${REDIS_PASSWORD:}
+      # 逻辑库 0：缓存与占用锁都在 db0
+      database: ${REDIS_DB:0}
+      # 命令超时 3s：缓存/锁类操作应快速失败，不能拖住业务线程
+      timeout: 3s
 
 # ============ MyBatis-Plus ============
+# mybatis-plus 是持久层框架，负责把 Mapper 接口映射成 SQL
 mybatis-plus:
+  # Mapper XML 的位置：classpath* 表示连同依赖 jar 一起扫（各模块 xml 都能找到）
   mapper-locations: classpath*:/mapper/**/*.xml
-  type-aliases-package: com.lightrag.v4.domain
+  # 实体类别名包：XML 里写 resultType 时可以只写类名，不用写全限定名
+  type-aliases-package: com.lightrag.easygraph.domain
+  # configuration 是 MyBatis 原生设置
   configuration:
+    # true：数据库的 snake_case 列名自动映射到 Java 的 camelCase 字段（topic_id → topicId）
     map-underscore-to-camel-case: true
+    # false：关闭 MyBatis 二级缓存，避免多实例部署时缓存不一致
     cache-enabled: false
+  # global-config 是 MyBatis-Plus 的全局默认行为
   global-config:
+    # false：启动时不打印 MyBatis-Plus 的 ASCII banner，保持日志干净
     banner: false
+    # db-config：主键与逻辑删除的全局策略
     db-config:
+      # 主键类型 ASSIGN_UUID：插入前由程序生成 32 位 UUID 字符串，不依赖数据库自增
       id-type: ASSIGN_UUID
+      # 逻辑删除字段名 deleted_at：删除只写时间戳，不物理删行，便于追溯
       logic-delete-field: deleted_at
+      # 逻辑删除时写入 now()，即数据库当前时间
       logic-delete-value: now()
+      # 未删除的记录该字段为 null
       logic-not-delete-value: null
 
   # v1.1 demo：自动建表（生产改成 Flyway/Liquibase 管理 schema migration）
+  # 用"扁平键"再关一次 banner，覆盖上面嵌套写法的默认值，保证任何装配顺序下都不打印
   global-config.banner: false
+  # 关闭 MyBatis 的 SQL 日志实现，避免 DEBUG 级别下刷屏（需要看 SQL 时改成 StdOutImpl）
   configuration.log-impl: org.apache.ibatis.logging.nologging.NoLoggingImpl
 
 # ============ 业务配置 ============
+# lightrag 前缀映射到本项目的配置类，集中放各中间件与业务参数
 lightrag:
-  # Neo4j V4 本地（7689，避开 V2 的 7687）
+  # ====== 图存储：Neo4j ======
+  # neo4j：图数据库连接，壳用它写 topic label、读子图做可视化
   neo4j:
-    uri: ${NEO4J_URI:bolt://127.0.0.1:7689}
+    # Bolt 协议地址；本机直跑连宿主映射端口 17689
+    uri: ${NEO4J_URI:bolt://127.0.0.1:17689}
+    # 图数据库账号
     user: ${NEO4J_USER:neo4j}
+    # 图数据库密码，需与 compose 的 NEO4J_AUTH 一致
     password: ${NEO4J_PASSWORD:LightRAG2026neo4j}
-  # Elasticsearch V4 本地（9210）
+  # ====== 关键词检索：Elasticsearch（文档管理页搜索）======
+  # xpack.security 关了，所以 user/password 留空
+  # 注意：这里用单值 host（不是 list），EsClient 与 DocSearchService 都读同一个键，
+  #       避免"写入侧和读取侧连的不是同一个 ES"这种隐性断链。
+  # elasticsearch：文档搜索与索引的地址配置
   elasticsearch:
-    hosts:
-      - ${ES_URL:http://127.0.0.1:9210}
-    username: ${ES_USER:elastic}
-    password: ${ES_PASSWORD:LightRAG2026v4es}
-  # LightRAG Python REST API（V4 独立；默认空，由 docker 编排给出 base-url）
-  python-base-url: ${LIGHTRAG_BASE_URL:http://127.0.0.1:9721}
-  # LightRAG 容器宿主 IP（容器内访问宿主机端口用 127.0.0.1；多 baseUrl 路由用）
-  lightrag-host: ${LIGHTRAG_HOST:127.0.0.1}
-  # ===== 单例 LightRAG（V4 壳核心）=====
-  # 所有"检索式问答"转发给这一个实例；它持有"全图"（PG+Qdrant+Neo4j）。
-  # 主题 / 子主题的小图谱由壳的克隆剪裁视图提供，仅供前端展示，不参与问答。
-  single-base-url: ${LIGHTRAG_SINGLE_BASE_URL:http://lightrag-server:9621}
+    # ES 地址；本机直跑连宿主映射端口 19200
+    host: ${ES_URL:http://127.0.0.1:19200}
+    # 账号留空：ES 未开安全认证
+    username: ${ES_USER:}
+    # 密码留空：同上
+    password: ${ES_PASSWORD:}
+    # 文档索引名，搜索页按这个名字查
+    index: ${ES_INDEX:lightrag-doc-files}
+  # ====== LLM 编排服务（FastAPI，壳的 LLM 首选通道）======
+  # llm-service：FastAPI 编排服务的地址与超时
+  llm-service:
+    # 服务根地址，容器内由 compose 注入成 http://llm-service:8000
+    base-url: ${LIGHTRAG_LLM_SERVICE_BASE_URL:http://llm-service:8000}
+    # 调用超时 120s：编排可能串多次模型调用，留足时间
+    timeout-seconds: ${LIGHTRAG_LLM_SERVICE_TIMEOUT:120}
+  # ====== 单例 LightRAG（壳核心）======
+  # 所有"检索式问答"的召回都打这一个实例；它持有全图（Neo4j 图 + Qdrant 向量 + PG 的 KV）。
+  # 注意：LightRAG 只做召回（only_need_context=true，不生成答案）；主题过滤、合并、
+  # 重排、生成全部由壳（ChatController）编排，过滤依据是 MySQL 的 topic_binding 表。
+  # LightRAG 服务地址：召回请求都发到这里
+  single-base-url: ${LIGHTRAG_SINGLE_BASE_URL:http://lightrag:9621}
+  # 召回超时 180s：大图多跳检索较慢，超时设得比 llm-service 更宽
   single-timeout-seconds: ${LIGHTRAG_SINGLE_TIMEOUT:180}
-  # 单例 LightRAG 的 workspace（V2 荔枝数据都在 g00_master_all）
-  single-workspace: ${LIGHTRAG_SINGLE_WORKSPACE:g00_master_all}
-  # Qdrant V4 本地
+  # 单例 LightRAG 的 workspace：只有一张大图，主题隔离靠壳打 label
+  # workspace 是 LightRAG 内的数据分区名，决定读写哪套 KV/向量/图数据
+  single-workspace: ${LIGHTRAG_SINGLE_WORKSPACE:all_topics}
+  # 壳层图切片：LightRAG 容器 WORKSPACE=all_topics，所有实体节点主 label 都是 all_topics。
+  # 壳在抽取完成后给节点额外打 topic_<topicId> / sub_<subTopicId> label，前端按 label 切子图。
+  # 换部署环境（改了 lightrag 的 WORKSPACE）时，这里要同步改。
+  # base-label 就是那张大图的主 label，壳拼 Cypher 时的起点
+  base-label: ${LIGHTRAG_BASE_LABEL:all_topics}
+  # 主题级抽取提示词（prompt profile）落盘目录。
+  # 这个目录必须与 lightrag 容器的 PROMPT_DIR 指向同一个 volume（easygraph_prompts），
+  # 否则这里写的 yml LightRAG 读不到。LightRAG 读取规则见 prompt.py::load_workspace_prompt_profile()：
+  #     PROMPT_DIR/entity_type/{workspace}.yml  → 缺失则 PROMPT_DIR/entity_type/_default.yml
+  # 壳把用户编辑的抽取提示词写到这个目录，LightRAG 抽取时按目录规则读取
+  prompt-dir: ${LIGHTRAG_PROMPT_DIR:/var/lightrag/prompts}
+  # 单次图视图最多返回多少节点（防大图把浏览器卡死）
+  # 1000 是渲染上限，超过就截断，前端 canvaskit/force 布局才不会卡住
+  graph-max-nodes: ${LIGHTRAG_GRAPH_MAX_NODES:1000}
+  # ====== 向量库：Qdrant（LightRAG 专用）======
+  # qdrant：向量检索服务地址，壳做语义检索兜底时会访问
   qdrant:
-    url: ${QDRANT_URL:http://127.0.0.1:6335}
-    collection: ${QDRANT_COLLECTION:lightrag_v4}
-  # LightRAG PostgreSQL（容器 lightrag-postgres）—— 文档详情页"块原文"用
+    # REST 端口 6333；本机直跑连宿主映射端口 16335
+    url: ${QDRANT_URL:http://127.0.0.1:16335}
+    # 集合名，需与 LightRAG 写入的一致
+    collection: ${QDRANT_COLLECTION:lightrag-vectors}
+  # ====== PostgreSQL：LightRAG 专用（KV / DocStatus）======
+  # 壳不直连这个库，只有 LightRAG 进程用它。文档详情页"块原文"经 LightRAG 的 API 取。
+  # pg：LightRAG 的 KV 与文档状态库（壳基本只做健康检查）
   pg:
-    host: ${LIGHTRA_PG_HOST:lightrag-postgres}
-    port: ${LIGHTRA_PG_PORT:5432}
+    # 主机：容器内用服务名 postgres，本机调试用 localhost
+    host: ${LIGHTRAG_PG_HOST:postgres}
+    # 端口 5432（容器内网端口，宿主映射是 5433）
+    port: ${LIGHTRAG_PG_PORT:5432}
+    # 库账号
     user: ${LIGHTRAG_PG_USER:lightrag}
+    # 库密码
     password: ${LIGHTRAG_PG_PASSWORD:LightRAG2026pg}
+    # 库名 lightrag
     database: ${LIGHTRAG_PG_DB:lightrag}
-  # MySQL V4 本地（KV / DocStatus 存储）
+  # ====== MySQL：壳的业务库（与 LightRAG 无关）======
+  # mysql：壳自己的业务库（主题/子主题/文档/会话/管线），与 LightRAG 数据完全隔离
   mysql:
+    # 主机；本机直跑连宿主映射端口 33308
     host: ${MYSQL_HOST:127.0.0.1}
-    port: ${MYSQL_PORT:33307}
-    user: ${MYSQL_USER:lightrag}
-    password: ${MYSQL_PASSWORD:LightRAG2026v4mysql}
-    database: ${MYSQL_DB:lightrag_v4}
-  # Redis V4 本地（图渲染结果缓存）
+    # 端口默认 33308（宿主映射），容器内由 compose 覆盖成 3306
+    port: ${MYSQL_PORT:33308}
+    # 业务库账号
+    user: ${MYSQL_USER:easygraph}
+    # 业务库密码
+    password: ${MYSQL_PASSWORD:LightRAG2026mysql}
+    # 业务库名
+    database: ${MYSQL_DB:easygraph}
+  # ====== Redis：图渲染缓存 + 管线队列 ======
+  # 这一段是业务侧自己的 Redis 配置，与 spring.data.redis 指向同一实例
   redis:
+    # 主机；本机直跑 127.0.0.1，容器内由 compose 覆盖成服务名 redis
     host: ${REDIS_HOST:127.0.0.1}
-    port: ${REDIS_PORT:6390}
+    # 端口默认 6391（宿主映射），容器内由 compose 覆盖成 6379
+    port: ${REDIS_PORT:6391}
+    # 密码为空表示未开鉴权
     password: ${REDIS_PASSWORD:}
+    # 逻辑库 0
     database: ${REDIS_DB:0}
+    # 图渲染结果缓存 TTL（秒）：600s 内同一张图重复请求直接命中缓存
     cache-ttl-seconds: ${REDIS_CACHE_TTL:600}
-  # 对象存储（S3 兼容；本机默认 LocalStack）
+  # ====== 对象存储（原始文件）=====
+  # s3：原始文件存放位置，MinIO 提供 S3 兼容接口
   s3:
-    endpoint: ${S3_ENDPOINT:http://127.0.0.1:9000}
+    # 端点地址；本机直跑连宿主映射端口 19000
+    endpoint: ${S3_ENDPOINT:http://127.0.0.1:19000}
+    # 区域标识，AWS SDK 必填，MinIO 不校验
     region: ${S3_REGION:us-east-1}
-    access-key: ${S3_ACCESS_KEY:lightrag}
-    secret-key: ${S3_SECRET_KEY:LightRAG2026v4s3}
-    bucket: ${S3_BUCKET:lightrag-v4}
+    # 访问密钥，对应 MinIO 的 MINIO_ROOT_USER
+    access-key: ${S3_ACCESS_KEY:easygraph}
+    # 访问密钥的私钥部分，对应 MINIO_ROOT_PASSWORD
+    secret-key: ${S3_SECRET_KEY:LightRAG2026s3}
+    # 桶名，原始文件都放这里
+    bucket: ${S3_BUCKET:easygraph}
+    # true：用 path style（http://host/bucket/key），MinIO 必须如此，AWS S3 也可用
     path-style-access: true
-  # Docker 编排
-  docker-host: ${DOCKER_HOST:npipe:////./pipe/docker_engine}
-  image: ${LIGHTRAG_IMAGE:ghcr.1ms.run/hkuds/lightrag:latest}
-  network-name: ${LIGHTRAG_NETWORK:lightrag-v4-net}
-  # LLM（与 langchain4j 共享）
+  # ====== LLM（直连通道，仅在 llm-service 不可用时回退使用）=====
+  # llm：直连模型厂商的备用通道，正常流量都走 llm-service 代理
   llm:
+    # 模型接口地址，形如 https://厂商域名/v1
     binding-host: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
+    # 直连通道的 API key（生产环境应只在 llm-service 内保存真实 key）
     api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
+    # 对话模型名
     model: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
+    # 向量模型名；bge-m3 支持中英文，和 LightRAG 侧保持一致才能命中同一向量空间
     embedding-model: BAAI/bge-m3
+    # 向量维度 1024，必须与 Qdrant 集合的维度一致，否则写入会失败
     embedding-dim: 1024
   # 文件存储
+  # storage：文件落盘方式，local 存本机磁盘、s3 存对象存储
   storage:
-    mode: s3       # local | s3（生产强制 s3；dev/local 仍可改 local 走 H2）
-  # 端口池（V4 独立段，避开 V2 的 9621-9627 与 V3 的 10621）
-  port-pool:
-    base: 9721
-    step: 1
+    # 生产用 s3：多副本/重启不丢文件；本地开发可改 local
+    mode: s3       # local | s3（生产强制 s3）
+
+# ============ 壳侧管线（抽取 / 回答）============
+# 队列用 RabbitMQ 实现；多个文档同时上传时排队串行抽取，避免并发打爆 LLM 额度。
+# 选 RabbitMQ 而不是 Redis List 的理由：抽取任务需要"未确认就重投"的可靠语义，
+# AMQP 手动 ack 天然提供；Redis 保留，只做图缓存和占用锁。
+# easygraph：本项目业务参数命名空间
+easygraph:
+  # pipeline：文档入库/抽取流水线的行为
+  pipeline:
+    # 是否在应用内启动 worker 消费队列；多副本部署时只能有一个开，否则会抢消息
+    worker-enabled: ${PIPELINE_WORKER_ENABLED:true}
+    # 队列长度上限 = 背压。达到上限后 broker 拒绝新投递，submit() 返回 false，
+    # HTTP 层回 503"队列已满"。与 RabbitMQ 队列的 x-max-length 是同一个值。
+    # 1000 是排队任务数上限，超过就让前端稍后再传，避免内存与磁盘被拖垮
+    max-queue-size: ${PIPELINE_MAX_QUEUE_SIZE:1000}
 
 # ============ 日志 ============
+# logging：日志级别按包名分级控制
 logging:
+  # level 下每个键是一个 logger 名称，值是对应级别
   level:
+    # 根 logger 用 INFO，避免框架 DEBUG 日志刷屏
     root: INFO
-    com.lightrag.v4: DEBUG
+    # 本项目包开 DEBUG：业务排查需要看到关键流程细节
+    com.lightrag.easygraph: DEBUG
+    # Neo4j 驱动降到 WARN，屏蔽连接池的例行 INFO 噪音
     org.neo4j.driver: WARN
+    # ES 客户端降到 WARN，屏蔽每次请求的 INFO 日志
     co.elastic.clients: WARN
 
 # ============================================================
 # Actuator 端点（P8 健康/指标）
 # ============================================================
+# management：Spring Boot Actuator 的运维端点配置（/actuator/*）
 management:
+  # endpoints：哪些端点对外开放
   endpoints:
+    # web：HTTP 方式暴露的端点
     web:
+      # exposure：暴露范围控制，默认只开 health
       exposure:
         # 暴露 health / info / metrics / prometheus 端点
         # 注意：云端如果走 nginx 反代，actuator 端点建议用 management.server.port 改到内网端口
+        # 逗号分隔的端点名列表；prometheus 供监控系统抓取指标
         include: health,info,metrics,prometheus
+  # endpoint：单个端点的细节行为
   endpoint:
+    # health：健康检查端点的返回内容与分组
     health:
       # 显式开启 liveness / readiness 两个子端点（k8s/Docker HEALTHCHECK 用）
+      # probes 是 Kubernetes 风格的存活/就绪探针分组
       probes:
+        # true：注册 /actuator/health/liveness 与 /readiness 两个子路径
         enabled: true
       # 显示 details（生产建议改 always，云端容器内自用可设 always）
+      # always：返回每个组件的明细状态，便于快速定位是哪个依赖挂了
       show-details: always
       # 启用 group 分组（liveness 只查 livenessState；readiness 查 readinessState + 外部依赖）
+      # group 允许自定义"一组指标合成一个健康结论"
       group:
+        # liveness：进程是否还活着（只关心自身，不关心外部依赖）
         liveness:
+          # 只聚合 livenessState，外部依赖挂了也不影响存活判定，避免容器被误杀重启
           include: livenessState
+        # readiness：是否可以接流量（外部依赖必须都通）
         readiness:
           # readiness 包含外部依赖：Neo4j / Postgres / Redis / Qdrant 任意一个不通 → 容器不算 ready
+          # 这里列的是 health indicator 名称，db/redis/neo4j 对应下面的开关
           include: readinessState,db,redis,neo4j
+  # health：各健康检查指示器的开关
+  # health 段的子键就是 indicator 名，与上面 group 里 include 的名字对应
   health:
     # db 探针默认开（DataSourceHealthIndicator 自动）
+    # db 子键控制数据库探针（执行一句轻量 SQL 判断连接是否可用）
     db:
+      # true：开启数据库探针，MySQL 不通时 readiness 直接不通过
       enabled: true
     # redis 探针默认开（RedisHealthIndicator 自动）
+    # redis 子键控制 Redis 探针（发 PING 判断连通）
     redis:
+      # true：开启 Redis 探针，Redis 不通时容器不接流量
       enabled: true
     # 自定义 Neo4j 探针（HealthIndicator bean 名 = neo4j，详情见 HealthController）
+    # neo4j 子键控制图数据库探针
     neo4j:
+      # false：不用 Spring 内置实现，改用项目自己的 Neo4jClient.ping() 判断
       enabled: false   # 用我们自己的 Neo4jClient.ping() 替代（默认 Spring 没装 neo4j-health-indicator）
+  # metrics：Micrometer 指标输出配置
   metrics:
+    # tags：给所有指标统一附加的 label
     tags:
       # 所有指标带个 application tag，便于多服务聚合
+      # 值引用 spring.application.name，即 easygraph-backend
       application: ${spring.application.name}

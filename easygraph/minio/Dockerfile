@@ -1,6 +1,6 @@
-# MinIO v4 本地构建镜像
+# MinIO 本地构建镜像
 # 用本地 Go 1.23.4 编译好的 linux/amd64 静态二进制 → 拷到 alpine
-# 不用 docker.io/minio/minio: 自己 build 出 v4-minio:latest
+# 不用 docker.io/minio/minio: 自己 build 出 easygraph-minio:latest
 
 # ============================================================================
 # 直接用 alpine 作为运行时（MinIO 二进制已经本地编译好了）

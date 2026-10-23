@@ -1,0 +1,58 @@
+# ============================================================================
+# EasyGraph 主题抽取提示词模板（骨架，未填充）
+# 可用占位符（双花括号包裹）：topic_title / topic_description /
+#   entity_types / sub_topics / relation_types / extraction_style / language
+# 由 llm-service 的 /llm/prompt/extraction/render 按主题填充后落盘给 LightRAG。
+# ============================================================================
+
+entity_types_guidance: |
+  你正在为一个知识图谱专题抽取实体与关系。
+
+  ---本专题---
+  主题名称：{{topic_title}}
+  主题描述：{{topic_description}}
+  覆盖的子主题：{{sub_topics}}
+
+  ---实体类型---
+  请从文本中识别实体，并用下列类型之一归类；若都不合适，使用「其他」。
+
+{{entity_types}}
+  ---关系偏好---
+{{relation_types}}
+  ---抽取要求---
+  1) 实体名必须使用文本中的原始表述（不要改写、不要翻译、不要补全）；
+  2) 实体描述用{{language}}，说明它在文本中"是什么、有什么关键属性、处于什么位置"；
+  3) 只抽取文本中明确出现的实体与关系，不要凭空补充常识；
+  4) 一句话里若涉及三个及以上实体，拆成多条二元关系分别输出。
+  抽取风格：{{extraction_style}}
+
+entity_extraction_examples:
+  - |
+    entity{tuple_delimiter}<实体名>{tuple_delimiter}<实体类型>{tuple_delimiter}<实体描述>
+    relation{tuple_delimiter}<源实体>{tuple_delimiter}<目标实体>{tuple_delimiter}<关系关键词>{tuple_delimiter}<关系描述>
+    {completion_delimiter}
+
+entity_extraction_json_examples:
+  - |
+    {
+      "entities": [
+        {
+          "name": "<实体名>",
+          "type": "<实体类型>",
+          "description": "<实体描述：含来源、属性、关键事实>"
+        },
+        {
+          "name": "<相关实体名>",
+          "type": "<相关实体类型>",
+          "description": "<相关实体描述>"
+        }
+      ],
+      "relationships": [
+        {
+          "source": "<实体名>",
+          "target": "<相关实体名>",
+          "keywords": "<关系关键词，逗号分隔>",
+          "description": "<关系描述：说明两实体如何关联，含依据>"
+        }
+      ]
+    }
