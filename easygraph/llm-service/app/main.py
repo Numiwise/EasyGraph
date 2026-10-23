@@ -12,32 +12,29 @@
 # (旧)：LLM 调用散落在 Java 端（TopicService、IngestService 等），各自调 OpenAI
 #         兼容 API，每次都重复 "build request + send + parse response" 模板。
 # (新)：所有 LLM 行为集中在 langgraph 工作流里，Java 壳通过 HTTP 把意图传给
-#         Python，Python 编排多步（multi_recall → topic_filter → merge_dedup →
-#         rerank → build_prompt → stream_chat → build_evidence），每步都有埋点。
+#         Python，Python 编排多步（filter → merge → rerank → build_prompt → generate），
+#         每步都有埋点；提示词文案统一放在 app/prompts/。
 #
 # ================================================================================
 # 端点清单（与 Java 端契约）
 # ================================================================================
-# 1. GET  /llm/health          健康检查（Java 启动时 poll）
-# 2. POST /llm/extract         文档抽取（langgraph；论文里 4 节点工作流）
-# 3. POST /llm/extract/stream  SSE 流式抽取（Java IngestService 调用）
-# 4. POST /llm/chat/stream     流式问答（SSE；Java ChatController 流式调）
-# 5. POST /llm/prompt          Prompt 生成/预览（Java PromptProfileService）
-# 6. POST /llm/polish          描述润色
+# 1. GET  /llm/health                 健康检查（Java 启动时 poll）
+# 2. POST /llm/chat/free              纯 LLM 问答（不检索，同步）
+# 3. POST /llm/chat/free/stream       纯 LLM 问答（不检索，NDJSON 流）
+# 4. POST /llm/answer/stream          检索问答子管道（过滤→合并→重排→拼词→生成）
+# 5. POST /llm/prompt/*               描述生成 / 子主题推荐 / 实体类型 / 归类 / 摘要 / 抽取模板
+# 6. /v1/*                            OpenAI 兼容代理（LightRAG 的 LLM/Embedding/Rerank 出口）
 #
 # Java 端调用栈：
 #    ChatController.chatStream
 #        ↓ (HTTP)
-#        LlmServiceClient.chatStream  →  POST /llm/chat/stream (SSE)
+#        LlmServiceClient.answerStream  →  POST /llm/answer/stream (NDJSON)
 #        ↓
-#        langgraph 工作流（9 节点：build_bm25_index → multi_recall → topic_filter →
-#                               merge_dedup → rerank → build_prompt →
-#                               stream_chat → build_evidence）
+#        langgraph 工作流（5 节点：filter → merge → rerank → build_prompt → generate）
 #        ↓
-#        LightRAG HTTP 4 路召回（workspace=all_topics） + reranker 重排 + prompt 拼装 + GPT 流式
-#        ↓
-#        流式回 Java → Java 写 qa_trace → 转发 SSE 到前端
+#        LightRAG HTTP 召回（Java 侧完成） + reranker 重排 + 提示词渲染 + GPT 流式
 #
+# 提示词位置：全部在 app/prompts/ 下，由 app/prompts.py 统一加载与填充。
 # ================================================================================
 # 可观测性设计
 # ================================================================================
@@ -61,7 +58,7 @@
 # - FastAPI 0.110+   Web 框架
 # - structlog         结构化日志（按 key=value 输出，便于后端聚合）
 # - langgraph         状态图节点编排（见 graphs/*）
-# - lightrag          被 graphs/extract.py 直接 import（不通过 HTTP，更快）
+# - LightRAG HTTP 客户端 仅供 health 探活使用（召回在 Java 壳侧完成）
 #
 # ================================================================================
 # 本文件关键代码
@@ -249,18 +246,14 @@ async def log_request_middleware(request: Request, call_next):
 # 放在中间件定义之后 import（避免循环依赖：routers 里 import 了 app.settings 等），
 # noqa: E402 压掉 linter 的"import 不在顶部"告警
 # noqa: E402
-from app.routers import health, extract, chat, prompt, generate, openai_proxy, answer
+from app.routers import health, chat, prompt, openai_proxy, answer
 
 # 注册健康检查路由：/llm/health，Java 壳启动时 poll 它判断服务就绪
 app.include_router(health.router, prefix="/llm", tags=["health"])
-# 注册抽取路由：/llm/extract 和 /llm/extract/stream，文档抽取工作流入口
-app.include_router(extract.router, prefix="/llm/extract", tags=["extract"])
-# 注册聊天路由：/llm/chat/stream，4 路召回问答工作流入口
+# 注册纯 LLM 通道：/llm/chat/free 与 /llm/chat/free/stream（不检索）
 app.include_router(chat.router, prefix="/llm/chat", tags=["chat"])
-# 注册提示词路由：润色/预览/子主题推荐三个轻量 LLM 端点
+# 注册提示词路由：描述生成/子主题推荐/实体类型/归类/摘要/抽取模板
 app.include_router(prompt.router, prefix="/llm/prompt", tags=["prompt"])
-# 注册 Java 编排用的两个能力节点：/llm/rerank、/llm/generate/stream
-app.include_router(generate.router, prefix="/llm", tags=["generate"])
 # 注册 OpenAI 兼容代理：/v1/chat/completions、/v1/embeddings、/v1/rerank
 #   —— LightRAG 容器的 LLM/Embedding/Rerank 绑定全部指向这里
 app.include_router(openai_proxy.router, prefix="/v1", tags=["openai-proxy"])

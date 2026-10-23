@@ -27,7 +27,7 @@ package com.lightrag.easygraph.controller;
  *
  * 它调谁？
  *   - SingleLightragClient.queryData / queryStream  →  转发给单例 LightRAG
- *   - LlmClient.chat                                 →  纯 LLM 通道
+ *   - LlmServiceClient.freeChatStream                  →  纯 LLM 通道
  *
  * 关键概念（给初学者看）
  *
@@ -57,8 +57,6 @@ import com.lightrag.easygraph.error.ApiException;
 import com.lightrag.easygraph.error.GraphQaErrorCode;
 // 导入主题范围服务：把"勾选的主题"翻译成允许的 chunk/实体/关系
 import com.lightrag.easygraph.service.topic.TopicScopeService;
-// 导入提示词服务：外置模板 + 占位符注入
-import com.lightrag.easygraph.service.answer.AnswerPromptService;
 // 导入 SingleLightragClient 类，用于调用单例 LightRAG 服务
 import com.lightrag.easygraph.client.SingleLightragClient;
 // 导入 Conversation 领域模型类
@@ -139,8 +137,6 @@ public class ChatController {
     private final LlmServiceClient llmService;
     // 主题范围服务：按所选主题过滤召回结果
     private final TopicScopeService topicScope;
-    // 答案提示词（外置模板 + 占位符注入）
-    private final AnswerPromptService answerPrompt;
 
     /** Jackson：解析 NDJSON 行。 */
     private final ObjectMapper mapper = new ObjectMapper();
@@ -148,19 +144,19 @@ public class ChatController {
     /** 单例 LightRAG 的 workspace（只有一张大图，workspace 恒为 all_topics）。 */
     private final String singleWorkspace;
 
-    /** 纯 LLM 通道的 system prompt（壳自己提供，不检索）。 */
-    private static final String PURE_LLM_SYSTEM =
-            // 字符串拼接续行：第一段提示词，交代角色与"不需要知识库"的前提
-            "你是一个友好的知识助手。你可以自由回答，不需要依据特定知识库。" +
-            // 字符串拼接续行：第二段提示词，限定输出语言与风格
-            "回答使用中文，简洁准确。";
-
     /** 判断 mode 是否属于 LightRAG 的检索模式集合。 */
     private static final List<String> LIGHTRAG_MODES =
             // 白名单取值：LightRAG 认识的六种检索模式，命中即走检索通道
             List.of("local", "global", "hybrid", "naive", "mix", "bypass");
     /** 壳模式——精确匹配：调 LightRAG /query/data 后直接拼接原文片段 + references，不调 LLM。 */
     private static final String EXACT_MODE = "exact";
+
+    /** 默认历史轮数：行业常见 8 轮（≈16 条消息），避免历史把 token 预算吃光。 */
+    private static final int DEFAULT_HISTORY_TURNS = ConversationService.DEFAULT_MEMORY_TURNS;
+    /** 默认采样温度：RAG 问答偏事实，0.3 比聊天场景的 0.7 更稳。 */
+    private static final double DEFAULT_TEMPERATURE = 0.3;
+    /** 默认最终证据条数：8 条片段兼顾覆盖度与 token 成本。 */
+    private static final int DEFAULT_TOP_K = 8;
 
     // 定义构造函数，通过依赖注入初始化所有必需的依赖
     public ChatController(SingleLightragClient lightrag,
@@ -178,8 +174,6 @@ public class ChatController {
                           LlmServiceClient llmService,
                           // 构造参数续行：主题范围解析（过滤召回结果）
                           TopicScopeService topicScope,
-                          // 构造参数续行：答案提示词模板
-                          AnswerPromptService answerPrompt,
 // 从配置文件中注入属性值
                           @Value("${lightrag.single-workspace:all_topics}") String singleWorkspace) {
         // 将注入的 lightrag 赋值给字段
@@ -198,8 +192,6 @@ public class ChatController {
         this.llmService = llmService;
         // 主题范围：过滤召回结果
         this.topicScope = topicScope;
-        // 提示词模板
-        this.answerPrompt = answerPrompt;
         // 将注入的 singleWorkspace 赋值给字段
         this.singleWorkspace = singleWorkspace;
         // 结束构造器：全部依赖已绑定到 final 字段，后续方法可直接使用
@@ -239,6 +231,12 @@ public class ChatController {
         String mode = str(body.getOrDefault("mode", "mix"));
         // 取自定义 system prompt：为空时纯 LLM 通道回落到默认提示词
         String system = str(body.get("system"));
+        // 用户可调参数：与流式端点同一套默认值与范围
+        int historyTurns = intInRange(body.get("historyTurns"), DEFAULT_HISTORY_TURNS, 0, 20);
+        // 采样温度：同步调试端点也尊重用户设置
+        double temperature = doubleInRange(body.get("temperature"), DEFAULT_TEMPERATURE, 0.0, 1.5);
+        // Top-K：同步端点不生成答案，这里只解析以便回显与后续扩展
+        int topK = intInRange(body.get("topK"), DEFAULT_TOP_K, 1, 20);
         // body 也允许传 conversationId 覆盖 query param
         Object cidObj = body.get("conversationId");
         // 显式判空：只有请求体真的带了 conversationId 才覆盖查询参数
@@ -278,6 +276,12 @@ public class ChatController {
         resp.put("subTopicId", subTopicId);
         // 回带实际生效的查询模式
         resp.put("mode", mode);
+        // 回带生成参数，便于前端确认这次请求实际用了什么
+        resp.put("historyTurns", historyTurns);
+        // 温度原样回显
+        resp.put("temperature", temperature);
+        // 证据条数原样回显
+        resp.put("topK", topK);
 
         // ===== 会话记忆：getOrCreate 一次 =====
         // 没有 topicId 时不创建会话（兼容老调用）
@@ -291,11 +295,11 @@ public class ChatController {
                 // 首轮标题取问题前 20 字，超长截断，作为侧栏里的会话显示名
                 String initTitle = query.length() > 20 ? query.substring(0, 20) : query;
                 // getOrCreate：传了 id 就复用旧会话，没传则新建一条会话记录
-                conv = convService.getOrCreate(conversationId, primaryTopicId, subTopicId, initTitle, 0);
+                conv = convService.getOrCreate(conversationId, primaryTopicId, subTopicId, initTitle, historyTurns);
                 // 把会话 id 回带前端，后续提问继续复用同一个会话
                 resp.put("conversationId", conv.getId());
-                // 拉历史（给 LightRAG 注入）
-                history = convService.buildMemoryContext(conv.getId());
+                // 拉历史：按用户设置的轮数裁剪
+                history = convService.buildMemoryContext(conv.getId(), historyTurns);
             // 捕获异常：会话/记忆不可用时降级成"无记忆问答"
             } catch (Exception e) {
                 // 只记 warn 不中断：宁可少记忆，也要把答案返回给用户
@@ -309,10 +313,10 @@ public class ChatController {
         if ("llm".equalsIgnoreCase(mode)) {
             // try 包裹：LLM 是远程调用，可能超时 / 限流 / 鉴权失败
             try {
-                // system 为空时回落到类常量里的默认提示词
-                String sys = system == null || system.isBlank() ? PURE_LLM_SYSTEM : system;
+                // system 为空时交给 llm-service 用 prompts/free_chat.txt，壳不持有提示词
+                String sys = system == null ? "" : system;
                 // 阻塞调用 LLM 拿完整答案（同步端点，不做流式切分）
-                String ans = generateOnce(sys, query);
+                String ans = generateOnce(sys, query, history, temperature);
                 // 标记本次请求成功
                 resp.put("ok", true);
                 // 回带答案正文
@@ -357,7 +361,7 @@ public class ChatController {
             // 发起召回：这里只是搭好调用链，真正执行要等下面 block() 把 Mono 拉起来
             Map<String, Object> data = lightrag
                     // 纯召回：only_need_context=true，LightRAG 不调 LLM
-                    .queryContext(singleWorkspace, query, mode, history, 60, 60)
+                    .queryContext(singleWorkspace, query, mode, recallHistory(history), 60, 60)
                     // 链式收尾：block() 把 Mono 拉成阻塞结果，同步端点必须等它返回
                     .block();
 
@@ -509,6 +513,12 @@ public class ChatController {
         String mode = str(body.getOrDefault("mode", "mix"));
         // 取自定义 system prompt（仅纯 LLM 通道使用）
         String system = str(body.get("system"));
+        // 用户可调参数：历史轮数 / 温度 / 最终证据条数；越界统一夹到合法区间
+        int historyTurns = intInRange(body.get("historyTurns"), DEFAULT_HISTORY_TURNS, 0, 20);
+        // 温度允许 0~1.5：0 最稳定，1.5 最发散；RAG 默认 0.3
+        double temperature = doubleInRange(body.get("temperature"), DEFAULT_TEMPERATURE, 0.0, 1.5);
+        // Top-K：最终送进提示词的片段条数，1~20 足够覆盖
+        int topK = intInRange(body.get("topK"), DEFAULT_TOP_K, 1, 20);
         // body 也可传 conversationId
         Object cidObj = body.get("conversationId");
         // 有则覆盖查询参数，允许前端只用 JSON 传会话 id
@@ -548,10 +558,10 @@ public class ChatController {
             try {
                 // 用问题前 20 字作为首轮会话标题
                 String initTitle = query.length() > 20 ? query.substring(0, 20) : query;
-                // 复用已有会话或新建：保证流式过程中有地方落库
-                conv = convService.getOrCreate(conversationId, primaryTopicId, subTopicId, initTitle, 0);
-                // 读取历史上下文，稍后注入 LightRAG 的 user_prompt
-                history = convService.buildMemoryContext(conv.getId());
+                // 复用已有会话或新建：memoryTurns 存用户设置（0 也存默认，历史裁剪由 historyTurns 控制）
+                conv = convService.getOrCreate(conversationId, primaryTopicId, subTopicId, initTitle, historyTurns);
+                // 读取历史上下文：按用户选择的轮数裁剪，避免 token 浪费
+                history = convService.buildMemoryContext(conv.getId(), historyTurns);
             // 捕获异常：记忆失败不阻塞流式回答
             } catch (Exception e) {
                 // 只告警：SSE 继续以无记忆模式运行
@@ -566,8 +576,9 @@ public class ChatController {
 
         // ===== 通道 A：纯 LLM（不检索，按段切分模拟打字机）=====
         if ("llm".equalsIgnoreCase(mode)) {
-            // 直接返回纯 LLM 的 Flux：内部先阻塞取完整答案再切片发射
-            return streamFromLlm(query, mode, system, convId, primaryTopicId, subTopicId);
+            // 纯 LLM 通道：历史 + 温度都按用户设置透传给 llm-service
+            return streamFromLlm(query, mode, system, convId, primaryTopicId, subTopicId,
+                    history, temperature);
         // 结束 if 块：纯 LLM 通道已返回
         }
 
@@ -579,8 +590,8 @@ public class ChatController {
         //   LightRAG 只召回 → 主题过滤 → 合并 → 重排（llm-service）→ 生成（llm-service）
         // 模式只决定 LightRAG 的召回方式，不再由 LightRAG 生成答案。
         return streamRagPipeline(query, mode, history, convId, primaryTopicId, subTopicId,
-                // 参数续行：runId 供阶段上报，topicIds 供主题过滤
-                runId, topicIds);
+                // 参数续行：runId/topicIds + 用户可调的生成参数
+                runId, topicIds, temperature, topK);
         // 结束 chatStream 方法体：各通道的 Flux 已选定并返回
     }
 
@@ -591,21 +602,26 @@ public class ChatController {
      *
      * @param query        用户问题
      * @param mode         模式（"llm"）
-     * @param system       自定义 system prompt（NULL 用默认 PURE_LLM_SYSTEM）
+     * @param system       自定义 system prompt（NULL/空 → llm-service 用 prompts/free_chat.txt）
      * @param convId       会话 id（NULL = 不持久化；非空 = 流结束自动写库）
      * @param topicId      主题 id（写 trace 用，可空）
      * @param subTopicId   子主题 id（写 trace 用，可空）
+     * @param history      按用户设置裁剪后的历史消息
+     * @param temperature  采样温度（用户可调）
      */
     // 定义私有方法 streamFromLlm，返回纯 LLM 流式响应
     private Flux<Map<String, Object>> streamFromLlm(String query, String mode, String system,
                                                    // 参数续行：会话 id / 主题 id / 子主题 id
-                                                   String convId, String topicId, String subTopicId) {
+                                                   String convId, String topicId, String subTopicId,
+                                                   // 参数续行：历史上下文 + 温度
+                                                   List<Map<String, String>> history,
+                                                   double temperature) {
         // 使用 Flux.create 创建响应式流，通过 sink 发射数据
         return Flux.create(sink -> {
             // try 包裹整段发射逻辑：异常也要转成 error 帧，不能让流静默卡死
             try {
-                // system 为空则用默认提示词，避免空 system 导致模型跑偏
-                String sys = system == null || system.isBlank() ? PURE_LLM_SYSTEM : system;
+                // system 为空时交给 llm-service 用 prompts/free_chat.txt
+                String sys = system == null ? "" : system;
                 // 首帧：带回会话 id（前端拿到后保存，下次复用）
                 Map<String, Object> meta = frame("meta", null, singleWorkspace, "pure-llm", null);
                 // 有会话时把 conversationId 塞进 meta 帧
@@ -614,8 +630,8 @@ public class ChatController {
                 sink.next(meta);
                 // 累加器：把增量按顺序拼回，流结束落库用
                 StringBuilder acc = new StringBuilder();
-                // ★ 统一走 llm-service（/llm/generate/stream），壳不再直连模型
-                for (String line : llmService.generateStream(sys, query, List.of()).toIterable()) {
+                // ★ 统一走 llm-service（/llm/chat/free/stream），壳不再直连模型
+                for (String line : llmService.freeChatStream(sys, query, history, temperature).toIterable()) {
                     // 单行 NDJSON 解析成树：坏行会抛异常，交给外层 catch 转 error 帧
                     JsonNode n = mapper.readTree(line);
                     // 取帧类型：delta 是文本增量，error 是上游报错
@@ -697,7 +713,9 @@ public class ChatController {
                                                        // 参数续行：会话 id（null 就不落库）＋ 主题 / 子主题归属
                                                        String convId, String topicId, String subTopicId,
                                                        // 参数续行：管线 runId（写阶段进度）＋ 用户勾选的主题列表
-                                                       String runId, List<String> topicIds) {
+                                                       String runId, List<String> topicIds,
+                                                       // 参数续行：用户可调的生成参数
+                                                       double temperature, int topK) {
         // Flux.create 拿到一个 sink：后续每次 sink.next 就往外推一帧 SSE，sink.complete 才真正关连接
         return Flux.create(sink -> {
             // 完整答案缓冲（流结束落库）
@@ -723,6 +741,10 @@ public class ChatController {
                 if (runId != null) meta.put("runId", runId);
                 // 回带本次参与过滤的主题；null 兜底成空数组，避免前端拿到 undefined 崩掉
                 meta.put("topicIds", topicIds == null ? List.of() : topicIds);
+                // 回带生成参数：前端/日志据此确认这次用的温度与证据条数
+                meta.put("temperature", temperature);
+                // 最终证据条数：Python 重排后只保留这么多片段进提示词
+                meta.put("topK", topK);
                 // 先发 meta：前端拿到它才建气泡，后面的 delta 才知道往哪儿追加
                 sink.next(meta);
 
@@ -740,7 +762,7 @@ public class ChatController {
                 // 同步调用链：先搭请求，block() 才真正发出并等 LightRAG 返回
                 Map<String, Object> data = lightrag
                         // 链式续行：mode 决定 LightRAG 用哪种召回（local/global/hybrid/mix），两个 60 是 chunk 与实体条数上限
-                        .queryContext(singleWorkspace, query, mode, history, 60, 60)
+                        .queryContext(singleWorkspace, query, mode, recallHistory(history), 60, 60)
                         // 链式收尾：block() 把 Mono 拉成同步结果；召回是流水线第一步，拿不到就无从过滤
                         .block();
                 // 剥掉外层 {status,data} 只留内层业务字段，空结果给空 Map 免去后面判空
@@ -795,20 +817,21 @@ public class ChatController {
                 // if (答案已缓存) 分支结束：命中缓存时不会走到下面的子管道调用
                 }
 
-                // 提示词骨架：主题/问题在 Java 注入（只有壳有主题元数据），
-                // 证据段留占位符，子管道重排后再填。
-                String systemTemplate = answerPrompt.buildTemplate(topicIds, query);
+                // 主题元数据：壳只负责从库里取"用户选了哪些主题"，提示词由 llm-service 渲染
+                List<Map<String, Object>> topicRefs = topicRefs(topicIds);
 
                 // 逐帧消费子管道输出：stage / references / evidence / delta / error
                 for (String line : llmService.answerStream(
-                        // 用户问题 + Java 注入好的提示词骨架，子管道据此生成回答
-                        query, systemTemplate, history,
+                        // 用户问题 + 主题元数据，子管道据此渲染提示词并生成回答
+                        query, topicRefs, history,
                         // 三路原始召回结果（chunk / 实体 / 关系），子管道负责过滤与重排
                         rawChunks, rawEntities, rawRelations,
                         // 是否开启主题严格模式：false 表示不限主题，全库召回
                         scoped,
                         // 三条主题白名单：docMd5s 管文档、entityKeys/relationKeys 管图对象
-                        scope.docMd5s, scope.entityKeys, scope.relationKeys).toIterable()) {
+                        scope.docMd5s, scope.entityKeys, scope.relationKeys,
+                        // 用户可调：采样温度 + 最终证据条数（Python 重排时按 top_k 截断）
+                        temperature, topK).toIterable()) {
                     // 把子管道吐的一行 NDJSON 文本解析成 JSON 节点；坏帧会抛异常走统一错误处理
                     JsonNode n = mapper.readTree(line);
                     // 取出帧类型，后面按类型分派处理
@@ -1047,6 +1070,61 @@ public class ChatController {
     }
 
     /**
+     * 只保留 user/assistant 历史，供 LightRAG 做指代消解。
+     *
+     * 会话摘要以 role=system 存在，只给 llm-service 的生成节点用；
+     * LightRAG 的 conversation_history 只接受对话双方，混入 system 可能被上游忽略或报错。
+     */
+    private static List<Map<String, String>> recallHistory(List<Map<String, String>> history) {
+        // 空历史直接返回空列表，调用方无需判空
+        if (history == null || history.isEmpty()) return List.of();
+        // 结果容器
+        List<Map<String, String>> out = new ArrayList<>();
+        for (Map<String, String> m : history) {
+            // 跳过 system（摘要），其余原样保留顺序
+            if ("system".equalsIgnoreCase(m.getOrDefault("role", ""))) continue;
+            out.add(m);
+        }
+        return out;
+    }
+
+    /**
+     * 取所选主题的元数据（id / title / description），交给 llm-service 渲染提示词。
+     *
+     * 壳只负责"查库拿数据"，不拼任何提示词文案；
+     * 主题不存在/查库失败时用 id 兜底，保证问答不因元数据缺失而中断。
+     */
+    private List<Map<String, Object>> topicRefs(List<String> topicIds) {
+        // 结果容器：LinkedHashMap 保证字段顺序稳定，便于排查
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (topicIds == null) return out;
+        for (String id : topicIds) {
+            // 跳过空 id：前端偶尔会传 "a,,b"
+            if (id == null || id.isBlank()) continue;
+            Map<String, Object> e = new LinkedHashMap<>();
+            e.put("id", id);
+            // 默认标题用 id 兜底
+            String title = id;
+            // 默认描述空串
+            String desc = "";
+            try {
+                Topic t = topicMapper.selectById(id);
+                if (t != null) {
+                    title = t.getTitle() == null ? id : t.getTitle();
+                    desc = t.getDescription() == null ? "" : t.getDescription();
+                }
+            } catch (Exception ex) {
+                // 查库失败不影响回答：只丢描述，标题退化成 id
+                log.warn("[ChatController] 读取主题 {} 失败: {}", id, ex.getMessage());
+            }
+            e.put("title", title);
+            e.put("description", desc);
+            out.add(e);
+        }
+        return out;
+    }
+
+    /**
      * 构造 references（引用角标数据源）。
      *
      * 只用最终 chunk 的来源文件：这样引用列表与"实际进 prompt 的片段"严格一致，
@@ -1099,11 +1177,12 @@ public class ChatController {
      * 之所以走流式端点再拼：保证"所有 LLM 调用只有 /llm/* 一个出口"，
      * 同时同步端点也能拿到完整文本。
      */
-    private String generateOnce(String system, String question) {
+    private String generateOnce(String system, String question,
+                                List<Map<String, String>> history, double temperature) {
         // 累加器：把流式增量拼成一段完整文本，供同步端点一次性返回
         StringBuilder sb = new StringBuilder();
         // 同步消费 llm-service 的行流（toIterable 把 Flux 拉成阻塞迭代器）
-        for (String line : llmService.generateStream(system, question, List.of()).toIterable()) {
+        for (String line : llmService.freeChatStream(system, question, history, temperature).toIterable()) {
             // 先声明解析结果，try 里赋值，catch 里直接跳过这行
             JsonNode n;
             // 单行解析单独 try：一行坏数据不能把整次生成搞挂
@@ -1194,304 +1273,6 @@ public class ChatController {
      * @param topicId 主题 id（写 ai 消息用，可空）
      * @param subTopicId 子主题 id（可空）
      */
-    // ⚠️ 以下两个方法（streamFromLightrag / streamExact）是旧链路，已不再被任何路由调用。
-    //    保留仅为对照历史行为；新链路见上方 streamRagPipeline（LightRAG 只召回）。
-    // 定义私有方法 streamFromLightrag，返回 LightRAG 检索式流式响应
-    private Flux<Map<String, Object>> streamFromLightrag(String query, String mode,
-                                                       // 参数续行：历史上下文，LightRAG 会拼进 prompt
-                                                       List<Map<String, String>> history,
-                                                       // 参数续行：会话 id / 主题 id / 子主题 id
-                                                       String convId, String topicId, String subTopicId,
-                                                       // 参数续行：管线 runId，用于上报阶段与收尾状态
-                                                       String runId) {
-        // ===== 回答管线：进入检索阶段 =====
-        answerPipeline.stage(runId, PipelineStage.PREPARING, "理解问题");
-        // 紧接着进入图谱检索阶段，前端轮询可看到"图谱检索中"
-        answerPipeline.stage(runId, PipelineStage.GRAPH_RETRIEVAL, "图谱检索中");
-
-        // 先推一帧 meta（告诉前端 workspace + 通道来源 + 模式 + 会话 id），再透传 LightRAG 的流
-        Map<String, Object> metaFrame = frame("meta", null, singleWorkspace, "lightrag", null);
-        // 把实际 mode 放进 meta，前端据此显示"全局/局部/混合"标签
-        metaFrame.put("mode", mode);
-        // 有会话时回带 conversationId，前端后续请求沿用
-        if (convId != null) metaFrame.put("conversationId", convId);
-        // 把 runId 回带给前端：流式过程中前端可另开请求轮询 /api/pipeline/{runId} 看阶段
-        if (runId != null) metaFrame.put("runId", runId);
-        // 用 Flux.just 把单帧 meta 包成流，稍后与正文流拼接
-        Flux<Map<String, Object>> meta = Flux.just(metaFrame);
-
-        // 累加完整答案（流结束持久化用）；用 ConcurrentHashMap 持有
-        java.util.concurrent.atomic.AtomicReference<StringBuilder> accRef = new java.util.concurrent.atomic.AtomicReference<>(new StringBuilder());
-        // 引用列表的容器：NDJSON 里的 references 帧到达时才写入
-        java.util.concurrent.atomic.AtomicReference<List<Map>> refsRef = new java.util.concurrent.atomic.AtomicReference<>(null);
-        // 记录是否已经进入过"生成"阶段（避免每帧都写库）
-        java.util.concurrent.atomic.AtomicBoolean generatingFlag = new java.util.concurrent.atomic.AtomicBoolean(false);
-
-        // lightRagFlux：把 client 的 NDJSON 行解析成 SSE 帧
-        //   flatMapIterable：一行可能产出多个帧（缓存命中时 references + response 同帧）
-        Flux<Map<String, Object>> body = lightrag
-                // 链式续行：订阅 LightRAG 的 /query/stream，得到 NDJSON 行流
-                .queryStream(singleWorkspace, query, mode, history)
-                // 链式续行：把每一行 NDJSON 展开成 0..N 个前端帧
-                .flatMapIterable(line -> {
-                    // 行 → 帧列表（解析失败返回空列表）
-                    List<Map<String, Object>> frames = ndjsonLineToFrames(line);
-                    // 在解析时累加（同步）—— 流是串行的，不并发
-                    for (Map<String, Object> f : frames) {
-                        // delta 帧：模型吐出的增量文本
-                        if ("delta".equals(f.get("type"))) {
-                            // 把增量追加到完整答案缓冲
-                            accRef.get().append(f.get("delta"));
-                            // 第一段增量到达 = 召回+重排已完成，模型开始吐字
-                            if (generatingFlag.compareAndSet(false, true)) {
-                                // 补报召回阶段：让前端进度条不跳步
-                                answerPipeline.stage(runId, PipelineStage.RECALLING, "召回候选");
-                                // 补报合并阶段：多路召回结果去重
-                                answerPipeline.stage(runId, PipelineStage.MERGING, "去重合并");
-                                // 补报重排阶段：按相关度重新排序
-                                answerPipeline.stage(runId, PipelineStage.RERANKING, "重排");
-                                // 进入生成阶段：此后真正在产出答案
-                                answerPipeline.stage(runId, PipelineStage.GENERATING, "生成回答");
-                            // 结束 if 块：阶段补报只做一次
-                            }
-                        // references 帧：LightRAG 返回的引用来源
-                        } else if ("references".equals(f.get("type"))) {
-// 注解，为类、方法或字段提供元数据
-                            @SuppressWarnings("unchecked")
-                            // 强转成 Map 列表：引用结构由 LightRAG 决定
-                            List<Map> rr = (List<Map>) f.get("references");
-                            // 非空才覆盖，避免后续空帧把已有引用冲掉
-                            if (rr != null) refsRef.set(rr);
-                        // 结束 else-if 块：references 帧已记录
-                        }
-                    // 结束 for 循环：本行产出的帧已全部处理
-                    }
-                    // 返回本行的帧，交给下游 SSE 编码
-                    return frames;
-                // 结束 flatMapIterable 的 lambda
-                })
-                // 流结束后补一帧 stream_end
-                .concatWith(Flux.defer(() -> {
-                    // 进入落库阶段，前端显示"保存结果"
-                    answerPipeline.stage(runId, PipelineStage.PERSISTING, "保存结果");
-                    // 流正常结束 → 持久化两条消息（user + ai）+ 自动摘要检查
-                    if (convId != null) {
-                        // 写库失败不能影响已经吐完的答案，所以单独 try
-                        try {
-                            // 落库调用：会话 id、模式、来源、问题、完整答案、引用
-                            persistPair(convId, mode, "lightrag", query,
-                                    // 续行：累加出的完整答案 + 引用列表
-                                    accRef.get().toString(), refsRef.get());
-                        // 捕获异常：持久化是副作用，失败只告警
-                        } catch (Exception e) {
-                            // 记录失败原因，便于排查会话消息缺失
-                            log.warn("[ChatController] 流式持久化失败: {}", e.getMessage());
-                        // 结束 catch 块：持久化异常已吞掉
-                        }
-                    // 结束 if 块：有会话才写历史
-                    }
-                    // ===== D2: 写 qa_trace（流式只拿得到 references；entities/relationships/chunks 走 /query/data 才有）=====
-                    try {
-                        // trace 落库：流式只能提供引用，实体/关系/命中块留空
-                        qaTraceService.record(convId, topicId, subTopicId,
-                                // 续行：问题、完整答案、模式
-                                query, accRef.get().toString(), mode,
-                                // 续行：流式只有 references，其余检索产物为 null
-                                null, null, refsRef.get(), null);
-                    // 捕获异常：trace 写库失败同样不阻断 SSE
-                    } catch (Exception e) {
-                        // 告警即可，前端已拿到完整答案
-                        log.warn("[ChatController] 流式 trace 写库失败: {}", e.getMessage());
-                    // 结束 catch 块：trace 异常兜底完成
-                    }
-                    // 收尾：把管线状态置为完成，前端轮询会看到 finished
-                    answerPipeline.finish(runId);
-                    // 补一帧 stream_end，前端据此结束打字机动画
-                    return Flux.just(frame("stream_end", null, singleWorkspace, null, null));
-                // 结束 Flux.defer 的 lambda
-                }))
-                // 出错时也补一帧 error（不让 SSE 静默断开）
-                .onErrorResume(e -> {
-                    // 管线标记失败，附带错误信息供前端展示
-                    answerPipeline.fail(runId, e.getMessage());
-                    // 用错误帧代替异常，保证流以正常完成收尾
-                    return Flux.just(errorFrame(e));
-                // 结束 onErrorResume 的 lambda：错误已被转成帧
-                });
-
-        // meta 帧 + 正文帧拼接
-        return meta.concatWith(body);
-        // 结束 streamFromLightrag 方法体：meta 前置、正文追加、错误兜底
-    }
-
-    /**
-     * streamExact —— "精确匹配"模式的流式实现。
-     *
-     * 区别于 streamFromLightrag：
-     *   - 调的是同步端点 /query/data（精确命中块），不调 LLM
-     *   - 把每个 chunk 拼成一段带序号的"命中片段"增量输出
-     *   - 流结束再发 references + hits 帧
-     *   - 整个过程不调 OpenAI —— 用户拿到的就是原文
-     *
-     * @param query   用户问题
-     * @param history 历史消息（注入 LightRAG 用）
-     * @param convId  会话 id（流结束自动持久化）
-     */
-    // 定义私有方法 streamExact，返回精确匹配模式的流式响应
-    private Flux<Map<String, Object>> streamExact(String query, List<Map<String, String>> history,
-                                                // 参数续行：会话/主题/子主题 id，用于落库与 trace
-                                                String convId, String topicId, String subTopicId) {
-        // 使用 Flux.create 创建响应式流，通过 sink 发射数据
-        return Flux.create(sink -> {
-            // try 包裹：同步调用 LightRAG 失败时要发 error 帧而不是断流
-            try {
-                // 1) meta 帧（前端展示通道 + 来源）
-                Map<String, Object> meta = frame("meta", null, singleWorkspace, "exact", null);
-                // 会话 id 放进 meta，前端保存后可继续追问
-                if (convId != null) meta.put("conversationId", convId);
-                // 发射 meta 帧
-                sink.next(meta);
-
-                // 2) 阻塞调 /query/data（exact 模式：显式关键词 + only_need_context，零 LLM）
-                Map<String, Object> data = lightrag
-                        // 链式续行：同步接口，mode 固定 "exact"
-                        .queryData(singleWorkspace, query, "exact", history)
-                        // 链式收尾：block() 等结果返回
-                        .block();
-                // 取内层 data，外层为空时给 null 继续走兜底
-                Object inner = data != null ? data.get("data") : null;
-                // 命中块列表：exact 模式的正文来源
-                List<Map<String, Object>> chunks = List.of();
-                // 引用列表：溯源信息
-                List<Map<String, Object>> refs = List.of();
-                // 实体列表：一并回传给前端做图谱高亮
-                List<Map<String, Object>> entities = List.of();
-                // 关系列表：同样用于前端展示
-                List<Map<String, Object>> relationships = List.of();
-                // 内层必须是对象才能取字段
-                if (inner instanceof Map) {
-// 注解，为类、方法或字段提供元数据
-                    @SuppressWarnings("unchecked")
-                    // 强转为 Map：结构由 LightRAG 的 /query/data 定义
-                    Map<String, Object> m = (Map<String, Object>) inner;
-                    // 取实体列表（缺失给空列表）
-                    entities = (List<Map<String, Object>>) m.getOrDefault("entities", List.of());
-                    // 取关系列表（缺失给空列表）
-                    relationships = (List<Map<String, Object>>) m.getOrDefault("relationships", List.of());
-                    // 取命中块列表（缺失给空列表）
-                    chunks = (List<Map<String, Object>>) m.getOrDefault("chunks", List.of());
-                    // 取引用列表（缺失给空列表）
-                    refs = (List<Map<String, Object>>) m.getOrDefault("references", List.of());
-                // 结束 if 块：内层字段提取完成
-                }
-
-                // 3) 按 chunk 顺序增量 emit（每段带命中序号，方便前端引用）
-                StringBuilder acc = new StringBuilder();
-                // 逐个命中块输出，序号从 1 开始便于阅读
-                for (int i = 0; i < chunks.size(); i++) {
-                    // 取出当前命中块
-                    Map<String, Object> c = chunks.get(i);
-                    // 优先读 content 字段
-                    Object content = c.get("content");
-                    // 没有 content 时回落到 text 字段
-                    if (content == null) content = c.get("text");
-                    // 统一成字符串，null 按空串处理
-                    String text = content == null ? "" : String.valueOf(content);
-                    // 拼出带"命中 N"标题的片段（保留原有换行格式）
-                    String seg = "\n【命中 " + (i + 1) + "】\n" + text + "\n";
-                    // 累加片段，流结束后整体落库
-                    acc.append(seg);
-                    // 一次 emit 整段（精确模式不需要打字机效果）
-                    sink.next(frame("delta", seg, singleWorkspace, null, null));
-                // 结束 for 循环：所有命中块已输出
-                }
-
-                // 4) references 帧
-                if (!refs.isEmpty()) {
-                    // 有引用才发帧，避免前端渲染空列表
-                    sink.next(frame("references", null, singleWorkspace, null, List.of(refs)));
-                // 结束 if 块：引用帧处理完毕
-                }
-                // 5) 收尾
-                sink.next(frame("stream_end", null, singleWorkspace, null, null));
-                // 正常结束流：浏览器端 ReadableStream 读到 stream_end 后关闭
-                sink.complete();
-                // 6) 持久化 + 自动摘要
-                if (convId != null && !acc.toString().isEmpty()) {
-                    // 写入 user + ai 消息，并把引用一起存进 refs_json
-                    persistPair(convId, "exact", "exact", query, acc.toString(), refs);
-                // 结束 if 块：有会话且有内容才落库
-                }
-                // ===== D2: 写 qa_trace（exact 模式拿到完整 entities/relationships/chunks/references）=====
-                qaTraceService.record(convId, topicId, subTopicId,
-                        // 续行：问题、拼接出的答案、固定模式 exact
-                        query, acc.toString(), "exact",
-                        // 续行：exact 模式的四类检索产物全部落库
-                        entities, relationships, refs, chunks);
-            // 捕获异常：转成 error 帧，保证前端能结束等待状态
-            } catch (Exception ex) {
-                // 发射错误帧（含错误码、用户提示、兜底文案）
-                sink.next(errorFrame(ex));
-                // 结束流
-                sink.complete();
-            // 结束 catch 块：exact 通道异常兜底完成
-            }
-        // 结束 Flux.create 的 lambda：sink 生命周期结束
-        });
-        // 结束 streamExact 方法体：零 LLM 的精确命中流
-    }
-
-    /**
-     * ndjsonLineToFrames —— 把 LightRAG 的一行 NDJSON 转成 0..N 个前端 SSE 帧。
-     *
-     * 为什么要返回"多个"帧？
-     *   LightRAG 有两种返回形态：
-     *     (1) 非缓存：首帧只有 references，随后每帧只有 response（一帧一用途）。
-     *     (2) 缓存命中：把 references 和完整的 response 放在"同一个" JSON 对象里。
-     *   如果一帧只映射一个 SSE 帧，缓存命中时会因为优先匹配 references 而丢掉答案。
-     *   所以这里改成"一行 → 0..N 个帧"：有 references 就出 references 帧，
-     *   有 response 就再出一个 delta 帧。
-     *
-     * @param line 一行 NDJSON（JSON 字符串）
-     * @return 前端帧列表（可能 0 个：进度 / 空行 / 解析失败）
-     */
-    // 定义私有方法 ndjsonLineToFrames，将 NDJSON 行转换为 SSE 帧列表
-    private List<Map<String, Object>> ndjsonLineToFrames(String line) {
-        // 创建空的帧列表
-        List<Map<String, Object>> out = new ArrayList<>();
-        // 如果行为空或全空格，直接返回空列表
-        if (line == null || line.isBlank()) return out;
-        // try 包裹解析：单行脏数据不能中断整条 SSE 流
-        try {
-            // 使用 ObjectMapper 解析 JSON 字符串为 JsonNode
-            JsonNode node = mapper.readTree(line);
-            // references：可能是单独一帧，也可能和 response 同帧
-            if (node.has("references")) {
-                // 用于承载转换后的引用对象
-                List<Object> refs = new ArrayList<>();
-                // 逐个把 JsonNode 转成普通 Map，方便 Jackson 再序列化给前端
-                node.get("references").forEach(r -> refs.add(mapper.convertValue(r, Map.class)));
-                // 产出 references 帧（引用与答案分开送达）
-                out.add(frame("references", null, singleWorkspace, null, refs));
-            // 结束 if 块：references 字段处理完毕
-            }
-            // response：增量答案（缓存命中时是一整段；非缓存时是 token 增量）
-            if (node.has("response") && !node.get("response").isNull()) {
-                // 产出 delta 帧：把 response 文本原样透传
-                out.add(frame("delta", node.get("response").asText(), singleWorkspace, null, null));
-            // 结束 if 块：response 字段处理完毕
-            }
-            // 其它帧（进度 / 元信息）忽略
-            return out;
-        // 捕获解析异常：格式不合法的行直接丢弃，不抛给上游
-        } catch (Exception e) {
-            // 解析失败忽略这一行
-            return out;
-        // 结束 catch 块：容错逻辑返回已解析出的帧
-        }
-    // 结束 ndjsonLineToFrames 方法体：一行 NDJSON 最多拆出 references + delta 两帧
-    }
-
     // =================== 工具方法 ===================
 
     /**
@@ -1693,8 +1474,44 @@ public class ChatController {
         // 结束 persistPair 方法体：user + ai 两条消息已尝试写入
     }
 
+    /**
+     * 把请求体里的数字夹到 [min, max] 区间。
+     *
+     * 前端可能传字符串 / 小数 / 越界值；统一在这里收敛，
+     * 保证下游（Python / DB）永远拿到合法整数，不用各写一份校验。
+     */
+    private static int intInRange(Object raw, int def, int min, int max) {
+        // 缺省直接返回默认值
+        if (raw == null) return def;
+        // 数字或数字字符串都能解析，解析失败也回默认值
+        try {
+            int v = (raw instanceof Number n) ? n.intValue() : Integer.parseInt(String.valueOf(raw).trim());
+            // 夹紧到合法区间：越界不报错，按边界值处理（体验更平滑）
+            return Math.max(min, Math.min(v, max));
+        } catch (Exception e) {
+            // 脏参数不应让整个请求 400，退化成默认值
+            return def;
+        }
+    }
+
+    /** 浮点参数版本：温度等小数参数用。 */
+    private static double doubleInRange(Object raw, double def, double min, double max) {
+        // 缺省直接返回默认值
+        if (raw == null) return def;
+        // 数字或数字字符串都能解析
+        try {
+            double v = (raw instanceof Number n) ? n.doubleValue() : Double.parseDouble(String.valueOf(raw).trim());
+            // NaN/Infinity 视为脏值，回默认值
+            if (!Double.isFinite(v)) return def;
+            // 夹紧到合法区间
+            return Math.max(min, Math.min(v, max));
+        } catch (Exception e) {
+            // 解析失败退化成默认值
+            return def;
+        }
+    }
+
     /** str —— null 安全取字符串。 */
-    // 定义私有静态方法 str，提供 null 安全的字符串转换
     private static String str(Object o) {
         // 如果对象为 null 返回空字符串，否则转换为字符串
         return o == null ? "" : String.valueOf(o);

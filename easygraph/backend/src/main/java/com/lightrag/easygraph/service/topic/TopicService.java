@@ -15,7 +15,7 @@ package com.lightrag.easygraph.service.topic;
  *
  * 它依赖谁？
  *   - TopicMapper / SubTopicMapper（MyBatis-Plus 生成的 mapper）
- *   - LlmClient（调 langchain4j ChatModel，让 LLM 拆子主题）
+ *   - LlmServiceClient（拆子主题也在 llm-service，Java 只传数据）
  *
  * 谁被它依赖？
  *   - 没人。Service 是"业务终点"，不会再被 Service 调。
@@ -49,8 +49,8 @@ package com.lightrag.easygraph.service.topic;
  * ============================================================================
  */
 
-// LlmClient —— 调 LLM（拆子主题 / 兜底回答）
-import com.lightrag.easygraph.client.LlmClient;
+// LlmServiceClient —— 所有 AI 能力（拆子主题 / 补子主题）统一走 llm-service
+import com.lightrag.easygraph.client.LlmServiceClient;
 // SubTopic —— 子主题实体
 import com.lightrag.easygraph.domain.SubTopic;
 // TopicFile —— 文档台账实体（启动回填孤儿文档时读它的 subTopicId）
@@ -78,6 +78,8 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.Instant;
 // Comparator —— 集合排序工具（按 updatedAt 倒序排子主题）
 import java.util.Comparator;
+// LinkedHashMap —— 子主题建议的字段顺序稳定（name / description / icon）
+import java.util.LinkedHashMap;
 // List —— java.util.List 接口
 import java.util.List;
 // Map —— 键值对映射（LLM 返回 JSON 解析用）
@@ -111,8 +113,8 @@ public class TopicService {
     // 依赖：子主题表的 mapper
     private final SubTopicMapper subTopicMapper;
     // 字段声明结束
-    // 依赖：LLM 客户端（langchain4j 包装）
-    private final LlmClient llmClient;
+    // 依赖：llm-service 客户端（拆子主题 / 补子主题，提示词在 Python 侧）
+    private final LlmServiceClient llmService;
     // 字段声明结束
     // 文档台账 mapper：仅用于"减少子主题时判断该子主题下有没有文档"（保护数据不被误删）
     // 依赖：topic_file 表 mapper（判断子主题是否有挂载文档）
@@ -131,7 +133,7 @@ public class TopicService {
      * 构造器注入。Spring 启动时，会自动：
      *   1. 找 TopicMapper 类型 → 用 MyBatis-Plus 生成的实现类 new 一个
      *   2. 找 SubTopicMapper → 同上
-     *   3. 找 LlmClient → @Component 标过的客户端类
+     *   3. 找 LlmServiceClient → @Component 标过的客户端类
      *   4. 调用本构造器把三者都传进来
      */
     // 公共构造器：Spring 按参数类型自动注入全部依赖
@@ -140,8 +142,8 @@ public class TopicService {
     // 参数 1：主题 mapper
                         SubTopicMapper subTopicMapper,
     // 参数 2：子主题 mapper
-    // 参数 3：LLM 客户端
-                        LlmClient llmClient,
+    // 参数 3：llm-service 客户端
+                        LlmServiceClient llmService,
     // 参数 3 参数行结束
     // 参数 4：topic_file mapper
                         com.lightrag.easygraph.repository.mapper.TopicFileMapper subTopicFileMapper,
@@ -161,7 +163,7 @@ public class TopicService {
         this.subTopicMapper = subTopicMapper;
         // 赋值语句结束
         // 保存 LLM 客户端引用
-        this.llmClient = llmClient;
+        this.llmService = llmService;
         // 赋值语句结束
         // 保存 topic_file mapper 引用
         this.subTopicFileMapper = subTopicFileMapper;
@@ -473,12 +475,12 @@ public class TopicService {
      *
      * 业务流程（@Transactional 包整段）：
      *   1. 在 topic 表插一行（status=draft）
-     *   2. 如果策略是 "llm_auto"，调 LlmClient.splitSubTopics() 拆 3-6 个子主题
+     *   2. 如果策略是 "llm_auto"，调 llm-service 拆 3-6 个子主题
      *   3. 在 sub_topic 表里批量插子主题
      *   4. 更新 topic.subTopicCount = N、status = "ready"
      *   5. 重新 selectById 把数据库默认值（如 created_at）带回来
      *
-     * 异常路径：LLM 抛出或解析失败 → catch 后用 fallback 4 段示例 → 整体仍 200
+     * 异常路径：AI 服务不可用 → 直接抛错，事务回滚（用户要求不静默兜底）
      *
      * @param title      主题名（用户填的）
      * @param description 主题描述
@@ -592,38 +594,32 @@ public class TopicService {
     // 公共方法：LLM 自动拆子主题
     public void autoSplitWithLlm(Topic t) {
     // 方法体开始
-        // ===== 调 LLM =====
-        // 声明 LLM 结果变量（子主题列表 + 主题徽标，一次调用产出两者）
-        LlmClient.SplitResult split;
-        // 变量声明结束
-        // try 块：LLM 调用失败走 fallback
+        // ===== 调 llm-service 拆子主题 =====
+        // 返回结构化结果：主题徽标 + 子主题列表（JSON 解析在 Python 侧完成）
+        com.lightrag.easygraph.client.llm.SuggestSubTopicsResponse r;
         try {
-        // try 体开始
-            // LLM 返回 {topicIcon, subs:[{name, description, icon}, ...]} 格式
-            // 调 LLM 拆分（传主题名 + 描述）
-            split = llmClient.splitSubTopicsFull(t.getTitle(), t.getDescription());
-        // try 体结束
+            // 创建主题时拆 4 个：与产品默认值一致
+            r = llmService.suggestSubTopics(t.getTitle(), t.getDescription(), 4,
+                    java.util.List.of(), "");
         } catch (Exception e) {
-        // catch 体开始：LLM 异常
-            // LLM 失败（网络/限流/JSON 解析）→ 写 WARN 日志，继续用本地 fallback
-            // 打警告日志
-            log.warn("[TopicService] LLM 调用异常，走 fallback: {}", e.getMessage());
-            // 日志语句结束
-            // 用本地兜底的 4 段子主题（主题徽标为空，后面按标题首字兜底）
-            split = new LlmClient.SplitResult(llmClient.fallbackSubTopics(t.getTitle()), "");
-            // 赋值语句结束
+            // 用户明确要求：AI 服务不可用要直接报错，不用本地模板兜底
+            log.error("[TopicService] 拆子主题失败: {}", e.getMessage());
+            throw new RuntimeException("AI 服务不可用，无法拆分主题子主题：" + e.getMessage(), e);
         }
-        // try-catch 语句结束
-        // 取子主题列表
-        List<Map<String, String>> llmResult = split.subs();
-        // 变量声明结束
+        // 子主题列表：过滤掉没有名字的脏条目
+        List<Map<String, String>> llmResult = new java.util.ArrayList<>();
+        for (com.lightrag.easygraph.client.llm.SuggestSubTopicsResponse.SubTopicRef s : r.sub_topics) {
+            if (s == null || s.name == null || s.name.isBlank()) continue;
+            Map<String, String> e = new LinkedHashMap<>();
+            e.put("name", s.name.trim());
+            e.put("description", s.description == null ? "" : s.description);
+            e.put("icon", s.icon == null ? "" : s.icon);
+            llmResult.add(e);
+        }
 
         // ===== 主题徽标落库 =====
-        // 首页主题卡右上角的字：LLM 按主题名挑的最有代表性的字（如"高中物理"→"物"）。
-        // normalizeIcon 归一：LLM 没给/脏值时兜底成主题名首字，保证卡片永远有字。
-        // 存进 topic.icon，list 接口原样返回，前端直接渲染。
-        t.setIcon(LlmClient.normalizeIcon(split.topicIcon(), t.getTitle()));
-        // 赋值语句结束
+        // 首页主题卡右上角的字：LLM 按主题名挑的最有代表性的字
+        t.setIcon(com.lightrag.easygraph.util.IconUtils.normalizeIcon(r.topic_icon, t.getTitle()));
 
         // ===== 把每条子主题写表 =====
         // 注意这里把 list 当作"对每个"处理（for-each）
@@ -652,7 +648,7 @@ public class TopicService {
             // 徽标：优先用 LLM 按子主题内容给的字，缺失/脏值时由 normalizeIcon 落到名字首字。
             // 这一步就是用户要的"在主题创建环节搞好"——LLM 定字 → 落库 → 各页面直接读。
             // 归一化徽标（LLM 给的优先，缺失落到名字首字）
-            String icon = LlmClient.normalizeIcon(seg.get("icon"), nm);
+            String icon = com.lightrag.easygraph.util.IconUtils.normalizeIcon(seg.get("icon"), nm);
             // 变量声明结束
 
             // LLM 很可能顺手拆出一个「其他」「杂项」「未分类」。
@@ -942,7 +938,7 @@ public class TopicService {
         st.setDescription(trim(description));
         // 赋值语句结束
         // 归一化徽标（icon 为空落到名字首字）
-        st.setIcon(LlmClient.normalizeIcon(icon, st.getName()));
+        st.setIcon(com.lightrag.easygraph.util.IconUtils.normalizeIcon(icon, st.getName()));
         // 赋值语句结束
         // 设置计算好的 orderIdx
         st.setOrderIdx(nextIdx);
@@ -1172,158 +1168,36 @@ public class TopicService {
     /**
      * 让 LLM 在"已有子主题之外"再补 need 条不重复的子主题。
      *
-     * 为什么要把已有名字塞进 prompt？
-     *   否则 LLM 会重复生成"背景与起源"这类通用段，导致子图语义重叠。
-     *
-     * LLM 失败 → 退回本地占位名（"子主题N"），保证接口永远可用。
+     * 已有名字会一起传给 llm-service，避免模型重复生成"背景与起源"这类通用段。
+     * AI 不可用直接抛错（用户要求不静默兜底）。
      */
     // 私有方法：让 LLM 补充不重复的子主题建议
     private List<Map<String, String>> suggestMoreSubTopics(Topic t, List<SubTopic> existing, int need) {
-    // 方法体开始
-        // StringBuilder 收集已有子主题名
-        StringBuilder existNames = new StringBuilder();
-        // 变量声明结束
-        // 逐条拼 "- 名字\n"
+        // 已有子主题名：作为"不要重复"的约束传给 Python 侧
+        List<String> exist = new java.util.ArrayList<>();
         for (SubTopic s : existing) {
-        // 循环体开始
-            // 追加一行名字
-            existNames.append("- ").append(s.getName()).append('\n');
-            // 追加语句结束
-        // 循环体结束
+            if (s.getName() != null && !s.getName().isBlank()) exist.add(s.getName());
         }
-        // for 循环声明结束
-        // 构造提示词：主题信息 + 已有名单 + 输出格式要求
-        String prompt = "你是知识图谱专题设计助手。\n" +
-        // prompt 变量声明换行续写
-                "主题名：" + t.getTitle() + "\n" +
-                // 拼主题名
-                "主题描述：" + trim(t.getDescription()) + "\n" +
-                // 拼主题描述
-                "已有的子主题（不要重复）：\n" + (existNames.length() == 0 ? "（暂无）\n" : existNames.toString()) +
-                // 拼已有名单（空时给占位）
-                "\n请再补充 " + need + " 个**新的**子主题，要求：\n" +
-                // 拼任务说明
-                "1) 名称 4-12 个汉字，描述 30-80 字；\n" +
-                // 要求 1
-                "2) 与已有子主题覆盖范围不重叠；\n" +
-                // 要求 2
-                "3) icon 填 1 个汉字，取子主题里最有代表性、最核心的那个字，不要用序数；\n" +
-                // 要求 3
-                "4) 只输出 JSON 数组：[{\"name\":\"...\",\"description\":\"...\",\"icon\":\"...\"}]，不要任何前缀或代码块。";
-                // 要求 4（输出格式）
-        // prompt 构造语句结束
-
-        // 结果列表先建空（LLM 失败时靠兜底补齐）
+        // 推荐 + JSON 解析 + 字段校验都在 llm-service 完成
+        com.lightrag.easygraph.client.llm.SuggestSubTopicsResponse r =
+                llmService.suggestSubTopics(t.getTitle(), t.getDescription(), need, exist, "");
+        // 结果列表：每个元素是一条 {name, description, icon}
         List<Map<String, String>> out = new java.util.ArrayList<>();
-        // 变量声明结束
-        // try 块：LLM 调用与解析异常兜底
-        try {
-        // try 体开始
-            // 调 LLM 快问快答拿原始文本
-            String raw = llmClient.quickChat(prompt);
-            // 变量声明结束
-            // 按 {...} 块切，再在块内逐字段取：比一条大正则稳
-            //（LLM 常在字段间换行/加空格，字段顺序也不保证是 name→description）
-            // 编译正则：匹配最内层 {...} 块
-            java.util.regex.Matcher blk = java.util.regex.Pattern
-            // 变量声明换行续写
-                    .compile("\\{[^{}]*\\}")
-                    // 正则模式
-                    .matcher(raw == null ? "" : raw);
-                    // 对原始文本建 Matcher（null 防御）
-            // 变量声明结束
-            // 逐块提取，直到够数或没有块
-            while (blk.find() && out.size() < need) {
-            // 循环体开始
-                // 取当前 JSON 块文本
-                String obj = blk.group();
-                // 变量声明结束
-                // 提取 name 字段
-                String nm = fieldOf(obj, "name");
-                // 变量声明结束
-                // 没名字的条目没有意义，跳过
-                if (nm.isEmpty()) continue;
-                // 跳过语句结束
-                // 新建有序 Map 承载本条建议
-                Map<String, String> e = new java.util.LinkedHashMap<>();
-                // 变量声明结束
-                // 写入名字
-                e.put("name", nm);
-                // 赋值语句结束
-                // 写入描述
-                e.put("description", fieldOf(obj, "description"));
-                // 赋值语句结束
-                // 写入归一化徽标
-                e.put("icon", LlmClient.normalizeIcon(fieldOf(obj, "icon"), nm));
-                // 赋值语句结束
-                // 加入结果列表
-                out.add(e);
-                // 添加语句结束
-            // 循环体结束
-            }
-            // while 循环声明结束
-        // try 体结束
-        } catch (Exception e) {
-        // catch 体开始：LLM 异常
-            // 打警告日志，靠下方占位名兜底
-            log.warn("[TopicService] 补充子主题时 LLM 失败，走占位名: {}", e.getMessage());
-        // catch 体结束
-        }
-        // try-catch 语句结束
-        // 兜底：LLM 没返回够就补占位名
-        // 占位名编号基数 = 已有子主题数
-        int base = existing.size();
-        // 变量声明结束
-        // 不够就一直补占位
-        while (out.size() < need) {
-        // 循环体开始
-            // 新建有序 Map
-            Map<String, String> e = new java.util.LinkedHashMap<>();
-            // 变量声明结束
-            // 生成占位名"子主题N"
-            String nm = "子主题" + (base + out.size() + 1);
-            // 变量声明结束
-            // 写入占位名
+        for (com.lightrag.easygraph.client.llm.SuggestSubTopicsResponse.SubTopicRef s : r.sub_topics) {
+            // 名字为空的条目直接丢弃
+            if (s == null || s.name == null || s.name.isBlank()) continue;
+            String nm = s.name.trim();
+            Map<String, String> e = new LinkedHashMap<>();
             e.put("name", nm);
-            // 赋值语句结束
-            // 写入占位描述
-            e.put("description", "待补充描述");
-            // 赋值语句结束
-            // 写入占位徽标（落到名字首字）
-            e.put("icon", LlmClient.normalizeIcon("", nm));
-            // 赋值语句结束
-            // 加入结果列表
+            e.put("description", s.description == null ? "" : s.description);
+            // 徽标归一：缺失时落到名字首字
+            e.put("icon", com.lightrag.easygraph.util.IconUtils.normalizeIcon(s.icon, nm));
             out.add(e);
-            // 添加语句结束
-        // 循环体结束
+            // 够数就停，防止模型超发
+            if (out.size() >= need) break;
         }
-        // while 循环声明结束
-        // 返回补齐后的建议列表
         return out;
-    // 返回语句结束
     }
-    // 方法体结束
-
-    /**
-     * 从一段 JSON 对象文本里取某个字符串字段的值。
-     * 没找到 / 值为空都返 ""，由调用方决定兜底。
-     */
-    // 静态工具方法：从 JSON 对象文本提取字符串字段
-    private static String fieldOf(String jsonObj, String field) {
-    // 方法体开始
-        // 编译正则："字段名": "值"（容忍冒号两侧空白）
-        java.util.regex.Matcher m = java.util.regex.Pattern
-        // 变量声明换行续写
-                .compile("\"" + field + "\"\\s*:\\s*\"([^\"]*)\"")
-                // 拼字段名进正则
-                .matcher(jsonObj);
-                // 对 JSON 文本建 Matcher
-        // 变量声明结束
-        // 命中返回第一个捕获组（去空白），否则空串
-        return m.find() ? m.group(1).trim() : "";
-    // 返回语句结束
-    }
-    // 方法体结束
 
     /**
      * 软删除：把 status 改为 'deleted'，deleted_at 写当前时间。

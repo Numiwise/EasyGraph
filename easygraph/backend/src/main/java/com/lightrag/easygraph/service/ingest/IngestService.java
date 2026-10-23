@@ -32,8 +32,6 @@ import com.lightrag.easygraph.storage.FileStorageService;
 import com.lightrag.easygraph.client.LightRagClient;
 // Neo4jClient —— Neo4j Bolt 客户端（写 sub_topic_id 属性 / 读图）
 import com.lightrag.easygraph.client.Neo4jClient;
-// LlmClient —— 留给将来扩展（动态 prompt）
-import com.lightrag.easygraph.client.LlmClient;
 // TopicFile —— 文件实体
 import com.lightrag.easygraph.domain.TopicFile;
 // TopicFileMapper —— DAO
@@ -89,9 +87,6 @@ public class IngestService {
     // 依赖：进度上报器（前端轮询读取）
     private final IngestTracker tracker;
     // 字段声明结束
-    // 依赖：LLM 客户端；当前未用，预留做"动态 prompt"
-    private final LlmClient llmClient;
-    // 字段声明结束
     // 依赖：Redis 图缓存服务；抽取完成 → invalidate 缓存
     private final GraphCacheService graphCache;
     // 字段声明结束
@@ -129,8 +124,6 @@ public class IngestService {
     // 参数 3：topic_file DAO
                          IngestTracker tracker,
     // 参数 4：进度上报器
-                         LlmClient llmClient,
-    // 参数 5：LLM 客户端（预留）
                          GraphCacheService graphCache,
     // 参数 6：Redis 缓存服务
                          Neo4jClient neo4jClient,
@@ -152,8 +145,6 @@ public class IngestService {
         this.topicFileMapper = topicFileMapper;
         // 保存 IngestTracker 引用
         this.tracker = tracker;
-        // 保存 LlmClient 引用
-        this.llmClient = llmClient;
         // 保存 GraphCacheService 引用
         this.graphCache = graphCache;
         // 保存 Neo4jClient 引用

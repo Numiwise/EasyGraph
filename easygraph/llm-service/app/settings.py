@@ -1,6 +1,6 @@
 # 模块定位：全服务的配置契约，任何"可调数字"都只能从这里进出。
 """LLM Service 的配置中心：全服务唯一的配置事实来源。"""
-# 职责：把 LLM / Embedding / Rerank / LightRAG / PG / Neo4j 等所有可调参数集中成
+# 职责：把 LLM / Embedding / Rerank / LightRAG 地址等可调参数集中成
 # 一份强类型配置，业务代码只引用字段名，不散落 os.getenv，改配置不用翻代码。
 # 框架原理：基于 pydantic-settings —— 进程启动时从环境变量（.env 兜底）读取，
 # 按字段声明类型自动强转（service_port="8000" → int）；类型或取值不合法直接失败。
@@ -233,32 +233,6 @@ class Settings(BaseSettings):
     lightrag_working_dir: str = "/var/lightrag/rag_storage"
     # LightRAG 输入目录：上传文件落到这里，再由 lightrag-server 扫描入库
     lightrag_input_dir: str = "/var/lightrag/inputs"
-    # 提示词目录：与 Java 壳共享同一个 volume（easygraph_prompts），
-    # Java 侧写好的主题 yml 本服务直接读，主题级抽取 prompt 就从这里加载
-    lightrag_prompt_dir: str = "/var/lightrag/prompts"
-    # workspace 名：所有主题共用同一张图
-    lightrag_workspace: str = Field(
-        # all_topics：★ 全部主题写进同一个 workspace，主题隔离靠实体上的 label 切片
-        default="all_topics",
-        # 说明文案：改了等于换一张图，会与 Java 侧写入的数据对不上、查不到内容
-        description="★ 所有主题共用一个 workspace（大图），主题由壳打label 切片",
-    # workspace 写错 → 检索命中空图，问答答非所问
-    )
-    # 单次检索的上下文 token 预算：只决定 LightRAG 返回多少 chunk（召回广度），
-    # 不影响最终 prompt 大小；预算给小了候选池会被截断，rerank 就没得挑
-    retrieval_max_total_tokens: int = Field(
-        # 80k：先给足召回广度，最终进 prompt 的条数由 rerank_top_k 再卡
-        default=80000,
-        # 兼容根 .env 的 RETRIEVAL_MAX_TOTAL_TOKENS
-        validation_alias=AliasChoices("RETRIEVAL_MAX_TOTAL_TOKENS"),
-        # 说明文案
-        description="LightRAG 检索请求的上下文 token 预算（只影响召回广度）",
-    # 预算太小 → 候选池被截断，rerank 无米下锅
-    )
-
-    # ===== 向量库（LightRAG 用，本服务只在健康检查里探活）=====
-    # Qdrant 地址：本服务不直接读写向量，仅用于排障与探活
-    qdrant_url: str = "http://qdrant:6333"
 
     # ===== 可观测性：日志推送目标（Java 后端）=====
     llm_service_java_backend_url: str = Field(
@@ -269,36 +243,6 @@ class Settings(BaseSettings):
         description="Java 后端地址前缀。日志 POST 到 {前缀}/admin/log，必须带 /api",
     # 前缀错 → 日志 404，链路追踪在 Java 侧断掉
     )
-
-    # ===== PostgreSQL（LightRAG 的 KV / DocStatus；本服务仅探活）=====
-    # 以下 PG 参数本服务不直连数据库，仅供排障脚本 / 未来扩展使用
-    pg_host: str = "postgres"
-    # PG 端口：容器网络内默认端口
-    pg_port: int = 5432
-    # PG 用户名：与 lightrag 容器初始化时创建的一致
-    pg_user: str = "lightrag"
-    # PG 密码：与 lightrag 容器初始化参数一致，改了要两侧同步
-    pg_password: str = "LightRAG2026pg"
-    # 库名：LightRAG 的 KV / 文档状态表都在这个库
-    pg_database: str = "lightrag"
-
-    # ===== Redis（缓存）=====
-    # 预留：LightRAG 内部用 Redis 做缓存，本服务暂不直接访问
-    redis_uri: str = "redis://redis:6379"
-
-    # ===== Neo4j（直接读 entities 标签做主题过滤）=====
-    # 预留：未来 topic_filter 节点可直连 Neo4j 精确过滤实体
-    neo4j_uri: str = "bolt://neo4j:7687"
-    # Neo4j 用户名：与容器初始化参数一致
-    neo4j_user: str = "neo4j"
-    # Neo4j 密码：与容器初始化参数一致，改了要同步改 lightrag 侧
-    neo4j_password: str = "LightRAG2026neo4j"
-
-    # ===== Langgraph 行为 =====
-    # 证据子图开关：关闭后 chat 工作流跳过 build_evidence 输出，省 token 和带宽
-    enable_evidence_subgraph: bool = True
-    # 单次问答最多带几个主题：每个主题一段 answer_prompt，不设上限会让 prompt 无限膨胀
-    max_topic_ids_per_chat: int = 5
 
 
 # 单例工厂：lru_cache(maxsize=1) 保证全进程只构造一次 Settings

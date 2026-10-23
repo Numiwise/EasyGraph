@@ -4,8 +4,8 @@
 # 职责：封装 OpenAI 兼容 API 的客户端构造（base_url/api_key/model/temperature
 # 等全部来自 settings），对外暴露 get_chat_model() 单例入口。
 #
-# 被谁调用：graphs/chat.py（stream_chat_node 流式生成）、
-# graphs/prompt_simple.py（润色/子主题推荐/YML 渲染）。
+# 被谁调用：graphs/answer.py（流式生成）、graphs/prompt_simple.py（所有轻量 AI 能力）、
+# routers/chat.py（纯 LLM 对话）。
 #
 # 原理（进程级单例）：lru_cache(maxsize=1) 保证全进程只有一个 ChatOpenAI 实例
 # ——底层 httpx 连接池只建一次，避免每请求握手 TLS 的开销；同时配置改了必须

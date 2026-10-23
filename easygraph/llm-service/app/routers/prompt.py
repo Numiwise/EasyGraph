@@ -1,101 +1,160 @@
-# 模块定位：提示词工具的传输层，一次请求一次 LLM 调用，不涉及图编排。
-"""/llm/prompt —— 简单的 prompt 操作（润色、YML 预览、子主题推荐）。"""
-# 模块职责：提示词业务的 HTTP 入口，三个端点分别对应"主题编辑器"的三个辅助功能：
-#   - POST /llm/prompt/polish            润色主题描述（LLM 改写用户输入的粗糙描述）
-#   - POST /llm/prompt/preview           渲染抽取 prompt YML 预览（用户保存前看效果）
-#   - POST /llm/prompt/suggest-subtopics 推荐子主题（根据主题名/描述 brainstorm）
-# 被谁调用：Java 后端壳（/llm 前缀由 main.py include_router 挂载）。
-# 业务归属：提示词流程。三个端点都是"一问一答"式轻量 LLM 调用，不走路图编排，
-# 直接调 prompt_simple 的业务函数。
-# 出错后果：函数抛异常走 main.py 的 unhandled_exception_handler 兜底 500，
-# 异常信息经 JSONResponse 返回给壳层。
-# 延迟注解求值
+# 模块定位：提示词能力的 HTTP 入口，一次请求一次 LLM 调用（或一次纯文本渲染）。
+"""提示词端点：描述生成、子主题推荐、实体类型建议、文档归类、摘要、抽取模板渲染。
+
+所有提示词文案都在 app/prompts/ 的文件里，本文件不出现任何提示词正文。
+Java 壳只负责传业务数据（标题、描述、候选列表、主题素材），不参与拼提示词。
+"""
 from __future__ import annotations
 
-# 保留（logger 实际走 structlog）
 import logging
+from typing import Any
 
-# 结构化日志
-import structlog
-# 路由容器
 from fastapi import APIRouter
+from pydantic import BaseModel, Field
 
-# 提示词业务的三个实现函数（各自内部调 get_chat_model 单例 LLM）
 from app.graphs.prompt_simple import (
-    # 润色：把口语化描述改写成专业主题描述
-    polish_description,
-    # 渲染：生成抽取 prompt 的 YML 文本 + 摘要
-    render_extraction_yml,
-    # 推荐：基于主题名/描述 brainstorm 子主题
+    classify_document,
+    extraction_skeleton,
+    generate_subtopic_description,
+    generate_topic_description,
+    render_extraction,
+    suggest_entity_types,
     suggest_sub_topics,
-    # 上面三个函数就是本文件三个端点的全部业务实现
-)
-# Pydantic 请求/响应模型：FastAPI 入口自动校验，response_model 声明出口结构
-from app.schemas import (
-    # 润色入参：标题 + 用户描述
-    PolishRequest,
-    # 润色出参：改写后的描述
-    PolishResponse,
-    # 预览入参：标题 + 描述 + 子主题名
-    PromptPreviewRequest,
-    # 预览出参：YML 全文 + profile 摘要
-    PromptPreviewResponse,
-    # 推荐入参：标题 + 描述 + 期望条数
-    SuggestSubTopicsRequest,
-    # 推荐出参：子主题列表 + 主题徽标
-    SuggestSubTopicsResponse,
-    # 以上六个模型覆盖三个端点的入参与出参，OpenAPI 文档由它们自动生成
+    summarize_conversation,
 )
 
-# structlog bound logger
-log = structlog.get_logger()
+log = logging.getLogger(__name__)
+
 # main.py 以 prefix="/llm/prompt" 挂载
 router = APIRouter()
 
 
-# 路由：主题编辑器里用户点"润色描述"时由 Java 壳调用，只做一次轻量 LLM 改写
-@router.post("/polish", response_model=PolishResponse)
-# 端点处理函数：润色提示词，把用户草稿改写成结构化抽取提示词
-async def polish(req: PolishRequest) -> PolishResponse:
-    """润色主题描述：LLM 把用户的粗糙描述改写成结构化、专业的描述文本。"""
-    # 业务归属：提示词流程 - 描述润色。
-    # 原理：async def 端点 + await 异步 LLM 调用（polish_description 内部用
-    # ChatOpenAI.ainvoke），不阻塞事件循环；response_model 会再校验一次出口结构。
-    # 请求契约：{title, user_desc?}；响应 {description}。
-    # 出错后果：LLM 调用失败会抛异常 → 兜底 500，壳层提示用户重试。
-    # 调业务函数执行润色；user_desc 缺省为空串时函数内部走"仅凭标题润色"分支
-    desc = await polish_description(req.title, req.user_desc or "")
-    # 包成响应模型返回；response_model 声明已保证字段结构
-    return PolishResponse(description=desc)
+# ===== 请求模型 =====
+
+class TopicDescriptionRequest(BaseModel):
+    """主题描述生成请求。"""
+    title: str
+    hint: str = ""
 
 
-# 路由：主题编辑器"保存前预览"按钮，壳把当前表单发来换一份 YML 给前端展示
-@router.post("/preview", response_model=PromptPreviewResponse)
-# 端点处理函数：预览渲染后的提示词，便于前端核对变量替换结果
-async def preview(req: PromptPreviewRequest) -> PromptPreviewResponse:
-    """渲染抽取 prompt YML 预览：用户在主题编辑器保存前查看将生成的抽取 prompt。"""
-    # 业务归属：提示词流程 - YML 预览。
-    # 原理：纯字符串模板渲染 + 一次 LLM 调用生成 profile 摘要；await 异步执行。
-    # 请求契约：{title, description?, sub_topic_names?}；响应 {yml_text, profile_summary}。
-    # 出错后果：LLM 失败抛异常 → 兜底 500；YML 渲染本身是确定性的、不依赖 LLM，
-    # 因此同一份入参多次预览的 yml_text 应当一致。
-    # 一次调用同时产出 YML 全文与 profile 摘要；缺省字段归一空值避免 None 参与 str 拼接
-    yml_text, summary = await render_extraction_yml(req.title, req.description or "", req.sub_topic_names or [])
-    # 返回双字段响应：yml_text 给编辑器展示，profile_summary 给前端卡片
-    return PromptPreviewResponse(yml_text=yml_text, profile_summary=summary)
+class SubTopicDescriptionRequest(BaseModel):
+    """子主题描述生成请求。"""
+    topic_title: str
+    subtopic_name: str
+    hint: str = ""
 
 
-# 路由：主题创建向导里"帮我推荐子主题"一步，壳传入标题与描述换候选列表
-@router.post("/suggest-subtopics", response_model=SuggestSubTopicsResponse)
-# 端点处理函数：按文档内容推荐子主题，供上传表单「帮我选」使用
-async def suggest(req: SuggestSubTopicsRequest) -> SuggestSubTopicsResponse:
-    """推荐子主题：根据主题名与描述，LLM brainstorm count 个候选子主题。"""
-    # 业务归属：提示词流程 - 子主题推荐（主题创建向导的一步）。
-    # 原理：count 经 Pydantic 校验（ge=3, le=6），函数内部把数量写进 prompt 约束
-    # LLM 输出条数，解析失败由 prompt_simple 的 extract_json + 兜底逻辑处理。
-    # 请求契约：{title, description?, count}；响应 {sub_topics, topic_icon}。
-    # 出错后果：LLM 失败/输出不可解析时函数返回兜底列表或抛异常 → 500。
-    # 调推荐函数：count 已被 Pydantic 限定在 3~6，直接透传；返回 (主题徽标, 子主题列表)
-    topic_icon, subs = await suggest_sub_topics(req.title, req.description or "", req.count)
-    # SubTopicRef 列表 + 主题徽标包装为响应；前端展示为可勾选的候选子主题
-    return SuggestSubTopicsResponse(sub_topics=subs, topic_icon=topic_icon)
+class SuggestSubTopicsRequest(BaseModel):
+    """子主题推荐请求（也用于"补充子主题"）。"""
+    title: str
+    description: str = ""
+    # 由 Java 侧钳制在 3-6
+    count: int = 4
+    # 已有子主题名：非空时只要求模型产出新增且不重叠的部分
+    existing: list[str] = Field(default_factory=list)
+    hint: str = ""
+
+
+class EntityTypesRequest(BaseModel):
+    """实体类型建议请求。"""
+    title: str
+    description: str = ""
+
+
+class ClassifyDocumentRequest(BaseModel):
+    """文档归类请求。"""
+    filename: str
+    content: str = ""
+    # 候选子主题：[{id, name, description}]
+    options: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SummarizeRequest(BaseModel):
+    """会话摘要请求。"""
+    # 本次要压缩的增量消息（"- role: content" 逐行）
+    history: str
+    # 上一版摘要（可空）：Python 侧模板负责"合并旧摘要"的措辞
+    previous_summary: str = ""
+
+
+class ExtractionRenderRequest(BaseModel):
+    """抽取提示词渲染请求。"""
+    # 用户自定义模板（含 {{占位符}}）；为空用官方骨架
+    template: str = ""
+    title: str
+    description: str = ""
+    sub_topics: list[str] = Field(default_factory=list)
+    # 实体类型清单正文；为空用内置默认清单
+    entity_types: str = ""
+    relation_types: str = ""
+    extraction_style: str = ""
+    language: str = "中文"
+
+
+# ===== 端点 =====
+
+@router.post("/description")
+async def topic_description(req: TopicDescriptionRequest) -> dict[str, str]:
+    """按标题生成主题描述。"""
+    # 提示词正文在 prompts/topic_description.txt，这里只传标题与可选提示
+    desc = await generate_topic_description(req.title, req.hint)
+    # 统一包成对象：Java 侧用 Map 取 description 字段
+    return {"description": desc}
+
+
+@router.post("/subtopic-description")
+async def subtopic_description(req: SubTopicDescriptionRequest) -> dict[str, str]:
+    """按主题 + 子主题名生成子主题描述。"""
+    # 父主题名给模型提供语境，子主题名是本次要写的对象
+    desc = await generate_subtopic_description(req.topic_title, req.subtopic_name, req.hint)
+    # 与主题描述保持同一响应结构，Java 侧可复用解析逻辑
+    return {"description": desc}
+
+
+@router.post("/suggest-subtopics")
+async def suggest(req: SuggestSubTopicsRequest) -> dict[str, Any]:
+    """推荐子主题（传 existing 时即"补充子主题"）。"""
+    # 一次调用同时产出主题徽标与子主题列表；已有名单用于"不要重复"
+    topic_icon, subs = await suggest_sub_topics(
+        req.title, req.description, req.count, req.existing, req.hint)
+    # sub_topics 为空表示模型输出不可解析，Java 侧会提示"AI 未给出建议"
+    return {"sub_topics": subs, "topic_icon": topic_icon}
+
+
+@router.post("/entity-types")
+async def entity_types(req: EntityTypesRequest) -> dict[str, str]:
+    """建议该主题的实体类型清单（纯文本）。"""
+    # 返回纯文本清单（每行 "- 类型名：解释"），不做结构化解析
+    return {"guidance": await suggest_entity_types(req.title, req.description)}
+
+
+@router.post("/classify-document")
+async def classify(req: ClassifyDocumentRequest) -> dict[str, str]:
+    """在候选子主题里挑一个最匹配文档的 id。"""
+    # Python 侧已校验 id 必须属于候选列表，模型编造的 id 会返回空串
+    return {"id": await classify_document(req.filename, req.content, req.options)}
+
+
+@router.post("/summarize")
+async def summarize(req: SummarizeRequest) -> dict[str, str]:
+    """把"已有摘要 + 新对话增量"压成新摘要。"""
+    # 合并旧摘要的措辞、300 字限制都在 prompts/summarize_conversation.txt 里
+    return {"summary": await summarize_conversation(req.history, req.previous_summary)}
+
+
+@router.post("/extraction/skeleton")
+def extraction_template() -> dict[str, str]:
+    """返回抽取提示词骨架（保留占位符，供 Java 存库/展示）。"""
+    # 纯文件读取：不需要调 LLM，所以用同步函数即可
+    return {"template": extraction_skeleton()}
+
+
+@router.post("/extraction/render")
+def render_extraction_prompt(req: ExtractionRenderRequest) -> dict[str, str]:
+    """把主题素材填进抽取模板，返回 LightRAG 可直接读取的 YAML。"""
+    # 填充 + 默认值兜底 + examples 补全都在 prompt_simple.render_extraction 内完成
+    yml = render_extraction(
+        req.template, req.title, req.description, req.sub_topics,
+        req.entity_types, req.relation_types, req.extraction_style, req.language)
+    # Java 拿到后只负责写库与写共享卷，不再改内容
+    return {"yml": yml}

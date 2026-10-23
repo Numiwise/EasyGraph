@@ -51,8 +51,8 @@ package com.lightrag.easygraph.controller;
  * ============================================================================
  */
 
-// 导入 LlmClient 客户端类，用于 LLM 探活
-import com.lightrag.easygraph.client.LlmClient;
+// 导入 LlmServiceClient 客户端类，用于 LLM 探活
+import com.lightrag.easygraph.client.LlmServiceClient;
 // 导入 Neo4jClient 客户端类，用于 Neo4j 探活
 import com.lightrag.easygraph.client.Neo4jClient;
 // 导入 MySqlKvClient 客户端类，用于 MySQL 探活
@@ -104,8 +104,8 @@ public class HealthController {
     private final RedisCacheClient redis;
     // 声明 MySqlKvClient 依赖，使用 final 保证不可变
     private final MySqlKvClient mysql;
-    // 声明 LlmClient 依赖，使用 final 保证不可变
-    private final LlmClient llm;
+    // 声明 LlmServiceClient 依赖，使用 final 保证不可变
+    private final LlmServiceClient llm;
     // 声明 RabbitPipelineClient 依赖，使用 final 保证不可变
     private final RabbitPipelineClient rabbit;
 
@@ -114,7 +114,7 @@ public class HealthController {
                             // 构造器参数续行：Qdrant 与 Redis 客户端
                             QdrantVectorClient qdrant, RedisCacheClient redis,
                             // 构造器参数续行：MySQL 与 LLM 客户端
-                            MySqlKvClient mysql, LlmClient llm,
+                            MySqlKvClient mysql, LlmServiceClient llm,
                             // 构造器参数续行：RabbitMQ 客户端
                             RabbitPipelineClient rabbit) {
         // 将注入的 neo4j 赋值给类字段

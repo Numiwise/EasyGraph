@@ -78,9 +78,8 @@ import java.util.Map;
 /**
  * 单例 LightRAG HTTP 客户端。
  *
- * 只暴露两个能力：
- *   queryData(...)  —— 同步检索（拿实体 / 关系 / chunks / references）
- *   queryStream(...)—— 流式问答（NDJSON 增量答案）
+ * 只暴露一个能力：
+ *   queryContext(...) —— 纯召回（实体 / 关系 / chunks / references，不生成答案）
  */
 @Component
 // 单例 LightRAG 客户端：全壳只连一个 LightRAG 实例，所有图谱问答都转发给它，路由不再按 workspace 切容器
@@ -130,113 +129,6 @@ public class SingleLightragClient {
     // 方法结束：只是读取 final 字段，不做任何网络调用
     }
 
-    /**
-     * queryData —— 同步检索（不生成答案，只拿结构化上下文）。
-     *
-     * 用于：
-     *   - 克隆剪裁视图的数据源（实体 + 关系 + 文件归属）
-     *   - "只检索不生成"（bypass）模式
-     *
-     * @param workspace  LightRAG workspace（单例下固定 g00_master_all；保留参数便于多 workspace 扩展）
-     * @param query      用户问题
-     * @param mode       LightRAG 模式（local/global/hybrid/naive/mix）
-     * @return LightRAG /query/data 的完整响应 Map
-     */
-    @SuppressWarnings("unchecked")
-    // 三参入口：不带历史消息，等价于"本轮是首轮提问"，不需要指代消解
-    public Mono<Map<String, Object>> queryData(String workspace, String query, String mode) {
-        // 直接转给带历史的重载，history 传 null 就表示不拼 conversation_history
-        return queryData(workspace, query, mode, null);
-    // 方法结束：三参入口只是四参入口的语法糖，逻辑全部集中在下面
-    }
-
-    /**
-     * queryData —— 同步检索 + 历史注入（支持多轮记忆）。
-     *
-     * @param workspace           LightRAG workspace
-     * @param query               用户问题
-     * @param mode                LightRAG 模式；"exact" = 壳的精确匹配（零 LLM 检索）
-     * @param conversationHistory 历史消息列表（每条 {role, content}）；
-     *                            null/空 → 不传 history（首轮）
-     */
-    @SuppressWarnings("unchecked")
-    // 四参入口：带多轮历史，供会话式提问使用；请求体契约是 query + mode + conversation_history
-    public Mono<Map<String, Object>> queryData(String workspace, String query, String mode,
-                                                // 多轮历史（每条 role/content）；null 或空表示首轮，不往请求体里拼
-                                                List<Map<String, String>> conversationHistory) {
-        // 请求体容器：LinkedHashMap 保持字段插入顺序，抓包/日志里看到的 JSON 字段顺序才稳定
-        Map<String, Object> body = new LinkedHashMap<>();
-        // 用户原话原样透传，不在 Java 侧改写：抽关键词与改写查询是 LightRAG 的职责
-        body.put("query", query);
-        // ===== exact = 零 LLM 检索（行业实践：精确匹配不该烧 LLM token）=====
-        // 做法：
-        //   1) 检索模式用 "local"（实体中心检索，最适合短句命中）
-        //   2) 显式传 hl_keywords / ll_keywords —— LightRAG 契约规定：
-        //      传了这俩字段就不再调 LLM 生成关键词（RateLimitError 也能工作）
-        //   3) only_need_context=true —— 只要上下文，不调 LLM 生成答案
-        // 壳自定义的 exact 模式（LightRAG 本身没有这个枚举），命中后下面三条一起改请求体
-        boolean exact = "exact".equalsIgnoreCase(mode);
-        // exact 分支：把"查原文"和"生成答案"彻底拆开，只留检索这一步
-        if (exact) {
-            // 用 local（实体中心检索）保证 query 全词命中；global 会走社区摘要，短句反而容易漏
-            body.put("mode", "local");
-            // 显式给高层关键词 → LightRAG 跳过 LLM 抽关键词（省 token、免限流），这是 exact 能"零 LLM"的关键
-            body.put("hl_keywords", List.of(query));
-            // 低层关键词同样给全文，两层检索都用用户原话，命中率最高
-            body.put("ll_keywords", List.of(query));
-            // 只要上下文不要生成答案 → 完全不调 LLM，疑问句也能当关键词查
-            body.put("only_need_context", true);
-        // 非 exact：恢复成正常图谱检索 + 生成，mode 按 LightRAG 枚举归一化后再写入
-        } else {
-            // 常规模式：把 "rag"/非法值归一化成 LightRAG 认的枚举，否则它会直接返 422
-            body.put("mode", normalizeMode(mode));
-        // if/else 结束：exact 与普通模式二选一，请求体的 mode 至此已确定
-        }
-        // 只有真带了历史才拼这一项：首轮请求体更小，也不会让 LightRAG 拿空历史做无意义的指代消解
-        if (conversationHistory != null && !conversationHistory.isEmpty()) {
-            // 转换后的历史列表（LightRAG 期望的字段名是 role / content）
-            List<Map<String, Object>> hist = new ArrayList<>();
-            // 逐条把前端消息改写成 LightRAG 的消息结构
-            for (Map<String, String> m : conversationHistory) {
-                // 一条历史消息：只有 role 和 content 两个字段
-                Map<String, Object> e = new LinkedHashMap<>();
-                // 角色缺省按 user 处理：前端字段是 text，且历史里偶尔缺 role，缺了 LightRAG 会解析失败
-                e.put("role", m.getOrDefault("role", "user"));
-                // 消息正文：前端叫 text，LightRAG 要 content；空串兜底防 NPE
-                e.put("content", m.getOrDefault("text", ""));
-                // 收进历史列表，保持前端传进来的先后顺序
-                hist.add(e);
-            // for 结束：所有历史消息都已完成字段改写
-            }
-            // 多轮记忆：LightRAG 用它把"它/这个"这类指代还原成上一轮的主体
-            body.put("conversation_history", hist);
-        // if 结束：无历史时请求体不出现该字段，LightRAG 按首轮提问处理
-        }
-
-        // 组装并订阅同步检索请求：WebClient 是响应式的，这里返回 Mono，真正发请求发生在调用方订阅时
-        return webClient.post()
-                // 检索端点：只回结构化上下文（实体/关系/chunks/references），不生成自然语言答案
-                .uri("/query/data")
-                // workspace 走自定义头，LightRAG 按它选命名空间；传错会查到一个空图，表现为"什么也没检索到"
-                .header("LIGHTRAG-WORKSPACE", workspace)
-                // 请求体是 JSON：缺这个头 LightRAG 侧会按表单解析直接报错
-                .contentType(MediaType.APPLICATION_JSON)
-                // 请求体交给 Jackson 自动序列化，body 里已含 query/mode/历史/关键词
-                .bodyValue(body)
-                // 真正发请求：4xx/5xx 会在这里抛 WebClientResponseException，交给下面 classifyError 翻译
-                .retrieve()
-                // 响应是 JSON 对象，先用 Map 接住，具体字段由调用方按需取
-                .bodyToMono(Map.class)
-                // 泛型擦除后只是 Map，这里强转成 Map<String,Object>，上层就不用再强转
-                .map(m -> (Map<String, Object>) m)
-                // 兜底超时：取配置里的 single-timeout-seconds（默认 180s），避免请求线程被慢查询长期占住
-                .timeout(timeout)
-                // 把超时/网络/5xx 统一翻译成带错误码的 ApiException，前端才能给出可读提示
-                .onErrorMap(this::classifyError)
-                // 失败留一条 warn：日志里能立刻定位是 queryData 这条链路挂了，而不是前端自己出问题
-                .doOnError(e -> log.warn("[SingleLightragClient] queryData 失败: {}", e.getMessage()));
-    // 方法结束：返回的是"冷" Mono，调用方订阅时才真正发起 HTTP 请求
-    }
 
     /**
      * queryContext —— 纯召回（LightRAG 只当检索工具，不生成答案）。
@@ -355,7 +247,7 @@ public class SingleLightragClient {
                     // 客户端库自造的 TimeoutException 子类，只能靠类名兜住
                     || t.getClass().getSimpleName().contains("TimeoutException")) {
                 // 超时意味着"等太久"，不是"没检索到"：单独给 SEARCH_TIMEOUT，前端提示重试而不是换问法
-                return new ApiException(GraphQaErrorCode.SEARCH_TIMEOUT, "queryData " + t.getMessage());
+                return new ApiException(GraphQaErrorCode.SEARCH_TIMEOUT, "召回超时 " + t.getMessage());
             // if 结束：已命中超时并直接返回，不再继续解包 cause 链
             }
             // 连接类问题：端口没开、容器没起来、网络不通，都属于上游不可用
@@ -365,7 +257,7 @@ public class SingleLightragClient {
                     // WebClient 自身的请求异常（DNS 解析失败、TLS 握手失败等）
                     || t.getClass().getSimpleName().contains("WebClientRequestException")) {
                 // 上游故障和"没检索到"要区分开：这种情况重试有意义，前端应提示稍后再试
-                return new ApiException(GraphQaErrorCode.SEARCH_UPSTREAM, "queryData " + t.getMessage());
+                return new ApiException(GraphQaErrorCode.SEARCH_UPSTREAM, "召回失败 " + t.getMessage());
             // if 结束：连接类故障已判定为上游不可用，同样直接返回
             }
             // 继续解包下一层 cause，直到链路走完
@@ -375,172 +267,8 @@ public class SingleLightragClient {
         // 兜底：既不是超时也不是连接问题（如响应 JSON 解析失败），一律算上游故障
         return new ApiException(GraphQaErrorCode.SEARCH_UPSTREAM,
                 // 拼上异常类名与消息，前端/日志能直接看出是哪类故障
-                "queryData " + e.getClass().getSimpleName() + ":" + e.getMessage());
+                "召回失败 " + e.getClass().getSimpleName() + ":" + e.getMessage());
     // 方法结束：任何异常都会被翻译成带错误码的 ApiException，前端可据此提示
-    }
-
-    /**
-     * queryStream —— 流式问答（NDJSON 增量答案）。
-     *
-     * LightRAG /query/stream 返回 NDJSON：
-     *   首帧 {"references":[{"reference_id","file_path"},...]}
-     *   随后多个 {"response":"增量文本"}
-     *
-     * 这里返回 Flux<String>：每个元素是一行 NDJSON（JSON 字符串），
-     * 由 ChatController 解析成 SSE 帧推给前端。
-     *
-     * @param workspace  LightRAG workspace
-     * @param query      用户问题
-     * @param mode       LightRAG 模式
-     * @return Flux<String>，每个元素一行 NDJSON
-     */
-    public Flux<String> queryStream(String workspace, String query, String mode) {
-        // 三参重载：首轮提问，不带历史消息
-        return queryStream(workspace, query, mode, null);
-    // 方法结束：与 queryData 一样，三参只是四参的便捷入口
-    }
-
-    /**
-     * queryStream —— 流式问答 + 历史注入（支持多轮记忆）。
-     *
-     * @param conversationHistory 历史消息列表；null/空 → 不传（首轮）
-     */
-    public Flux<String> queryStream(String workspace, String query, String mode,
-                                     // 多轮历史（role/content）；null 或空表示首轮，不拼进请求体
-                                     List<Map<String, String>> conversationHistory) {
-        // 请求体容器：保持字段顺序，便于日志里对照 LightRAG 的入参契约
-        Map<String, Object> body = new LinkedHashMap<>();
-        // 用户原话原样传：抽关键词、改写查询都由 LightRAG 内部完成
-        body.put("query", query);
-        // 模式归一化后再传：非法值兜底成 mix，避免 LightRAG 直接 422 打断整条流
-        body.put("mode", normalizeMode(mode));
-        // 显式开启流式：不开的话 LightRAG 会攒完整答案一次返回，前端就看不到逐字输出
-        body.put("stream", true);
-        // 只有带历史才拼这一项，首轮保持请求体最小
-        if (conversationHistory != null && !conversationHistory.isEmpty()) {
-            // 转换后的历史列表（字段名对齐 LightRAG 的 role / content）
-            List<Map<String, Object>> hist = new ArrayList<>();
-            // 逐条改写前端消息结构
-            for (Map<String, String> m : conversationHistory) {
-                // 一条历史消息：role + content
-                Map<String, Object> e = new LinkedHashMap<>();
-                // 角色缺省按 user，避免 LightRAG 因缺字段拒绝整轮请求
-                e.put("role", m.getOrDefault("role", "user"));
-                // 正文取前端 text 字段，空串兜底防 NPE
-                e.put("content", m.getOrDefault("text", ""));
-                // 收进列表，顺序与前端一致
-                hist.add(e);
-            // for 结束：历史消息全部改写完成
-            }
-            // 多轮记忆：LightRAG 靠它把追问里的指代还原成前文主体
-            body.put("conversation_history", hist);
-        // if 结束：首轮请求体保持最小，不带 conversation_history
-        }
-
-        // 组装流式请求：返回 Flux，调用方订阅后边收边推，不占线程等整段答案
-        return webClient.post()
-                // 流式端点，LightRAG 以 NDJSON 逐帧返回
-                .uri("/query/stream")
-                // workspace 头决定查哪套命名空间，传错等于对着空图问问题
-                .header("LIGHTRAG-WORKSPACE", workspace)
-                // 请求体是 JSON
-                .contentType(MediaType.APPLICATION_JSON)
-                // 声明能接受 NDJSON，同时保留普通 JSON 兜底，防止上游降级成一次性响应
-                .accept(MediaType.APPLICATION_NDJSON, MediaType.APPLICATION_JSON)
-                // 请求体交给 Jackson 序列化（含 query/mode/stream/历史）
-                .bodyValue(body)
-                // 发请求：非 2xx 在这里抛异常
-                .retrieve()
-                // 拿原始字节流：NDJSON 必须按换行手动切帧，默认 String 解码器会把整个响应当成一个元素
-                .bodyToFlux(org.springframework.core.io.buffer.DataBuffer.class)
-                // 交给 splitLines 按 \n 切行，跨 chunk 的半行会被缓存到下一帧补齐
-                .transform(bufFlux -> splitLines(bufFlux))
-                // 超时/连接失败统一翻译成带错误码的异常
-                .onErrorMap(this::classifyError)
-                // 失败留 warn：能区分是流式中断还是上游直接 5xx
-                .doOnError(e -> log.warn("[SingleLightragClient] queryStream 失败: {}", e.getMessage()));
-    // 方法结束：返回冷 Flux，订阅后才建立流式连接并逐帧下发
-    }
-
-    /**
-     * splitLines —— 把 DataBuffer 流按换行切分成"每行一个字符串"的 Flux。
-     *
-     * 实现要点：
-     *   1) 用一个跨 chunk 的行缓冲 StringBuilder 收集不完整的行。
-     *   2) 每个 DataBuffer 解码成 UTF-8 片段，追加进缓冲。
-     *   3) 用 handle() 把缓冲里所有"完整行"（以 \n 结尾）逐个 emit 出去，
-     *      剩下的半行留在缓冲等下一个 chunk。
-     *   4) doFinally 时 flush 掉末尾残留（最后一行可能没换行符）。
-     *
-     * 为什么不用 bodyToFlux(String.class)？
-     *   Spring 的默认 String 解码器对 application/x-ndjson 不按 \n 切分，
-     *   会把整个响应当一个元素，导致只能解析出第一帧。这里手动切行才是流式的。
-     *
-     * @param bufFlux 原始 DataBuffer 流
-     * @return 每个元素是一行（不含换行符）的 Flux<String>
-     */
-    private static Flux<String> splitLines(Flux<org.springframework.core.io.buffer.DataBuffer> bufFlux) {
-        // 行缓冲：收集跨 chunk 的半行；用 StringBuilder（上游已串行化）
-        final StringBuilder lineBuf = new StringBuilder();
-
-        // 在原字节流上挂转换算子：每来一个 DataBuffer 就切一次行，切出来的完整行立刻往下游推
-        return bufFlux
-                // HTTP 响应流本身就是串行发射的（Reactor 规范保证 onNext 不并发），
-                // 所以 lineBuf 不会被并发写，无需额外 serialize()。
-                // handle：每个 DataBuffer → 可能 emit 0..N 个"完整行"
-                .<String>handle((buf, sink) -> {
-                    // 按本次可读字节数分配数组，避免多分配后又被 read 截断
-                    byte[] bytes = new byte[buf.readableByteCount()];
-                    // 把字节读进数组；读完后 readableByteCount 归零，才能安全释放缓冲区
-                    buf.read(bytes);
-                    // 释放 buffer（pooled allocator 必须释放，漏了会在高并发长回答时把直接内存吃光）
-                    org.springframework.core.io.buffer.DataBufferUtils.release(buf);
-                    // 按 UTF-8 解码后追加到行缓冲：一个网络 chunk 可能只是半行，等后续 chunk 补齐
-                    lineBuf.append(new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
-
-                    // 2) 从缓冲里切出所有完整行（以 \n 结尾）
-                    int nl;
-                    // 只要还能找到换行就继续取行：一个 chunk 里可能已经攒了好几帧
-                    while ((nl = indexOfNewline(lineBuf)) != -1) {
-                        // 取出一行（去掉结尾的 \n 和可能的 \r）
-                        String line = lineBuf.substring(0, nl).replace("\r", "").trim();
-                        // 删掉已取出的部分（含换行符）
-                        lineBuf.delete(0, nl + 1);
-                        // 非空行才 emit（空行跳过）
-                        if (!line.isEmpty()) sink.next(line);
-                    // while 结束：本次 chunk 里的完整行已全部下发
-                    }
-                // handle 收尾：此刻 lineBuf 里只剩不完整的半行，留给下一个 chunk 或流结束时处理
-                })
-                // 3) 流结束时 flush 末尾残留（最后可能有一行没换行符）
-                .concatWith(Flux.defer(() -> {
-                    // 取出缓冲里剩下的最后一行：LightRAG 的末帧常常不带换行符
-                    String tail = lineBuf.toString().replace("\r", "").trim();
-                    // 清空缓冲，防止同一个 Flux 被重复订阅时把旧数据再吐一遍
-                    lineBuf.setLength(0);
-                    // 有残留就补发一帧，没有就正常结束；漏发这一帧前端会丢掉答案的最后一段
-                    return tail.isEmpty() ? Flux.empty() : Flux.just(tail);
-                // defer 包一层：flush 逻辑要等到流真正结束才执行，不能在建流阶段就把缓冲读空
-                }));
-    // 方法结束：返回的 Flux 已完成"字节流 → 行流"的转换，下游拿到的是纯文本行
-    }
-
-    /**
-     * indexOfNewline —— 在 StringBuilder 里找第一个 '\n' 的下标（没有返 -1）。
-     *
-     * 为什么自己写？StringBuilder 没有直接的 indexOf(char)。
-     * 用 chars().indexOf()（Java 8+ Stream）逐字符找。
-     */
-    private static int indexOfNewline(StringBuilder sb) {
-        // 从缓冲头部逐字符往后扫，找到第一个换行就停下
-        for (int i = 0; i < sb.length(); i++) {
-            // 命中换行：下标就是这一行的长度，调用方据此截取并删除
-            if (sb.charAt(i) == '\n') return i;
-        // for 结束：扫完仍未返回说明没有换行
-        }
-        // 扫完都没换行：说明这段还凑不成完整的一帧，继续留在缓冲里等下一个 chunk
-        return -1;
-    // 方法结束：-1 就是"还没有完整行"的信号
     }
 
     /**

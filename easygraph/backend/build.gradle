@@ -103,14 +103,6 @@ dependencies {
     // 没有它，Flyway 连 MySQL 会直接报"不支持的数据库"
     implementation 'org.flywaydb:flyway-mysql:10.20.1'
 
-    // ===== LLM (langchain4j) =====
-    // langchain4j 是 LangChain 的 Java 生态，提供 ChatModel、PromptTemplate、Tool 等
-    // open-ai-spring-boot-starter 把 OpenAI 兼容协议注入 Spring Boot（自动读 openai.* 配置）
-    // langchain4j 核心库：Prompt 模板、消息模型等基础抽象
-    implementation 'dev.langchain4j:langchain4j:0.36.2'
-    // OpenAI 兼容 starter：把 ChatModel 注册成 Spring Bean
-    implementation 'dev.langchain4j:langchain4j-open-ai-spring-boot-starter:0.36.2'
-
     // ===== Neo4j =====
     // 官方 Bolt 协议 Java Driver；用 GraphDatabase.driver(uri, AuthTokens.basic(...))
     // Neo4j 官方驱动：壳侧直接查图（图谱页、块溯源、标签切片）

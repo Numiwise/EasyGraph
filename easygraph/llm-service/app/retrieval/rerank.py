@@ -1,29 +1,25 @@
-# 模块定位：4 路召回的收口环节，决定最终哪些片段有资格进 prompt
-"""合并去重 + RRF 融合 + 专用 cross-encoder reranker（壳侧唯一一次重排）。"""
-# 模块职责：把 4 路召回（pure_rag/graph_local/graph_mix/bm25）的候选 chunk
-# 统一重排成最终进 prompt 的证据集。
+# 模块定位：问答子管道的重排环节，决定最终哪些片段有资格进 prompt
+"""cross-encoder 重排 + 阈值过滤（llm-service 是唯一重排入口）。"""
+# 模块职责：把 Java 传入的 LightRAG 召回候选按与问题的相关性重新排序，
+# 取 top_k 作为最终证据集。
 #
 # 在 langgraph 流程里的位置：
-#   bm25 → multi_recall → topic_filter → merge_dedup → 【llm_rerank】 → build_prompt
-#   → stream_chat → build_evidence
-# 本模块就是第 5 步 llm_rerank 的实现（被 graphs/chat.py 的 rerank_node 调用）。
+#   filter → merge → 【rerank】 → build_prompt → generate
+# 本模块就是问答子管道里的重排步骤（被 graphs/answer.py 的 rerank_node 调用）。
 #
 # 为什么是"一次 reranker"而不是两层：
 # - LightRAG 内层 rerank 的分数不透出到 /query/data（只返回顺序），壳侧拿不到，
 #   再叠一层 LLM 打分只能"各排各的"，钱花两份、效果不到一份；
-# - 因此内层 rerank 关闭（aquery_data enable_rerank=False），壳侧统一用
+# - 因此内层 rerank 关闭（Java 的 queryContext 固定 enable_rerank=false），壳侧统一用
 #   SiliconFlow 的 cross-encoder rerank 接口打一次分。
 #
 # 处理流程：
-# 1. 4 路候选按 chunk_id 聚合（同一 chunk 被多路命中 → 记录各路名次）
-# 2. RRF（Reciprocal Rank Fusion）融合名次：score = Σ 1/(RRF_K + rank)
-#    —— 只用名次不用分数，正好绕开"各路分数量纲不同 / 内层分数缺失"的问题
-# 3. 取 RRF 前 RERANK_CANDIDATES 条，原文送 reranker 打分（0-1）
-# 4. 融合分 = w * rerank_score + (1-w) * rrf_norm（默认 w=0.8）
-# 5. 低于 RERANK_MIN_SCORE 的丢弃，取 top RERANK_TOP_K
+# 1. 候选来自单路（LightRAG 已召回、Java 已按主题裁剪），按 chunk_id 去重
+# 2. 送 reranker 打分（0-1）
+# 3. 低于 RERANK_MIN_SCORE 的丢弃，按分数取 top_k（用户可调 1~20）
 #
-# 出错后果：reranker 不可用（未配置 / 超时 / 非 2xx / 返回结构异常）时降级为
-# 纯 RRF 顺序，问答不中断——rerank 是增强而非必经环节。
+# 出错后果：reranker 不可用（未配置 / 超时 / 非 2xx / 返回结构异常）时
+# 退化为原顺序，问答不中断——rerank 是增强而非必经环节。
 from __future__ import annotations
 
 # json：解析 rerank 接口响应

@@ -107,8 +107,9 @@ easygraph/
 | `../docs/05-ask-modes.md` | 问答模式的原理 + 代码链路 |
 | `../docs/06-cache-and-perf.md` | nginx 静态缓存 + Redis 加速 + RabbitMQ 队列 |
 | `../docs/07-middleware-landscape.md` | 中间件全景：12 个中间件各存什么、谁写谁读、卷与端口、排障速查 |
-| `../docs/08-ai-and-llm.md` | AI 能力全景：执行主体 + LLM 通道 + 业务环节对照 |
+| `../docs/08-ai-and-llm.md` | AI 能力全景：执行主体 + 能力入口 + 可调参数 |
 | `../docs/09-error-codes-and-fallback.md` | 错误码体系 + 兜底话术 + 前端双层展示 |
+| `../docs/10-llm-service.md` | LLM-Service 详解：提示词、端点、问答子管道、配置与排障 |
 | `../docs/CODE_NOTES_INDEX.md` | 代码改动位置索引 |
 | `../docs/USER_GUIDE.md` | 使用与上手手册 |
 | `../docs/COMPLETE-HANDOFF.md` | 完整交接清单 |

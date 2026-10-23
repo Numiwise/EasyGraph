@@ -123,33 +123,6 @@ spring:
       # 命令超时 3s：缓存/锁类操作应快速失败，不能拖住业务线程
       timeout: 3s
 
-  # ============ langchain4j OpenAI 兼容 ============
-  # 直接放在 langchain4j.* 下（非 spring.*），让 open-ai-spring-boot-starter 自动装配 ChatLanguageModel
-# langchain4j 是本项目引入的 LLM 客户端库，这段配置不属于 spring 命名空间
-langchain4j:
-  # open-ai 兼容：只要厂商提供 OpenAI 协议接口（本项目由 llm-service 代理），就能直接对接
-  open-ai:
-    # chat-model：非流式对话模型（一次性返回完整答案）
-    chat-model:
-      # 模型接口地址，必须以 /v1 结尾；容器内指向 llm-service 代理
-      base-url: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
-      # API key；容器内换成本项目内部令牌，真正的厂商 key 只留在 llm-service
-      api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
-      # 模型名，决定走哪个底层大模型
-      model-name: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
-      # 温度 0.7：略偏发散，问答不至于太死板；抽取任务另有提示词约束
-      temperature: 0.7
-      # 单次回答最多 2048 token，控制成本与延迟
-      max-tokens: 2048
-    # streaming-chat-model：流式对话模型，前端打字机效果/SSE 走它
-    streaming-chat-model:
-      # 与上面同一个地址，只是走流式传输
-      base-url: ${LLM_BINDING_HOST:https://api.siliconflow.cn/v1}
-      # 同一个 key，流式与非流式共用一套凭证
-      api-key: ${LLM_BINDING_API_KEY:sk-placeholder}
-      # 同一个模型名，保证流式与普通回答效果一致
-      model-name: ${LLM_MODEL:Qwen/Qwen2.5-7B-Instruct}
-
 # ============ MyBatis-Plus ============
 # mybatis-plus 是持久层框架，负责把 Mapper 接口映射成 SQL
 mybatis-plus:

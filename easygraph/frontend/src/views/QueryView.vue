@@ -84,6 +84,8 @@
         </template>
         <span class="mode-help" title="各查询模式是什么意思？鼠标悬停查看">ⓘ</span>
       </el-tooltip>
+      <!-- 生成参数：历史轮数 / 温度 / Top-K，改动即时生效并本地保存 -->
+      <ChatSettings v-model="chatParams" />
       <span id="qstatus">
         <span id="qdot" :class="{ok: status.ok}"></span>{{ status.text }}
         <!-- 等待计时：回答慢时给用户"系统还在跑"的确定感 -->
@@ -287,6 +289,10 @@ import AttrTable from '../components/AttrTable.vue';
 import SectionHead from '../components/SectionHead.vue';
 // 4 步进度条：解析问题 → 图谱检索 → 取回原文 → 组织答案
 import ProgressSteps from '../components/ProgressSteps.vue';
+// 生成参数面板：历史轮数 / 温度 / Top-K（与 /query/chat 页共用）
+import ChatSettings from '../components/ChatSettings.vue';
+// 参数的默认值与持久化
+import { loadChatParams } from '../composables/useChatParams.js';
 // 左侧历史对话抽屉：列出/切换/重命名/删除历史会话
 import HistoryDrawer from './components/HistoryDrawer.vue';
 // 聊天主体（消息列表 + 输入框）：对外 expose 滚动容器和聚焦输入框的方法
@@ -481,6 +487,8 @@ function openTab(path) {
 }
 // 当前查询模式
 const mode = ref('mix');
+// 生成参数（历史轮数 / 温度 / Top-K）：从 localStorage 读取，没存过则用行业默认值
+const chatParams = ref(loadChatParams());
 // 8 种查询模式 + 各自的简短说明（被 tooltip 使用）
 // 前 6 种走单例 LightRAG 的检索式问答；
 // 'exact' 是壳的精确匹配（不调 AI 大模型，把命中原文逐段贴出来）；
@@ -723,7 +731,7 @@ function openDoc(fp) {
   openTab('/doc?ws=' + encodeURIComponent(ws.value) + '&file=' + encodeURIComponent(fp));
 }
 
-// 提交前自检：mode/topK/chunkTopK 等值是否合法（绕过后端 422 之前先在前端挡掉）
+// 提交前自检：mode / 历史轮数 / 温度 / Top-K 是否合法（先在前端挡掉脏参数）
 function validateOpt(opt) {
   // 'llm' 是壳自己提供的纯 AI 大模型通道（不检索），与 LightRAG 的 6 种检索模式并列
   const ALLOWED_MODES = ['mix', 'local', 'global', 'hybrid', 'naive', 'bypass', 'exact', 'llm'];
@@ -735,15 +743,18 @@ function validateOpt(opt) {
   if (q.length < 3) return '请输入至少 3 个字符的问题';
   // mode 不在白名单里（可能是脏数据或前后端没同步）：拦下并提示刷新，否则后端会直接报错
   if (!ALLOWED_MODES.includes(opt.mode)) return '查询模式不支持，请刷新页面或换一个模式';
-  // 注：topK / chunkTopK 是后端检索参数，对用户不暴露。
-  //   这里保留校验只是防御，正常 UI 流程不会触发。
+  // Top-K：最终进入提示词的片段条数，前后端范围保持一致（1~20）
   const tk = Number(opt.topK);
-  // topK 必须是 1~1000 的有限数字，越界就拦（防后端 422）
-  if (!Number.isFinite(tk) || tk < 1 || tk > 1000) return '参数超出范围';
-  // chunkTopK 同样先转成数字再校验
-  const ck = Number(opt.chunkTopK);
-  // chunkTopK 同样必须落在 1~1000
-  if (!Number.isFinite(ck) || ck < 1 || ck > 1000) return '参数超出范围';
+  // 非数字或越界都拦下，避免后端做无谓的夹紧/告警
+  if (!Number.isFinite(tk) || tk < 1 || tk > 20) return 'Top-K 需在 1~20 之间';
+  // 历史轮数：0 表示不带历史，20 是上限
+  const ht = Number(opt.historyTurns);
+  // 越界说明页面状态异常，提示刷新
+  if (!Number.isFinite(ht) || ht < 0 || ht > 20) return '历史轮数需在 0~20 之间';
+  // 温度：0~1.5，RAG 建议不超过 1.0
+  const tp = Number(opt.temperature);
+  // 非数字/NaN 都拦下
+  if (!Number.isFinite(tp) || tp < 0 || tp > 1.5) return '温度需在 0~1.5 之间';
   // topicIds：多主题检索（数组，元素为非空字符串）。正常由 UI 生成，这里只做类型防御。
   // 传了 topicIds 才校验（null/undefined 表示用户没做多主题选择，合法）
   if (opt.topicIds != null) {
@@ -1278,8 +1289,14 @@ async function runQuery(preset) {
   loading.value = true;
   // 是否已收到"过滤后证据"帧：收到后不再用 sync 接口结果覆盖右图
   let gotEvidence = false;
-  // 组装后端参数：ws 决定查哪张图谱，mode 决定召回策略，topK/chunkTopK 是两个召回深度
-  const opt = { ws: ws.value, mode: mode.value, topK: 12, chunkTopK: 6,
+  // 组装后端参数：ws 决定查哪张图谱，mode 决定召回策略，其余为用户可调生成参数
+  const opt = { ws: ws.value, mode: mode.value,
+                // 历史轮数：0 = 不带历史（只保留摘要）
+                historyTurns: chatParams.value.historyTurns,
+                // 采样温度：RAG 建议 0.2~0.5
+                temperature: chatParams.value.temperature,
+                // 最终进入提示词的片段条数
+                topK: chatParams.value.topK,
                 // EasyGraph：主主题（会话绑定，取多选第一个）+ 全部选中主题（跨主题检索）。
                 //   topicIds 与 topicId 同时传，后端 topicIds 优先，缺省退化为 [topicId]。
                 // 主主题 id：后端用它做会话归属，以及决定默认检索范围

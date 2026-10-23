@@ -19,6 +19,8 @@
       <el-button size="small" round @click="goHome">‹ 首页</el-button>
       <h2>智能问答</h2>
       <div class="qc-spacer"></div>
+      <!-- 生成参数：历史轮数 / 温度 / Top-K，用户可调且本地持久化 -->
+      <ChatSettings v-model="chatParams" />
       <el-button size="small" @click="goGraph">图谱视图</el-button>
       <el-button size="small" type="primary" plain @click="newChat">+ 新建对话</el-button>
     </header>
@@ -137,6 +139,10 @@ import { createTopic, listTopics } from '../composables/useTopics.js';
 import EvidenceSubgraph from '../components/EvidenceSubgraph.vue';
 // 管道面板：总管道 + LightRAG + AI 子管道三车道进度
 import ProgressSteps from '../components/ProgressSteps.vue';
+// 生成参数面板：历史轮数 / 温度 / Top-K
+import ChatSettings from '../components/ChatSettings.vue';
+// 参数的默认值与持久化：两个问答页共用同一套约定
+import { loadChatParams } from '../composables/useChatParams.js';
 
 /**
  * escapeHtml —— HTML 转义工具。
@@ -178,6 +184,8 @@ const selectedTopicIds = ref([]);
 // 检索模式（mix/local/global/hybrid/naive/exact/llm）
 // 交给 el-radio-group 双向绑定，发请求时同时放进 query 与 body 透传给后端
 const selectedMode = ref('mix');
+// 生成参数（历史轮数 / 温度 / Top-K）：从 localStorage 读取，没有则用行业默认值
+const chatParams = ref(loadChatParams());
 // 消息流：[{ role:'user'|'assistant', text, time, qaId? }]
 // 消息流
 // 只追加不重排，所以模板里用索引当 key 是安全的
@@ -348,6 +356,8 @@ async function onSend() {
                 mode: selectedMode.value,
                 // 多选主题数组，后端据此做跨主题检索
                 topicIds: selectedTopicIds.value,
+                // 用户可调的生成参数：展开后就是 historyTurns / temperature / topK 三个字段
+                ...chatParams.value,
             // JSON.stringify 的入参对象到此结束，序列化后作为请求体发出
             }),
         });

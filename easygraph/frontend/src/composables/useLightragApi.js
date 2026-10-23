@@ -117,6 +117,12 @@ export async function streamRag(ws, query, opts = {}, onToken) {
       mode: opts.mode || 'rag',
       // 空串兜底：后端模板要求该字段存在
       system: opts.system || '',
+      // 历史轮数（0 = 不带历史，只保留摘要）
+      ...(opts.historyTurns != null ? { historyTurns: opts.historyTurns } : {}),
+      // 采样温度（用户可调）
+      ...(opts.temperature != null ? { temperature: opts.temperature } : {}),
+      // 最终进入提示词的片段条数（用户可调）
+      ...(opts.topK != null ? { topK: opts.topK } : {}),
       // 多主题：body 数组再传一份（后端 URL 参数与 body 二选一，双路一致防丢失）
       ...(topicIds.length ? { topicIds } : {})
     // 关闭请求体对象；body 必须是已序列化的字符串，fetch 不会自动转换

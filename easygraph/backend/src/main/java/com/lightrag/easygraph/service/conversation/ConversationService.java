@@ -21,7 +21,7 @@ package com.lightrag.easygraph.service.conversation;
  *
  * 它依赖谁？
  *   - ConversationMapper / MessageMapper
- *   - LlmClient（摘要压缩时调一次 LLM）
+ *   - LlmServiceClient（摘要压缩走 llm-service，提示词在 Python 侧）
  *
  * ============================================================================
  */
@@ -31,7 +31,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 // Jackson 的 ObjectMapper：JSON 序列化工具
 import com.fasterxml.jackson.databind.ObjectMapper;
 // LLM 客户端：摘要压缩时调一次对话接口
-import com.lightrag.easygraph.client.LlmClient;
+import com.lightrag.easygraph.client.LlmServiceClient;
 // 会话实体（对应 conversation 表一行）
 import com.lightrag.easygraph.domain.Conversation;
 // 消息实体（对应 message 表一行）
@@ -70,24 +70,15 @@ public class ConversationService {
     private static final Logger log = LoggerFactory.getLogger(ConversationService.class);
     // 日志字段声明结束
 
-    /** 默认记忆轮数（用户没有显式设置时用）。 */
-    // 常量：默认记忆轮数（12 轮 ≈ 24 条消息，平衡 token 成本与连贯性）
-    public static final int DEFAULT_MEMORY_TURNS = 12;
+    /**
+     * 默认记忆轮数（用户没有显式设置时用）。
+     *
+     * 8 轮 ≈ 16 条消息：行业里 RAG 问答的常见默认值，
+     * 既能保住多轮指代，又不会让历史把 token 预算吃光。
+     */
+    // 常量：默认记忆轮数（8 轮 ≈ 16 条消息，平衡连贯性与 token 成本）
+    public static final int DEFAULT_MEMORY_TURNS = 8;
     // 常量声明结束
-
-    /** 摘要用 system prompt（中文，按"对话摘要员"角色）。 */
-    // 常量：摘要任务的 system 提示词（限定第三人称 + 300 字，控制输出形态）
-    private static final String SUMMARIZER_SYSTEM =
-    // 常量赋值换行开始
-            "你是一个对话摘要助手。请把用户的连续问答历史压成一段简洁的中文摘要，" +
-    // 字符串拼接第一段
-            "保留关键事实、人物、数字、结论。" +
-    // 字符串拼接第二段
-            "摘要使用第三人称，不用列举每条问答，只给出总体脉络。" +
-    // 字符串拼接第三段
-            "限制 300 字以内。";
-    // 字符串拼接结束
-    // 常量赋值结束
 
     // 依赖：会话表 mapper（final，构造器注入）
     private final ConversationMapper conversationMapper;
@@ -95,8 +86,8 @@ public class ConversationService {
     // 依赖：消息表 mapper
     private final MessageMapper messageMapper;
     // 字段声明结束
-    // 依赖：LLM 客户端（摘要压缩用）
-    private final LlmClient llmClient;
+    // 依赖：llm-service 客户端（摘要提示词在 Python 侧的 prompts/summarize_conversation.txt）
+    private final LlmServiceClient llmService;
     // 字段声明结束
     // Jackson 实例：线程安全，实例级复用
     private final ObjectMapper json = new ObjectMapper();
@@ -107,16 +98,16 @@ public class ConversationService {
     // 参数列表换行开始
                                MessageMapper messageMapper,
     // 参数 2：消息 mapper
-                               LlmClient llmClient) {
-    // 参数 3：LLM 客户端，方法体开始
+                               LlmServiceClient llmService) {
+    // 参数 3：llm-service 客户端，方法体开始
         // 保存会话 mapper 引用
         this.conversationMapper = conversationMapper;
         // 赋值语句结束
         // 保存消息 mapper 引用
         this.messageMapper = messageMapper;
         // 赋值语句结束
-        // 保存 LLM 客户端引用
-        this.llmClient = llmClient;
+        // 保存 llm-service 客户端引用
+        this.llmService = llmService;
         // 赋值语句结束
     }
     // 构造器声明结束
@@ -357,54 +348,61 @@ public class ConversationService {
     // 方法体结束
 
     /**
-     * 拼给 LLM 的记忆上下文（供 ChatController 在调 LightRAG 之前注入 system 消息用）。
+     * 拼给 LLM 的记忆上下文（供 ChatController 在调 LightRAG 之前注入）。
      *
      * 规则：
-     *   - 若有 summary_text → "摘要 + 最近 N 条原文"（N 取决于 memoryTurns）
-     *   - 若无 → 直接用最近 N 条原文（position desc 取 N 条）
+     *   - 有 summary_text → 一条 role=system 的摘要（正文由 Python 的提示词模板包装）
+     *   - 再取"摘要之后最近 N 条原文"（N = 用户设置的轮数 × 2）
      *
-     * @return 多条历史消息（role + text 数组），给 LLM 当 user/system 上下文
+     * @param conversationId 会话 id
+     * @param historyTurns   用户选择的历史轮数（1 轮 = user + assistant 两条）；0 表示不带历史
+     * @return 多条历史消息（role + text 数组）
      */
-    // 公共方法：拼装会话记忆上下文
-    public List<Map<String, String>> buildMemoryContext(String conversationId) {
+    // 公共方法：按用户设置拼装会话记忆上下文
+    public List<Map<String, String>> buildMemoryContext(String conversationId, int historyTurns) {
     // 方法体开始
         // 会话不存在返回空列表（上层自然退化成无记忆问答）
         Conversation c = conversationMapper.selectById(conversationId);
         // 查询语句结束
         if (c == null) return List.of();
         // 空值判断结束
-        // 1) 摘要部分（若有）
+        // 结果容器
         List<Map<String, String>> out = new ArrayList<>();
-        // 结果容器初始化结束
-        // 摘要文本非空才注入一条 system 消息
+        // 摘要：非空才注入，原文由 Python 侧套提示词模板
         if (c.getSummaryText() != null && !c.getSummaryText().isBlank()) {
-        // 分支：有历史摘要
-            // 以 system 角色注入摘要，提示模型保持连贯
-            out.add(Map.of("role", "system", "text",
-            // Map.of 调用换行续写
-                    "以下是本会话之前对话的摘要，供你参考保持连贯性：\n" + c.getSummaryText()));
-        // 注入语句结束
+            // role=system：Python 收到后会用 prompts/memory_summary.txt 包装成系统消息
+            out.add(Map.of("role", "system", "text", c.getSummaryText()));
         }
-        // if 块结束
-        // 2) 摘要之后的所有消息（按 position asc）
+        // 用户选 0 轮：只保留摘要（如果有），不再带原文，避免 token 浪费
+        if (historyTurns <= 0) return out;
+        // 摘要覆盖到的消息条数（null 兜底为 0）
         int from = c.getSummaryMsgCount() == null ? 0 : c.getSummaryMsgCount();
-        // 起点：摘要覆盖了多少条消息（null 兜底为 0）
-        // 查询该位置之后的消息（即摘要没覆盖的原文）
+        // 查询摘要之后的所有消息（position asc）
         List<Message> recent = messageMapper.selectByConvFromPosition(conversationId, from);
-        // 查询语句结束
+        // 一轮 = user + assistant 两条，所以限制条数是轮数 × 2
+        int limit = Math.min(historyTurns, 20) * 2;
+        // 超出上限时只保留最近的 limit 条：越早的历史越可能已经进摘要
+        if (recent.size() > limit) {
+            recent = recent.subList(recent.size() - limit, recent.size());
+        }
         // 逐条转成 {role, text} 结构
         for (Message m : recent) {
-        // 循环体开始
             // Map.of 构造不可变条目，追加到上下文
             out.add(Map.of("role", m.getRole(), "text", m.getContentText()));
-        // 追加语句结束
         }
-        // for 循环声明结束
         // 返回完整上下文
         return out;
     // 返回语句结束
     }
     // 方法体结束
+
+    /**
+     * 旧签名：使用默认轮数，供暂未接入用户设置的调用方使用。
+     */
+    public List<Map<String, String>> buildMemoryContext(String conversationId) {
+        // 直接复用新实现，历史轮数取默认值
+        return buildMemoryContext(conversationId, DEFAULT_MEMORY_TURNS);
+    }
 
     /**
      * 手动触发摘要（前端按钮 "立即压缩"）。
@@ -444,38 +442,22 @@ public class ConversationService {
         // 没有增量消息就原样返回旧摘要
         if (msgs.isEmpty()) return c.getSummaryText();
         // 空列表判断结束
-        // 1) 拼 user prompt：上次摘要（如果有）+ 增量消息
+        // 1) 只拼"数据"：旧摘要 + 增量消息，提示词文案由 Python 模板负责
+        // 旧摘要（可为空）：Python 侧模板会决定"合并旧摘要"的措辞
+        String previousSummary = c.getSummaryText() == null ? "" : c.getSummaryText();
+        // 增量消息按 "- role: content" 逐行拼接，仅做数据序列化，不含任何指令句
         StringBuilder sb = new StringBuilder();
-        // 字符串构建器初始化结束
-        // 已有摘要要先带上，让 LLM 在旧摘要基础上合并而不是另起炉灶
-        if (c.getSummaryText() != null && !c.getSummaryText().isBlank()) {
-        // 分支：有旧摘要
-            // 附加旧摘要段落
-            sb.append("【已有摘要】\n").append(c.getSummaryText()).append("\n\n");
-        // 追加语句结束
-        }
-        // if 块结束
-        // 标注本次增量的 position 范围（日志和可读性用）
-        sb.append("【新对话增量（position=").append(fromPos).append("..").append(msgs.get(msgs.size()-1).getPosition()).append("）】\n");
-        // 增量标题追加结束
-        // 把每条消息拼成 "- role: content" 的列表
+        // 逐条追加消息
         for (Message m : msgs) {
-        // 循环体开始
-            // 单条消息追加
+            // role 与正文之间用冒号分隔，便于模型区分谁说的话
             sb.append("- ").append(m.getRole()).append(": ").append(m.getContentText()).append("\n");
-        // 追加语句结束
         }
-        // for 循环声明结束
-        // 结尾给出明确指令
-        sb.append("\n请输出合并后的新摘要（中文，300 字以内）。");
-        // 指令追加结束
-        // 2) 调 LLM（可能因限流 / 网络失败 → 兜底保留旧摘要）
+        // 2) 调 llm-service：模板、字数限制、第三人称等要求都在 Python 侧
         String newSummary;
         // 声明结果变量（try/catch 里分别赋值）
         try {
-        // try 块开始
-            // 以 SUMMARIZER_SYSTEM 为 system、拼好的文本为 user 调 LLM
-            newSummary = llmClient.chat(SUMMARIZER_SYSTEM, sb.toString());
+            // 只传结构化数据：历史正文 + 上一版摘要
+            newSummary = llmService.summarize(sb.toString(), previousSummary);
             // LLM 调用结束
             // 返回 null 兜底为空串
             if (newSummary == null) newSummary = "";

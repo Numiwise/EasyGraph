@@ -101,9 +101,8 @@ public class TopicController {
     private final PromptProfileService promptProfileService;
     // 声明 final 字段，存储 LightRagOccupancyService 依赖
     private final LightRagOccupancyService occupancy;
-    // AI 辅助撰写专题描述（用户最新要求："用户自定义 + LLM 辅助"）
-    // 声明 final 字段，存储 LightRagClient 依赖
-    private final com.lightrag.easygraph.client.LightRagClient lightragClient;
+    // AI 能力统一出口：描述生成 / 子主题推荐 / 实体类型建议 / 提示词渲染都在 llm-service
+    private final com.lightrag.easygraph.client.LlmServiceClient llmService;
 
     /**
      * 构造器注入。Spring 启动时自动传 TopicService 实例进来。
@@ -114,8 +113,8 @@ public class TopicController {
                           PromptProfileService promptProfileService,
                           // 第三个参数：占用锁服务，创建主题前要先抢锁，避免并发写同一份 prompt 文件
                           LightRagOccupancyService occupancy,
-                          // 第四个参数：LightRAG HTTP 客户端，AI 辅助撰写描述时直接调它的 /chat/completions
-                          com.lightrag.easygraph.client.LightRagClient lightragClient) {
+                          // 第四个参数：llm-service 客户端（所有 AI 生成能力）
+                          com.lightrag.easygraph.client.LlmServiceClient llmService) {
         // final 字段必须在构造器里赋值一次
         // 将注入的 TopicService 赋值给实例字段
         this.topicService = topicService;
@@ -123,8 +122,8 @@ public class TopicController {
         this.promptProfileService = promptProfileService;
         // 将注入的 LightRagOccupancyService 赋值给实例字段
         this.occupancy = occupancy;
-        // 将注入的 LightRagClient 赋值给实例字段
-        this.lightragClient = lightragClient;
+        // 将注入的 llm-service 客户端赋值给实例字段
+        this.llmService = llmService;
     // 结束构造器：四个依赖都已注入并成为不可变的 final 字段
     }
 
@@ -136,7 +135,7 @@ public class TopicController {
      *   出参：{ ok, description } —— description 直接用作 form.description
      *
      * 实现：
-     *   调 LightRagClient.simpleLLM（OpenAI 兼容 /chat/completions 端点），
+     *   调 llm-service 的 /llm/prompt/description（提示词在 Python 侧），
      *   prompt 让 AI 用 80-160 字中文描述主题研究范围/关注点。
      *   返回内容若是自然语言，就当 description。
      */
@@ -162,25 +161,12 @@ public class TopicController {
                 return resp;
             // 结束“标题为空”的短路分支：本次请求到此为止
             }
-            // 拼中文 prompt：字数约束 80-160 是防止 LLM 输出过长撑爆前端卡片布局
-            String prompt = "请为一个名为「" + title + "」的知识图谱专题撰写简短描述。\n" +
-                    // 换行后开始列要求，编号列在下面三行
-                    "要求：\n" +
-                    // 要求 1：限字数，并规定先讲主题、再讲范围与意义
-                    "1) 80-160 字之间，先讲它关注什么主题，再讲它的研究范围与意义；\n" +
-                    // 要求 2：限制用词，避免输出"LLM / 抽取"这类术语
-                    "2) 用通俗中文（避免 LLM / 抽取等专业术语），让非技术读者也能懂；\n" +
-                    // hint 为空时不拼第 3 条，避免出现悬空的编号让 LLM 输出混乱
-                    (hint.isEmpty() ? "" : "3) 用户额外提示：" + hint + "\n") +
-                    // 明确要求"直接返回正文"：否则 LLM 常带"描述："前缀，前端展示要多一步清洗
-                    "请直接返回描述正文，不要带任何前缀（如\"描述：\"）或前后空行。";
             // 先给 desc 一个空串默认值：LLM 抛异常时后面也不会留 null
             String desc = "";
             // 内层 try 只包 LLM 调用：失败文案要具体，和外层的未知异常区分开
             try {
-                // 走 OpenAI 兼容 /chat/completions 端点；200 是 max_tokens 上限（略高于 160 字需求）
-                // 失败后果：AI 生成失败不影响主题 CRUD，只影响本次"AI 改写"按钮的体验
-                desc = lightragClient.simpleLLM(prompt, 200);
+                // 提示词与清洗都在 llm-service（prompts/topic_description.txt）
+                desc = llmService.generateTopicDescription(title, hint);
             // 捕获 LLM 异常：转成 ok=false 返回，不让整个接口 500
             } catch (Exception ex) {
                 // LLM 超时/断连：返回 ok=false 让前端提示用户手动填写描述
@@ -412,7 +398,7 @@ public class TopicController {
         // normalizeIcon 兜底成标题首字，防止脏值进库
         if (body.containsKey("icon")) {
             // 图标归一化：空串 / 超长 / 整段文字都会落到标题首字
-            t.setIcon(com.lightrag.easygraph.client.LlmClient.normalizeIcon(
+            t.setIcon(com.lightrag.easygraph.util.IconUtils.normalizeIcon(
                     // 第二个参数是兜底来源：主题标题，保证返回值一定是 1 个字
                     String.valueOf(body.get("icon")), t.getTitle()));
         // 结束 icon 字段处理块：徽标已归一化为 1 个汉字
@@ -491,7 +477,7 @@ public class TopicController {
             // 先把原始图标值取出来，再交给 normalizeIcon 归一
             String rawIcon = String.valueOf(body.get("icon"));
             // 兜底来源是子主题名：保证最终一定是 1 个汉字
-            st.setIcon(com.lightrag.easygraph.client.LlmClient.normalizeIcon(rawIcon, st.getName()));
+            st.setIcon(com.lightrag.easygraph.util.IconUtils.normalizeIcon(rawIcon, st.getName()));
         // 结束 icon 字段处理块：徽标已归一化为 1 个汉字
         }
         // 手动维护最后修改时间（库表若没配自动填充就靠这里）
@@ -560,26 +546,12 @@ public class TopicController {
             // 取可选 hint 并去空白：为空说明用户没提额外要求
             String hint = String.valueOf(body.getOrDefault("hint", "")).trim();
 
-            // 拼子主题描述 prompt：带上主题标题做上下文，LLM 生成的描述才贴合专题整体
-            String prompt = "你是一个知识图谱专题的【子主题描述撰写助手】。\n" +
-                    // 交代上下文：主题名 + 子主题名，LLM 才知道在哪个语境里写
-                    "主题是「" + topicTitle + "」，子主题名为「" + subName + "」。\n" +
-                    // 核心指令：字数区间 + 先讲关注点再讲范围
-                    "请为这个子主题写一段 60-120 字的中文描述，先讲它关注什么，再讲它的研究范围与意义。\n" +
-                    // 要求段落标题
-                    "要求：\n" +
-                    // 要求 1：限制用词，面向非技术读者
-                    "1) 用通俗中文（避免 LLM / 抽取等专业术语），让非技术读者也能懂；\n" +
-                    // 要求 2：禁止前缀和空行，前端拿到即可直接展示
-                    "2) 不要带前缀（如\"描述：\"）或前后空行；\n" +
-                    // hint 为空就不拼第 3 条，避免出现空编号
-                    (hint.isEmpty() ? "" : "3) 用户额外提示：" + hint);
             // 先给空串默认值，LLM 调用失败时不会留下 null
             String desc = "";
             // 内层 try 只包 LLM 调用，方便区分"AI 失败"和"其它未知异常"
             try {
-                // 调 LLM；失败后果：只影响本次 AI 改写，不写库、不影响已有子主题数据
-                desc = lightragClient.simpleLLM(prompt, 200);
+                // 提示词在 llm-service（prompts/subtopic_description.txt）
+                desc = llmService.generateSubTopicDescription(topicTitle, subName, hint);
             // 捕获 LLM 异常：转成 ok=false，保留用户原有描述
             } catch (Exception ex) {
                 // 标记失败：前端保留原描述，提示用户手动输入
@@ -624,7 +596,7 @@ public class TopicController {
      *   - 本端点是用户已创建主题后想换一组子主题时调用；
      *     前端拿到 sub_topics 后用 PATCH 一个个改，或者用"重建子主题"流。
      *
-     * 当前实现：直接调 lightragClient.simpleLLM（与创建时相同 prompt），不写库。
+     * 当前实现：调 llm-service 的 /llm/prompt/suggest-subtopics（提示词在 Python 侧），不写库。
      * 写库的逻辑留给前端按需触发（PATCH /sub_topics/{id}）。
      */
     // 映射 POST 请求到该方法
@@ -660,96 +632,33 @@ public class TopicController {
             // 取可选 hint 并去空白
             String hint = String.valueOf(body.getOrDefault("hint", "")).trim();
 
-            // 与 TopicService.autoSplitWithLlm 同样的输出契约（JSON 对象，保持两处产出一致）
-            // topic_icon 一并要：主题卡片右上角徽标由 LLM 定（用户需求），创建/重建两条路都要有
-            String prompt = "你是一个知识图谱专题设计助手。\n" +
-                    // 给主题名作为拆分依据
-                    "主题名：" + t.getTitle() + "\n" +
-                    // 给主题描述；null 时用空串，避免拼出 "null" 干扰 LLM
-                    "主题描述：" + (t.getDescription() == null ? "" : t.getDescription()) + "\n" +
-                    // 主指令：先定徽标字，再按 count 拆子主题
-                    "请先给主题定 1 个徽标字，再把该主题拆成 " + count + " 个子主题（专题内的研究方向 / 章节）。\n" +
-                    // 要求段落标题
-                    "要求：\n" +
-                    // 要求 1：主题徽标规则（1 个汉字、禁用序数）
-                    "1) topic_icon 填 1 个汉字，最能代表主题名的那个字（如\"高中物理\"→\"物\"），不要用序数；\n" +
-                    // 要求 2：子主题名字数与描述字数的约束
-                    "2) 子主题名简洁（4-12 字），描述 30-80 字，描述先讲关注什么再讲范围；\n" +
-                    // 要求 3：避免子主题之间内容重叠
-                    "3) 子主题之间覆盖尽量不重叠；\n" +
-                    // 要求 4：子主题徽标规则，与主题徽标同源
-                    "4) 子主题的 icon 填 1 个汉字，取该子主题最有代表性、最核心的那个字，不要用序数；\n" +
-                    // hint 为空就不拼第 5 条，避免出现空编号
-                    (hint.isEmpty() ? "" : "5) 用户额外提示：" + hint + "\n") +
-                    // 输出格式硬约束：只要 JSON，前端才敢直接 JSON.parse
-                    "最后只输出 JSON 对象：{\"topic_icon\":\"...\",\"sub_topics\":[{\"name\":\"...\",\"description\":\"...\",\"icon\":\"...\"}, ...]}，不要带任何前缀。";
-            // 先给空串默认值，LLM 调用失败时不会留下 null
-            String raw = "";
-            // 一次性生成整组 JSON，所以 token 上限给到 800
-            try { raw = lightragClient.simpleLLM(prompt, 800); } catch (Exception ex) {
-                // LLM 失败：token 上限因为要生成整组 JSON；失败只影响本端点
+            // 推荐 + JSON 解析 + 字段校验都在 llm-service，Java 只接收结构化结果
+            com.lightrag.easygraph.client.llm.SuggestSubTopicsResponse r;
+            try {
+                r = llmService.suggestSubTopics(t.getTitle(), t.getDescription(), count,
+                        java.util.List.of(), hint);
+            } catch (Exception ex) {
+                // AI 失败：统一转 ok=false（前端提示用户手动填写）
                 resp.put("ok", false);
-                // 带回底层异常信息
                 resp.put("error", "AI 生成失败：" + ex.getMessage());
-                // 提前返回
                 return resp;
-            // 结束“整组 JSON 生成失败”的 catch：子主题列表保持原样
             }
-            // 解析：兼容两种输出——新格式是对象 {"topic_icon":"...","sub_topics":[...]}，
-            // 旧格式（LLM 不听话时）是纯数组 [...]。先试对象再退数组。
-            // (?s) 让 . 匹配换行：LLM 输出的 JSON 常带换行缩进
-            String src = raw == null ? "" : raw;
-            // 主题徽标先置空：解析不出时后面 normalizeIcon 会用主题名首字兜底
-            String topicIcon = "";
-            // body2 是"只含子主题数组内容"的文本，后续用 {} 块正则逐条抠
-            String body2 = src;
-            // 先找最外层 {...}：匹配到说明 LLM 按新格式返回了对象
-            java.util.regex.Matcher objM = java.util.regex.Pattern.compile("(?s)\\{.*\\}").matcher(src);
-            // 命中对象格式的分支
-            if (objM.find()) {
-                // 对象格式：取 topic_icon 字段，子主题列表取对象内的 [...]
-                // 整个对象文本，后续用字符串正则抠字段
-                String objText = objM.group();
-                // 抠出 topic_icon 的值，抠不到就返回空串
-                topicIcon = jsonField(objText, "topic_icon");
-                // 在对象文本里找 [...]，得到子主题数组的内容部分
-                java.util.regex.Matcher arrInObj = java.util.regex.Pattern.compile("(?s)\\[(.*)\\]").matcher(objText);
-                // 找到就取括号内文本，找不到就置空（后面会走 fallback）
-                body2 = arrInObj.find() ? arrInObj.group(1) : "";
-            // 没匹配到对象 → 按旧版纯数组格式解析
-            } else {
-                // 数组格式：整段就是 [...]，切片方式与旧版一致
-                // 直接在全文中找 [...]
-                java.util.regex.Matcher arrM = java.util.regex.Pattern.compile("(?s)\\[(.*)\\]").matcher(src);
-                // 找到就取括号内文本，找不到就退回原文（后面自然走 fallback）
-                body2 = arrM.find() ? arrM.group(1) : src;
-            // 结束“旧版纯数组格式”的 else 分支：两种 LLM 输出格式都已归一成子主题数组文本
-            }
-            // 逐个 {...} 块解析，块内按字段名取值：
-            // 比一条"name 在前 description 在后"的大正则稳——LLM 字段顺序不固定，
-            // 而且现在多了 icon，字段顺序更不可控。
-            java.util.regex.Matcher blk = java.util.regex.Pattern.compile("\\{[^{}]*\\}").matcher(body2);
+            // 主题徽标：LLM 可能给空，这里先原样取出，返回前再归一
+            String topicIcon = r.topic_icon == null ? "" : r.topic_icon;
             // 结果列表：每个元素是一条 {name, description, icon}
             java.util.List<java.util.Map<String, String>> out = new java.util.ArrayList<>();
-            // while 循环逐个提取，最多取 count 个：防止 LLM 超发导致前端卡片溢出
-            while (blk.find() && out.size() < count) {
-                // 当前这一个子主题的 JSON 片段
-                String obj = blk.group();
-                // 取名字：名字是必填项，没有名字的条目直接丢弃
-                String nm = jsonField(obj, "name");
-                // 名字为空说明这块不是子主题（比如夹带的解释文字），跳过
-                if (nm.isEmpty()) continue;
-                // 单条结果用 LinkedHashMap：保证 name / description / icon 的输出顺序稳定
+            for (com.lightrag.easygraph.client.llm.SuggestSubTopicsResponse.SubTopicRef s : r.sub_topics) {
+                // 名字为空的条目直接丢弃（模型偶尔夹带解释性条目）
+                if (s == null || s.name == null || s.name.isBlank()) continue;
+                String nm = s.name.trim();
                 java.util.Map<String, String> e = new LinkedHashMap<>();
-                // 写入名字
                 e.put("name", nm);
-                // 写入描述，抠不到就是空串，前端显示空描述而不是报错
-                e.put("description", jsonField(obj, "description"));
-                // icon 归一 + 兜底成名字首字：前端拿到即可直接渲染，不做二次加工
-                e.put("icon", com.lightrag.easygraph.client.LlmClient.normalizeIcon(jsonField(obj, "icon"), nm));
-                // 收集这一条
+                e.put("description", s.description == null ? "" : s.description);
+                // icon 归一 + 兜底成名字首字，前端拿到即可直接渲染
+                e.put("icon", com.lightrag.easygraph.util.IconUtils.normalizeIcon(s.icon, nm));
                 out.add(e);
-            // 结束 while 循环：子主题条目提取完毕或已取满 count 条
+                // 最多取 count 个：防止模型超发导致前端卡片溢出
+                if (out.size() >= count) break;
             }
             // 万一 JSON 没匹配出来，至少给一个 fallback 子主题名：前端不至于渲染空列表无提示
             if (out.isEmpty()) {
@@ -760,7 +669,7 @@ public class TopicController {
             // 标记成功
             resp.put("ok", true);
             // 主题徽标一并返回：normalizeIcon 兜底成主题名首字，前端 PATCH /topics/{id} 落库
-            resp.put("topic_icon", com.lightrag.easygraph.client.LlmClient.normalizeIcon(topicIcon, t.getTitle()));
+            resp.put("topic_icon", com.lightrag.easygraph.util.IconUtils.normalizeIcon(topicIcon, t.getTitle()));
             // 建议的子主题列表：前端渲染候选卡片，用户确认后再逐个 PATCH 落库
             resp.put("sub_topics", out);
         // 外层兜底：正则解析/LLM 调用的未知异常统一转成 ok=false
@@ -774,25 +683,6 @@ public class TopicController {
         // 统一出口：成功 / 兜底都返回同一个 resp
         return resp;
     // 结束 suggestSubTopicsForExisting 方法
-    }
-
-    /**
-     * jsonField —— 从一段 JSON 对象文本里取某个字符串字段的值。
-     *
-     * 用于解析 LLM 返回的 {"name":"...","description":"...","icon":"..."}。
-     * 没找到 / 值为空统一返 ""，由调用方决定兜底（不抛异常：LLM 输出不可全信）。
-     */
-    // 定义私有静态方法，从 JSON 对象文本中提取指定字段的值
-    private static String jsonField(String jsonObj, String field) {
-        // 用字段名动态拼正则："name"\s*:\s*"..."，只取双引号内的值
-        java.util.regex.Matcher m = java.util.regex.Pattern
-                // 正则本体：允许冒号两侧有空白，值是"到下一个双引号"之间的内容
-                .compile("\"" + field + "\"\\s*:\\s*\"([^\"]*)\"")
-                // 在该对象文本上执行匹配
-                .matcher(jsonObj);
-        // 找到就返回第一个捕获组并去空白，找不到返回空串（LLM 输出不可全信，不抛异常）
-        return m.find() ? m.group(1).trim() : "";
-    // 结束 jsonField：只负责取一个字符串字段，找不到统一返空串
     }
 
     // ========================================================================
@@ -907,12 +797,12 @@ public class TopicController {
         resp.put("topic_id", id);
         // 回传主题标题，抽屉里展示"正在编辑哪个主题"
         resp.put("topic_title", t.getTitle());
-        // 骨架：没存过就给官方模板，前端 textarea 里立刻能看到占位符
+        // 骨架：没存过就向 llm-service 取官方骨架，前端 textarea 里立刻能看到占位符
         String template = t.getPromptTemplate();
-        // 库里模板为空（新建主题常见）→ 退化成官方模板，保证 textarea 有内容可改
+        // 库里模板为空（新建主题常见）→ 退化成官方骨架，保证 textarea 有内容可改
         resp.put("template", (template == null || template.isBlank())
-                // 三目第二支：直接返回内置官方模板
-                ? promptProfileService.officialTemplate() : template);
+                // 三目第二支：骨架正文由 llm-service 的 prompts/extraction_skeleton.yml 提供
+                ? promptProfileService.skeleton() : template);
         // 实体类型清单原文（多行文本），前端用大 textarea 展示
         resp.put("entity_types", entityTypes);
         // 类型名数组：给前端渲染"标签墙"，从清单文本里拆出来

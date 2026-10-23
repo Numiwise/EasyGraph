@@ -76,7 +76,7 @@ package com.lightrag.easygraph.service.topic;
  * 注意 `ENTITY_EXTRACTION_USE_JSON` 这个环境变量：
  *   - = true  → 只校验 entity_extraction_json_examples
  *   - = false → 只校验 entity_extraction_examples
- * 本部署是 true（见 .env），但 buildYml() **两个都写**，这样切换模式不会崩。
+ * 本部署是 true（见 .env），llm-service 的抽取骨架**两个 examples 都写**，切换模式不会崩。
  *
  * 还有一个坑：text 模式的 examples 会被 `str.format(**ctx)` 渲染，
  * 里面的 `{tuple_delimiter}` / `{completion_delimiter}` 是**占位符**，
@@ -87,7 +87,7 @@ package com.lightrag.easygraph.service.topic;
 // 引入 Jackson 的 ObjectMapper（JSON 序列化/反序列化）
 import com.fasterxml.jackson.databind.ObjectMapper;
 // 引入 LLM 客户端（让 LLM 从主题描述提炼实体类型清单）
-import com.lightrag.easygraph.client.LlmClient;
+import com.lightrag.easygraph.client.LlmServiceClient;
 // 引入子主题实体（读取子主题名列表）
 import com.lightrag.easygraph.domain.SubTopic;
 // 引入主题实体（读写主题提示词）
@@ -124,7 +124,7 @@ import java.util.Map;
  * 主题级抽取提示词的"读写 + 落盘 + 激活"。
  *
  * 依赖：
- *   - LlmClient    —— 主题创建时用 LLM 从 title/description 提炼实体类型清单
+ *   - LlmServiceClient —— 主题创建时用 LLM 从 title/description 提炼实体类型清单
  *   - TopicService —— 读写 topic.extract_prompt 列
  *
  * 被谁调：
@@ -178,18 +178,18 @@ public class PromptProfileService {
     private String workspace;
     // 字段声明结束
 
-    // 依赖：LLM 客户端（final 保证构造后不可变）
-    private final LlmClient llmClient;
+    // 依赖：llm-service 客户端（提示词骨架与渲染都在 Python 侧，Java 不持有提示词）
+    private final LlmServiceClient llmService;
     // 字段声明结束
     // 依赖：主题服务（读写 topic 表）
     private final TopicService topicService;
     // 字段声明结束
 
     // 公共构造器：Spring 按参数类型自动注入依赖
-    public PromptProfileService(LlmClient llmClient, TopicService topicService) {
+    public PromptProfileService(LlmServiceClient llmService, TopicService topicService) {
     // 方法体开始
-        // 保存 LLM 客户端引用
-        this.llmClient = llmClient;
+        // 保存 llm-service 客户端引用
+        this.llmService = llmService;
         // 赋值语句结束
         // 保存主题服务引用
         this.topicService = topicService;
@@ -207,7 +207,7 @@ public class PromptProfileService {
      * 查找顺序（保证前端"打开就有内容可编辑"）：
      *   1) 数据库 topic.extract_prompt（用户最后一次保存的版本，最权威）
      *   2) 归档文件 entity_type/{topicId}.yml（DB 被清空但文件还在时兜底）
-     *   3) 返回 null —— 调用方决定是否用 buildYml() 现场造一份默认值
+     *   3) 返回 null —— 调用方决定是否向 llm-service 取骨架现场渲染一份
      *
      * @param topicId 主题 id
      * @return YAML 全文；三处都没有则为 null
@@ -274,8 +274,8 @@ public class PromptProfileService {
      * 保存某主题的抽取提示词，并立即"激活"（对后续抽取生效）。
      *
      * 做四件事：
-     *   1) 把用户输入规范成合法 YAML（如果用户只写了一段中文说明，自动包成
-     *      `entity_types_guidance: |` 结构 —— 见 normalizeToYml）
+     *   1) 把用户输入交给 llm-service 渲染成合法 YAML（用户只写一段中文说明时，
+     *      由 Python 侧包进 `entity_types_guidance: |` 骨架）
      *   2) 写库 topic.extract_prompt（刷新页面能回显）
      *   3) 写归档文件 entity_type/{topicId}.yml（每主题独立留档）
      *   4) 写激活文件 entity_type/{workspace}.yml（LightRAG 真正读的那份）
@@ -298,10 +298,17 @@ public class PromptProfileService {
         }
         // if 语句结束
 
-        // 1) 规范化（用户可能只贴了一段中文说明）
-        // 规范化用户输入为合法 YAML
-        String yml = normalizeToYml(raw, t.getTitle(), t.getDescription());
-        // 规范化语句结束
+        // 1) 渲染（用户可能只贴了一段中文说明；填充与 YAML 校验都在 llm-service）
+        //    - 含 entity_types_guidance 的视为完整模板，直接填占位符
+        //    - 否则把这段文字当作"实体类型清单"塞进官方骨架
+        String yml;
+        if (raw != null && raw.contains("entity_types_guidance:")) {
+            yml = renderWith(raw, t);
+        } else {
+            yml = renderWith(t == null ? null : t.getPromptTemplate(), t,
+                    subTopicNames(topicId), raw);
+        }
+        // 渲染语句结束
 
         // 2) 写库
         // 设置规范化后的提示词
@@ -379,10 +386,10 @@ public class PromptProfileService {
      *
      * 流程：
      *   - 已有（DB 或归档文件）→ 直接返回，不打扰用户已编辑的内容
-     *   - 没有 → 让 LLM 从 title + description 提炼"实体类型清单"，拼成 YAML，
-     *     再走 savePrompt 落库 + 落盘
+     *   - 没有 → 让 llm-service 从 title + description 提炼"实体类型清单"，
+     *     再用它渲染 YAML，最后走 savePrompt 落库 + 落盘
      *
-     * LLM 失败不影响主题创建：回落到内置的中文通用类型清单。
+     * AI 失败会向上抛错（由调用方决定如何提示），不再用内置清单静默兜底。
      *
      * @return 最终生效的 YAML 文本
      */
@@ -437,11 +444,11 @@ public class PromptProfileService {
                 // 赋值语句结束
             }
             // if 语句结束
-            // 模板为空则使用官方模板
+            // 模板为空则向 llm-service 取官方骨架（提示词内容不在 Java 里）
             if (t.getPromptTemplate() == null || t.getPromptTemplate().isBlank()) {
             // 判断语句开始
-                // 设置官方模板
-                t.setPromptTemplate(officialTemplate());
+                // 骨架文本由 llm-service 的 prompts/extraction_skeleton.yml 提供
+                t.setPromptTemplate(skeleton());
             // 赋值语句结束
             }
             // if 语句结束
@@ -516,261 +523,6 @@ public class PromptProfileService {
     }
     // 方法体结束
 
-    // ========================================================================
-    // 二、模板（骨架）+ 占位符填充
-    // ------------------------------------------------------------------------
-    // 用户需求原文：
-    //   "关于主题抽取 prompt，应该按照 lightrag 官方示例改写，然后又占位符，
-    //    这些占位符是根据主题填。主题的信息是创建时保存的，用户与 LLM 配合
-    //    下得到的，如子主题、实体类型等。用到 prompt 时就注入到占位符，再找 LLM。"
-    //
-    // 拆成两个阶段：
-    //   ① 骨架（officialTemplate）—— 照抄 LightRAG 官方
-    //      prompts/samples/entity_type_prompt.sample.yml 的三段式结构，
-    //      唯一的差别是 guidance 段里写 {{...}} 而不是写死的类型清单。
-    //   ② 填充（fillPlaceholders）—— 把主题的本体（子主题 / 实体类型 /
-    //      关系类型 / 抽取风格）替换进占位符，产出 LightRAG 真正读的成品。
-    //
-    // 为什么占位符用双花括号 {{x}} 而不是单花括号 {x}？
-    //   LightRAG 在 text 模式下会对 entity_extraction_examples 做
-    //   `str.format(**ctx)`（见 operate.py）。单花括号会被 format 吃掉，
-    //   双花括号虽然会被 format 还原成单花括号，但我们**填充发生在
-    //   写盘之前**，落盘时占位符早已被替换成真实内容，因此不会与 format 冲突。
-    //   LightRAG 自己的 {tuple_delimiter} / {completion_delimiter} 保持单花括号，
-    //   原样透传给 format —— 这点绝对不能动。
-    // ========================================================================
-
-    /**
-     * 主题级抽取提示词的骨架模板（带占位符）。
-     *
-     * 结构逐行对齐 LightRAG 官方 `prompts/samples/entity_type_prompt.sample.yml`，
-     * 保证 `load_entity_extraction_prompt_profile()` 的三个键都能通过校验：
-     *   - entity_types_guidance           必填（非空字符串）
-     *   - entity_extraction_examples      text 模式必填
-     *   - entity_extraction_json_examples json 模式必填（本部署 ENTITY_EXTRACTION_USE_JSON=true）
-     *
-     * 占位符清单：
-     *   {{topic_title}}       主题名
-     *   {{topic_description}} 主题描述
-     *   {{entity_types}}      实体类型清单（本主题的本体，核心）
-     *   {{sub_topics}}        子主题列表
-     *   {{relation_types}}    关系类型偏好
-     *   {{extraction_style}}  抽取风格（学术 / 通俗 / 纪实 …）
-     *   {{language}}          输出语言
-     */
-    // 公共方法：返回官方模板骨架（带占位符）
-    public String officialTemplate() {
-    // 方法体开始
-        // 返回 YAML 骨架：逐行字符串拼接（每行单独一行，便于逐行写注释讲解；最终文本与原文本块逐字节一致）
-        return
-                // 顶部说明分隔线
-                "# ============================================================================\n" +
-                // 模板标题：说明这是"骨架、未填充"版本
-                "# EasyGraph 主题抽取提示词模板（骨架，未填充）\n" +
-                // 占位符清单第一行
-                "# 可用占位符（双花括号包裹）：topic_title / topic_description /\n" +
-                // 占位符清单续行
-                "#   entity_types / sub_topics / relation_types / extraction_style / language\n" +
-                // 说明这份骨架的填充者与落盘目标
-                "# 由 PromptProfileService 在每次使用时按主题填充后落盘给 LightRAG。\n" +
-                // 底部说明分隔线
-                "# ============================================================================\n" +
-                // 空行：YAML 顶层键之间留白
-                "\n" +
-                // guidance 块标量键：LightRAG 校验的必填字段之一
-                "entity_types_guidance: |\n" +
-                // 一句话交代抽取任务
-                "  你正在为一个知识图谱专题抽取实体与关系。\n" +
-                // 空行：分隔任务说明与专题信息
-                "\n" +
-                // 小标题：本专题信息段
-                "  ---本专题---\n" +
-                // 注入主题名（{{topic_title}} 由 fillPlaceholders 替换）
-                "  主题名称：{{topic_title}}\n" +
-                // 注入主题描述
-                "  主题描述：{{topic_description}}\n" +
-                // 注入子主题名列表
-                "  覆盖的子主题：{{sub_topics}}\n" +
-                // 空行：分隔专题信息与实体类型段
-                "\n" +
-                // 小标题：实体类型段
-                "  ---实体类型---\n" +
-                // 给出归类规则，并约定兜底类型「其他」
-                "  请从文本中识别实体，并用下列类型之一归类；若都不合适，使用「其他」。\n" +
-                // 空行：让类型清单独立成段
-                "\n" +
-                // 实体类型清单占位符（顶格：清单本身按块级文本插入）
-                "{{entity_types}}\n" +
-                // 小标题：关系偏好段
-                "  ---关系偏好---\n" +
-                // 关系类型偏好占位符
-                "{{relation_types}}\n" +
-                // 小标题：抽取要求段
-                "  ---抽取要求---\n" +
-                // 要求 1：实体名保持原文，避免 LLM 改写导致实体对不上
-                "  1) 实体名必须使用文本中的原始表述（不要改写、不要翻译、不要补全）；\n" +
-                // 要求 2：描述语言由 {{language}} 决定，并规定描述要写清什么
-                "  2) 实体描述用{{language}}，说明它在文本中\"是什么、有什么关键属性、处于什么位置\"；\n" +
-                // 要求 3：只抽显式出现的内容，抑制模型幻觉
-                "  3) 只抽取文本中明确出现的实体与关系，不要凭空补充常识；\n" +
-                // 要求 4：多实体句拆成二元关系，保证图结构规整
-                "  4) 一句话里若涉及三个及以上实体，拆成多条二元关系分别输出。\n" +
-                // 抽取风格占位符（学术 / 通俗 / 纪实 …）
-                "  抽取风格：{{extraction_style}}\n" +
-                // 空行：分隔 guidance 与 text 模式示例
-                "\n" +
-                // text 模式示例键：ENTITY_EXTRACTION_USE_JSON=false 时校验此段
-                "entity_extraction_examples:\n" +
-                // 块标量起始标记
-                "  - |\n" +
-                // 实体行示例；单花括号是 LightRAG 的 format 占位符，必须原样保留
-                "    entity{tuple_delimiter}<实体名>{tuple_delimiter}<实体类型>{tuple_delimiter}<实体描述>\n" +
-                // 关系行示例，字段顺序与 LightRAG 解析器一致
-                "    relation{tuple_delimiter}<源实体>{tuple_delimiter}<目标实体>{tuple_delimiter}<关系关键词>{tuple_delimiter}<关系描述>\n" +
-                // 完成符：告知 LightRAG 本次输出结束
-                "    {completion_delimiter}\n" +
-                // 空行：分隔 text 与 json 模式示例
-                "\n" +
-                // json 模式示例键：本部署 USE_JSON=true 时校验此段
-                "entity_extraction_json_examples:\n" +
-                // 块标量起始标记
-                "  - |\n" +
-                // JSON 对象开始
-                "    {\n" +
-                // entities 数组开始
-                "      \"entities\": [\n" +
-                // 第一个实体对象开始
-                "        {\n" +
-                // 实体名字段
-                "          \"name\": \"<实体名>\",\n" +
-                // 实体类型字段
-                "          \"type\": \"<实体类型>\",\n" +
-                // 实体描述字段
-                "          \"description\": \"<实体描述：含来源、属性、关键事实>\"\n" +
-                // 第一个实体对象结束
-                "        },\n" +
-                // 第二个实体对象开始
-                "        {\n" +
-                // 相关实体名字段
-                "          \"name\": \"<相关实体名>\",\n" +
-                // 相关实体类型字段
-                "          \"type\": \"<相关实体类型>\",\n" +
-                // 相关实体描述字段
-                "          \"description\": \"<相关实体描述>\"\n" +
-                // 第二个实体对象结束
-                "        }\n" +
-                // entities 数组结束
-                "      ],\n" +
-                // relationships 数组开始
-                "      \"relationships\": [\n" +
-                // 关系对象开始
-                "        {\n" +
-                // 关系起点字段
-                "          \"source\": \"<实体名>\",\n" +
-                // 关系终点字段
-                "          \"target\": \"<相关实体名>\",\n" +
-                // 关系关键词字段
-                "          \"keywords\": \"<关系关键词，逗号分隔>\",\n" +
-                // 关系描述字段
-                "          \"description\": \"<关系描述：说明两实体如何关联，含依据>\"\n" +
-                // 关系对象结束
-                "        }\n" +
-                // relationships 数组结束
-                "      ]\n" +
-                // JSON 对象结束；末尾换行供 YAML 块标量收尾
-                "    }\n";
-    // return 语句结束
-    }
-    // 方法体结束
-
-    /**
-     * 把骨架模板里的占位符替换成主题的真实内容。
-     *
-     * 这是"提示词注入占位符"的唯一入口：LightRAG 只认识填充后的成品，
-     * 它从不解析 {{...}}，因此填充必须发生在写盘之前。
-     *
-     * 幂等：模板里没有某个占位符就跳过（不报错），
-     * 这样用户可以自由裁剪模板，不会因为少一个占位符而 500。
-     *
-     * @param template 骨架模板（可为空 → 用 officialTemplate()）
-     * @param title    主题名
-     * @param desc     主题描述
-     * @param subs     子主题名列表（可为空）
-     * @param entityTypes  实体类型清单正文（可为空 → 用 defaultGuidance()）
-     * @param relationTypes 关系类型偏好（可为空）
-     * @param style    抽取风格（可为空）
-     * @return 填充完成的 YAML 成品
-     */
-    // 公共方法：填充模板占位符
-    public String fillPlaceholders(String template, String title, String desc,
-    // 参数列表换行续写
-                                   java.util.List<String> subs,
-                                   // 参数：实体类型清单正文（本主题的本体，决定抽取粒度）
-                                   String entityTypes, String relationTypes, String style) {
-    // 参数列表结束，方法体开始
-        // 模板为空则使用官方模板
-        String tpl = (template == null || template.isBlank()) ? officialTemplate() : template;
-        // 模板选择语句结束
-
-        // 子主题文本：空列表时用占位说明
-        String subText = (subs == null || subs.isEmpty())
-        // 三目条件
-                ? "（本主题暂未拆分子主题，按主题描述整体抽取）"
-                // 真分支：占位说明
-                : String.join("、", subs);
-                // 假分支：用顿号连接子主题名
-        // 子主题文本赋值结束
-
-        // 关系类型文本：空时用默认列表
-        String relText = (relationTypes == null || relationTypes.isBlank())
-        // 三目条件
-                ? "- 关系类型：相关、引用、影响、属于、发生于、位于、参与。"
-                // 真分支：默认关系类型
-                : relationTypes.trim();
-                // 假分支：使用传入值
-        // 关系类型文本赋值结束
-
-        // 抽取风格文本：空时用默认风格
-        String styleText = (style == null || style.isBlank())
-        // 三目条件
-                ? "依据原文事实，不过度推断。"
-                // 真分支：默认风格
-                : style.trim();
-                // 假分支：使用传入值
-        // 抽取风格文本赋值结束
-
-        // 复制模板作为起始输出
-        String out = tpl;
-        // 赋值语句结束
-        // 替换主题标题占位符
-        out = replace(out, "{{topic_title}}", nz(title));
-        // 替换语句结束
-        // 替换主题描述占位符（单行化）
-        out = replace(out, "{{topic_description}}", oneLine(nz(desc)));
-        // 替换语句结束
-        // 替换子主题占位符
-        out = replace(out, "{{sub_topics}}", subText);
-        // 替换语句结束
-        // 替换实体类型占位符（空时用默认，缩进2格）
-        out = replace(out, "{{entity_types}}", indentBlock(
-        // 替换参数换行续写
-                (entityTypes == null || entityTypes.isBlank()) ? defaultGuidance() : entityTypes.trim(), 2));
-                // 三目选择：空则用默认
-        // 替换语句结束
-        // 替换关系类型占位符（缩进2格）
-        out = replace(out, "{{relation_types}}", indentBlock(relText, 2));
-        // 替换语句结束
-        // 替换抽取风格占位符
-        out = replace(out, "{{extraction_style}}", styleText);
-        // 替换语句结束
-        // 替换语言占位符（固定中文）
-        out = replace(out, "{{language}}", "中文");
-        // 替换语句结束
-        // 返回填充后的模板
-        return out;
-    // 返回语句结束
-    }
-    // 方法体结束
 
     /**
      * 用某主题当前的模板 + 素材现场渲染一份成品（不落盘）。
@@ -781,40 +533,56 @@ public class PromptProfileService {
     // 公共方法：渲染主题提示词（不落盘，仅预览）
     public String renderTopic(Topic t, java.util.List<String> subs) {
     // 方法体开始
-        // 解析实体类型清单
-        String entityTypes = resolveEntityTypes(t);
-        // 解析语句结束
-        // 解析结构化本体
-        Map<String, Object> p = parseProfile(t == null ? null : t.getEntityTypesJson());
-        // 解析语句结束
-        // 取出模板
-        String template = (t == null) ? null : t.getPromptTemplate();
-        // 取出语句结束
-        // 模板为空则使用官方模板
-        if (template == null || template.isBlank()) {
-        // 判断语句开始
-            template = officialTemplate();
-        // 赋值语句结束
-        }
-        // if 语句结束
-        // 填充占位符并返回
-        return fillPlaceholders(template,
-        // return 参数换行续写
-                t == null ? "" : t.getTitle(),
-                // 主题名参数
-                t == null ? "" : t.getDescription(),
-                // 主题描述参数
-                subs,
-                // 子主题列表参数
-                entityTypes,
-                // 实体类型参数
-                str(p.get("relationTypes")),
-                // 关系类型参数
-                str(p.get("extractionStyle")));
-                // 抽取风格参数
+        // 模板 + 主题素材一起交给 llm-service 渲染，Java 不再做占位符替换
+        return renderWith(t == null ? null : t.getPromptTemplate(), t, subs);
     // 返回语句结束
     }
     // 方法体结束
+
+    /**
+     * 渲染抽取提示词：把模板与主题素材交给 llm-service。
+     *
+     * Java 只负责取数据（模板、子主题名、实体类型、关系偏好、风格），
+     * 占位符替换、默认值兜底、YAML 合法性校验全部在 Python 侧完成。
+     */
+    private String renderWith(String template, Topic t) {
+        // 子主题名：没有传时按主题 id 现查，保证渲染出的提示词包含最新子主题
+        java.util.List<String> subs = (t == null || t.getId() == null)
+                ? java.util.List.of() : subTopicNames(t.getId());
+        return renderWith(template, t, subs);
+    }
+
+    // 渲染重载：显式传入子主题名列表，避免重复查库
+    private String renderWith(String template, Topic t, java.util.List<String> subs) {
+        return renderWith(template, t, subs, null);
+    }
+
+    /**
+     * 渲染重载：可以覆盖实体类型清单。
+     *
+     * @param entityTypesOverride 非空时以它为准（用户在编辑器里直接贴了一段类型说明）
+     */
+    private String renderWith(String template, Topic t, java.util.List<String> subs,
+                              String entityTypesOverride) {
+        // 主题为空时给空值，llm-service 会用默认值兜底
+        String title = t == null ? "" : t.getTitle();
+        String desc = t == null ? "" : t.getDescription();
+        // 实体类型清单：显式覆盖优先，否则走四级回退
+        String entityTypes = (entityTypesOverride == null || entityTypesOverride.isBlank())
+                ? resolveEntityTypes(t) : entityTypesOverride;
+        // 结构化本体里的关系类型与抽取风格
+        Map<String, Object> p = parseProfile(t == null ? null : t.getEntityTypesJson());
+        // 调 llm-service：填充占位符 + 补 examples + 返回成品 YAML
+        return llmService.renderExtraction(template, title, desc, subs,
+                entityTypes, str(p.get("relationTypes")), str(p.get("extractionStyle")), "中文");
+    }
+
+    /**
+     * 取抽取提示词骨架（内容在 llm-service 的 prompts/extraction_skeleton.yml）。
+     */
+    public String skeleton() {
+        return llmService.extractionSkeleton();
+    }
 
     /**
      * 取某主题"当前的实体类型清单"，三级回退。
@@ -822,7 +590,7 @@ public class PromptProfileService {
      *   1) topic.entity_types      —— V8 之后用户/LLM 敲定的素材（权威）
      *   2) entity_types_json.entityTypes —— 结构化本体里的兜底
      *   3) 旧版 extract_prompt 里的 entity_types_guidance 块 —— V8 之前的存量主题
-     *   4) defaultGuidance()       —— 内置通用清单
+     *   4) 都没有 → 返回空串，由 llm-service 用默认清单兜底
      *
      * 第 3 步是为了不把存量主题"降级"：V8 之前 LLM 提炼的物理类型写在成品
      * YAML 里，如果这里直接跳到第 4 步，用户会觉得自己的本体丢了。
@@ -830,8 +598,8 @@ public class PromptProfileService {
     // 公共方法：解析实体类型清单（三级回退）
     public String resolveEntityTypes(Topic t) {
     // 方法体开始
-        // 主题为空则返回默认清单
-        if (t == null) return defaultGuidance();
+        // 主题为空则返回空串（由 llm-service 用默认清单兜底）
+        if (t == null) return "";
         // 防御语句结束
 
         // 第一级：直接取 entity_types 字段
@@ -864,8 +632,8 @@ public class PromptProfileService {
         // 返回语句结束
         }
         // if 语句结束
-        // 第四级：返回内置默认清单
-        return defaultGuidance();
+        // 四级都没有则返回空串：llm-service 渲染时会用内置默认清单
+        return "";
     // 返回语句结束
     }
     // 方法体结束
@@ -988,7 +756,7 @@ public class PromptProfileService {
     /**
      * 保存"模板骨架"（用户自定义带占位符的模板），并重新填充落盘。
      *
-     * 若用户提交的模板里漏了某个必需键，normalizeToYml 会补齐，
+     * 若用户提交的模板里漏了某个必需键，llm-service 渲染时会补齐 examples，
      * 避免 LightRAG 侧抛 ValueError 让整次抽取失败。
      */
     // 公共方法：保存模板骨架（用户自定义模板）
@@ -1004,8 +772,8 @@ public class PromptProfileService {
         // 抛异常语句结束
         }
         // if 语句结束
-        // 模板为空则使用官方模板
-        String tpl = (template == null || template.isBlank()) ? officialTemplate() : template;
+        // 模板为空则向 llm-service 取官方骨架
+        String tpl = (template == null || template.isBlank()) ? skeleton() : template;
         // 模板选择语句结束
         // 设置模板
         t.setPromptTemplate(tpl);
@@ -1022,165 +790,6 @@ public class PromptProfileService {
     }
     // 方法体结束
 
-    /**
-     * 根据"主题名 + 主题描述 + 实体类型说明"生成一份标准三段式 YAML（成品）。
-     *
-     * 现在的语义 = officialTemplate() + fillPlaceholders()，
-     * 保留这个方法是为了兼容既有调用方（TopicController 的 GET 端点）。
-     *
-     * @param title       主题名（写进 YAML 注释，方便人看）
-     * @param description 主题描述
-     * @param guidance    实体类型清单正文（多行中文）
-     */
-    // 公共方法：构建标准三段式 YAML
-    public String buildYml(String title, String description, String guidance) {
-    // 方法体开始
-        // 调用填充占位符方法生成 YAML
-        return fillPlaceholders(officialTemplate(), title, description,
-        // return 参数换行续写
-                java.util.List.of(), guidance, null, null);
-        // 子主题/关系类型/风格为空
-    // 返回语句结束
-    }
-    // 方法体结束
-
-    /**
-     * 把用户提交的文本规范成一份合法 YAML。
-     *
-     * 两种输入形态都支持（前端只给一个 textarea，对用户友好）：
-     *   (a) 完整 YAML（含 `entity_types_guidance:` 字样）→ 原样使用
-     *   (b) 一段纯中文实体类型说明 → 用 buildYml 包成三段式
-     *
-     * 为什么要判断 (a)：高级用户可能想自己写 examples，我们不能强行覆盖。
-     */
-    // 公共方法：规范化文本为合法 YAML
-    public String normalizeToYml(String raw, String title, String description) {
-    // 方法体开始
-        // 输入为空则使用默认清单构建
-        if (raw == null || raw.isBlank()) {
-        // 判断语句开始
-            return buildYml(title, description, defaultGuidance());
-        // 返回语句结束
-        }
-        // if 语句结束
-        // 统一换行符
-        String text = raw.replace("\r\n", "\n").replace("\r", "\n");
-        // 替换语句结束
-        // 只要出现了这个 key，就认为用户提交的是完整 YAML
-        if (text.contains("entity_types_guidance:")) {
-        // 判断语句开始
-            // 但 json 模式的 examples 缺了会让 LightRAG 报 ValueError，
-            // 这里做一次"体检"：缺哪个补哪个（只补 examples，不动 guidance）
-            return ensureExamples(text);
-        // 返回语句结束
-        }
-        // if 语句结束
-        // 否则用 buildYml 包成三段式
-        return buildYml(title, description, text);
-    // 返回语句结束
-    }
-    // 方法体结束
-
-    /**
-     * 若用户手写 YAML 漏了 examples 段，补上标准示例。
-     *
-     * 背景：`resolve_entity_extraction_prompt_profile()` 会检查
-     *       “use_json 为 true 时必须存在 entity_extraction_json_examples”，
-     *       缺了直接抛 ValueError → 该次抽取全失败。
-     *       与其让用户踩坑，不如这里补一段通用示例。
-     */
-    // 私有方法：确保 YAML 包含 examples 段
-    private String ensureExamples(String yml) {
-    // 方法体开始
-        // 复制 YAML 到 StringBuilder
-        StringBuilder sb = new StringBuilder(yml);
-        // 初始化语句结束
-        // 缺少 text 模式 examples 则补上
-        if (!yml.contains("entity_extraction_examples:")) {
-        // 判断语句开始
-            // 添加 text 模式 examples 段
-            sb.append("\n\nentity_extraction_examples:\n");
-            // 添加语句结束
-            // 添加示例模板
-            sb.append("  - |\n");
-            // 添加语句结束
-            // 添加实体示例格式
-            sb.append("    entity{tuple_delimiter}<实体名>{tuple_delimiter}<实体类型>{tuple_delimiter}<实体描述>\n");
-            // 添加语句结束
-            // 添加关系示例格式
-            sb.append("    relation{tuple_delimiter}<源实体>{tuple_delimiter}<目标实体>{tuple_delimiter}<关系关键词>{tuple_delimiter}<关系描述>\n");
-            // 添加语句结束
-            // 添加完成符
-            sb.append("    {completion_delimiter}\n");
-            // 添加语句结束
-        }
-        // if 语句结束
-        // 缺少 json 模式 examples 则补上
-        if (!yml.contains("entity_extraction_json_examples:")) {
-        // 判断语句开始
-            // 添加 json 模式 examples 段
-            sb.append("\n\nentity_extraction_json_examples:\n");
-            // 添加语句结束
-            // 添加示例模板
-            sb.append("  - |\n");
-            // 添加语句结束
-            // 添加 entities 数组开始
-            sb.append("    {\"entities\": [{\"name\": \"<实体名>\", \"type\": \"<实体类型>\", ");
-            // 添加语句结束
-            // 添加实体描述
-            sb.append("\"description\": \"<实体描述>\"}], ");
-            // 添加语句结束
-            // 添加 relationships 数组开始
-            sb.append("\"relationships\": [{\"source\": \"<源实体名>\", \"target\": \"<目标实体名>\", ");
-            // 添加语句结束
-            // 添加关系描述
-            sb.append("\"keywords\": \"<关系关键词>\", \"description\": \"<关系描述>\"}]}\n");
-            // 添加语句结束
-        }
-        // if 语句结束
-        // 返回补全后的 YAML
-        return sb.toString();
-    // 返回语句结束
-    }
-    // 方法体结束
-
-    /**
-     * 内置中文通用实体类型清单（LLM 不可用时的兜底）。
-     *
-     * 之所以内置而不是读 `_default.yml`：容器里的 `_default.yml` 未必存在，
-     * 而且它的类型偏英文/通用（Person/Concept/...），中文语料下识别率一般。
-     *
-     * 只给「类型清单」本身，不含"请识别实体…抽取要求"这类指令 ——
-     * 那些指令由 officialTemplate() 承载，这里再写一遍会重复。
-     */
-    // 公共方法：返回内置中文通用实体类型清单
-    public String defaultGuidance() {
-    // 方法体开始
-        // 返回类型清单：逐行字符串拼接（每条类型单独一行，便于逐条注释）
-        return
-                // 人物：覆盖真实/虚构个体
-                "- 人物：真实或虚构的个人（含字号、别称、身份）\n" +
-                // 地点：覆盖行政区划与自然地理
-                "- 地点：地理位置（国家、城市、山川、建筑、场所）\n" +
-                // 组织：覆盖各类机构团体
-                "- 组织：机构、团体、部门、企业、学校\n" +
-                // 作品：覆盖文献与文艺作品
-                "- 作品：书籍、论文、文章、诗词、影视、法规、标准\n" +
-                // 事件：覆盖历史与当下发生的事
-                "- 事件：历史事件、会议、实验、竞赛、节庆\n" +
-                // 概念：覆盖抽象理论与思想
-                "- 概念：理论、原理、定理、定义、思想、方法论\n" +
-                // 技术：覆盖方法与工具链
-                "- 技术：方法、工艺、算法、流程、工具链\n" +
-                // 物产：覆盖实体材料与生物
-                "- 物产：材料、器件、动植物、产品、样品\n" +
-                // 数据：覆盖可量化的指标参数
-                "- 数据：指标、参数、数值、统计量、公式\n" +
-                // 时间：最后一行不带换行，保持与原文本块一致的结尾
-                "- 时间：年份、年代、时期、阶段";
-    // return 语句结束
-    }
-    // 方法体结束
 
     // ========================================================================
     // 三、LLM：从主题描述提炼实体类型清单
@@ -1189,68 +798,13 @@ public class PromptProfileService {
     /**
      * 让 LLM 根据主题名 + 描述，产出"该领域应该关注哪些实体类型"的中文清单。
      *
-     * 输出直接喂给 buildYml 的 guidance 参数，所以要求：
-     *   - 纯文本、每行一个类型、`- 类型名：解释` 格式
-     *   - 不要 markdown 代码块（会被 YAML 块标量当成正文，虽然不致命但难看）
-     *
-     * 失败兜底：返回 defaultGuidance()，保证调用方永远拿到可用内容。
+     * 提示词在 llm-service 的 prompts/suggest_entity_types.txt；
+     * 这里只转发数据，失败直接抛错（不静默用兜底清单，避免掩盖 AI 服务故障）。
      */
     // 公共方法：让 LLM 提炼实体类型清单
     public String suggestGuidance(String title, String description) {
-    // 方法体开始
-        // try 块：LLM 调用异常兜底
-        try {
-        // try 体开始
-            // 构建提示词
-            String q = "你是一个知识图谱本体设计助手。\n" +
-            // 拼接语句续写
-                    "主题名：" + (title == null ? "" : title) + "\n" +
-                    // 拼接主题名
-                    "主题描述：" + (description == null ? "" : description) + "\n\n" +
-                    // 拼接主题描述
-                    "请为该主题设计一套实体类型（8-12 个），用于后续从文档中抽取实体。\n" +
-                    // 拼接要求
-                    "输出格式（严格遵守，纯文本，不要代码块、不要编号、不要额外说明）：\n" +
-                    // 拼接格式说明
-                    "- 类型名：该类型包含什么（一句话）\n" +
-                    // 拼接格式示例
-                    "- 类型名：该类型包含什么（一句话）\n" +
-                    // 拼接格式示例
-                    "…\n\n" +
-                    // 拼接省略号
-                    "只输出类型清单本身，不要写「请从文本中识别实体」之类的指令句" +
-                    // 拼接限制说明
-                    "（指令由固定模板承载，你只负责类型清单）。";
-            // 拼接结束
-            // 调用 LLM 快速对话
-            String out = llmClient.quickChat(q);
-            // 调用语句结束
-            // 输出为空则返回默认清单
-            if (out == null || out.isBlank()) return defaultGuidance();
-            // 返回语句结束
-
-            // 去掉 LLM 偶尔包上的 ``` 代码围栏
-            String cleaned = out.trim()
-            // trim 语句续写
-                    .replaceAll("^```[a-zA-Z]*\\n", "")
-                    // 去除开头代码围栏
-                    .replaceAll("\\n```$", "")
-                    // 去除结尾代码围栏
-                    .trim();
-            // trim 语句结束
-            // 清空则返回默认清单
-            return cleaned.isEmpty() ? defaultGuidance() : cleaned;
-            // 返回语句结束
-        } catch (Exception e) {
-        // catch 体开始：LLM 调用异常
-            // 记警告日志
-            log.warn("[PromptProfile] LLM 提炼实体类型失败，用内置兜底: {}", e.getMessage());
-            // 日志语句结束
-            // 返回默认清单
-            return defaultGuidance();
-        // 返回语句结束
-        }
-        // try-catch 语句结束
+        // 空结果由 llm-service 视为上游故障抛错，这里不再做本地兜底
+        return llmService.suggestEntityTypes(title, description);
     }
     // 方法体结束
 
@@ -1368,32 +922,6 @@ public class PromptProfileService {
     // ========================================================================
     // 五、小工具
     // ========================================================================
-
-    /**
-     * 字面量替换占位符（不用 String.replaceAll —— 后者会把替换串里的
-     * `$` / `\` 当成正则反向引用，实体描述里出现美元符号就会抛异常）。
-     */
-    // 私有静态方法：字面量替换占位符
-    private static String replace(String text, String placeholder, String value) {
-    // 方法体开始
-        // 文本为空则返回 null
-        if (text == null) return null;
-        // 返回语句结束
-        // 使用 String.replace 进行字面量替换
-        return text.replace(placeholder, value == null ? "" : value);
-    // 返回语句结束
-    }
-    // 方法体结束
-
-    /** null → 空串。 */
-    // 私有静态方法：null 转空串
-    private static String nz(String s) {
-    // 方法体开始
-        // null 则返回空串，否则返回原值
-        return s == null ? "" : s;
-    // 返回语句结束
-    }
-    // 方法体结束
 
     /** 取字符串（null → 空串）。 */
     // 私有静态方法：对象转字符串
@@ -1568,47 +1096,6 @@ public class PromptProfileService {
     }
     // 方法体结束
 
-    /** 把多行文本整体缩进 n 个空格（用于 YAML 块标量 `|` 的子内容）。 */
-    // 私有静态方法：多行文本缩进
-    private static String indentBlock(String text, int n) {
-    // 方法体开始
-        // 生成缩进空格
-        String pad = " ".repeat(n);
-        // repeat 语句结束
-        // 新建 StringBuilder
-        StringBuilder sb = new StringBuilder();
-        // 初始化语句结束
-        // 遍历每一行（保留空行）
-        for (String line : text.replace("\r\n", "\n").split("\n", -1)) {
-        // 循环体开始
-            // 空行则只加换行符
-            if (line.isEmpty()) {
-            // 判断语句开始
-                sb.append('\n');
-                // 添加语句结束
-            } else {
-            // else 体开始
-                // 非空行则加缩进 + 内容 + 换行
-                sb.append(pad).append(line).append('\n');
-                // 添加语句结束
-            }
-            // if-else 语句结束
-        }
-        // 循环体结束
-        // 返回缩进后的文本
-        return sb.toString();
-    // 返回语句结束
-    }
-    // 方法体结束
-
-    /** 去掉换行（写进 YAML 注释时用，否则注释会被截断成多行非法结构）。 */
-    // 私有静态方法：多行文本转单行
-    private static String oneLine(String s) {
-    // 方法体开始
-        // null 则返回空串，否则替换换行符为空格
-        return s == null ? "" : s.replace("\r", " ").replace("\n", " ").trim();
-    // 返回语句结束
-    }
     // 方法体结束
 
     /**

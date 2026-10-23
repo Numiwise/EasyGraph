@@ -129,6 +129,8 @@ public class DocController {
     private final DocSearchService docSearchService;
     // 依赖注入：LightRAG 客户端，用于调用 LightRAG 接口（上传/删除文档/查询）
     private final LightRagClient lightragClient;
+    // 依赖注入：llm-service 客户端（文档归类等 AI 能力，提示词在 Python 侧）
+    private final com.lightrag.easygraph.client.LlmServiceClient llmService;
     // 依赖注入：从配置文件读取 LightRAG 单例 workspace 名称
     private final String singleWorkspace;
     /**
@@ -195,7 +197,9 @@ public class DocController {
                          // 续行参数：ES 索引服务，删除文档时同步清理索引
                          com.lightrag.easygraph.search.DocIndexService docIndexService,
                          // 续行参数：主题业务层，上传时兜底创建系统子主题
-                         com.lightrag.easygraph.service.topic.TopicService topicService) {
+                         com.lightrag.easygraph.service.topic.TopicService topicService,
+                         // 续行参数：llm-service 客户端，文档归类等 AI 能力走它
+                         com.lightrag.easygraph.client.LlmServiceClient llmService) {
         // 把注入的参数保存到实例字段，供后续方法使用
         this.topicFileMapper = topicFileMapper;
         // 保存文件存储服务句柄
@@ -234,6 +238,8 @@ public class DocController {
         this.docIndexService = docIndexService;
         // 保存主题业务层句柄
         this.topicService = topicService;
+        // 保存 llm-service 客户端句柄
+        this.llmService = llmService;
     // 构造器结束：全部依赖与配置已固定，实例化后只读使用
     }
 
@@ -2632,7 +2638,7 @@ public class DocController {
      * GET /api/docs/suggest-subtopic —— AI 辅助决定子主题。
      *
      * 让 LLM 在该主题的子主题列表里挑一个最匹配文档的。
-     * 走 LightRAG 的 simpleLLM（壳侧LLM 出口，见 LlmClient）。
+     * 走 llm-service 的 /llm/prompt/classify-document（提示词在 Python 侧）。
      *
      * 入参 query：{topicId, filename, content?}
      * 响应：{ok, suggested, reason}
@@ -2662,64 +2668,25 @@ public class DocController {
                 return resp;
             // if 块结束：无候选时已提前返回
             }
-            // 构造 prompt：让 LLM 在子主题列表里挑一个最匹配的
-            StringBuilder opts = new StringBuilder();
-            // 把每个子主题压成一行 "- id=.., name=.., desc=.."
+            // 候选列表：id / name / description，交给 llm-service 组织提示词
+            List<Map<String, String>> options = new ArrayList<>();
             for (var st : subs) {
-                // 拼接子主题信息
-                opts.append("- id=").append(st.getId()).append(", name=").append(st.getName())
-                    // 续行：描述为空时给空串，避免 prompt 里出现 null
-                    .append(", desc=").append(st.getDescription() == null ? "" : st.getDescription())
-                    // 续行：每条一行，方便 LLM 逐行阅读
-                    .append("\n");
-            // for 循环结束：选项文本已拼好
+                Map<String, String> o = new LinkedHashMap<>();
+                o.put("id", st.getId());
+                o.put("name", st.getName() == null ? "" : st.getName());
+                o.put("description", st.getDescription() == null ? "" : st.getDescription());
+                options.add(o);
             }
-            // 构造提示词
-            String prompt = "你需要根据文档名（" + filename + "）和片段（" + (content == null ? "" : content.substring(0, Math.min(300, content.length()))) +
-                    // 续行：正文片段最多截 300 字，控制 token 成本
-                    "），从下列子主题里选最贴切的一个。\n" +
-                    // 续行：拼上候选子主题列表
-                    "子主题列表：\n" + opts +
-                    // 续行：限定输出格式，便于下面用正则解析
-                    "\n只返回形如 id=xxx@id 的行（不要其它内容）。";
-            // LLM 的原始回答
-            String answer;
-            // try 包住 LLM 调用：模型服务不可用时不阻断，降级为空答案
-            try {
-                // 调用 LightRAG 的 simpleLLM 接口
-                answer = lightragClient.simpleLLM(prompt, 60);
-            // catch 分支：LLM 失败就返回空建议，前端自行回退到默认子主题
-            } catch (Exception ex) {
-                // LLM 调用失败
-                answer = "";
-            // catch 块结束：answer 保持空串，下面解析不出建议
-            }
-            // 解析 LLM 答案
-            String suggested = "";
-            // 正则表达式提取 id
-            java.util.regex.Pattern p = java.util.regex.Pattern.compile("id=([\\w_\\-]+)");
-            // 在回答里找第一个 id=xxx
-            var m = p.matcher(answer);
-            // 命中就取第 1 组作为候选子主题 id
-            if (m.find()) suggested = m.group(1);
-            // 兜底：答案必须是子主题之一
-            final var subList = subs;
-            // lambda 要求 effectively final，先复制一份
-            final String sugg = suggested;
-            // 有候选才需要校验合法性
-            if (!suggested.isBlank()) {
-                // 验证建议的子主题 id 是否在列表中
-                boolean valid = subList.stream().anyMatch(s -> s.getId().equals(sugg));
-                // 不在列表里说明模型幻觉，丢弃建议
-                if (!valid) suggested = "";
-            // if 块结束：suggested 只剩合法 id 或空串
-            }
-            // AI 辅助成功（哪怕没给出建议也是成功）
+            // 提示词与解析都在 llm-service（prompts/classify_document.txt）；
+            // 返回的 id 已在 Python 侧校验过属于候选列表，Java 不再做正则解析
+            String suggested = llmService.classifyDocument(
+                    filename, content == null ? "" : content, options);
+            // AI 辅助成功（模型没给出有效建议也是成功，suggested 为空串）
             resp.put("ok", true);
-            // 建议的子主题 id，空串表示模型没给出有效建议
+            // 建议的子主题 id
             resp.put("suggested", suggested);
-            // 原始回答，便于前端展示"AI 为什么这么选"
-            resp.put("reason", answer);
+            // 给前端展示一句选择结果（模型原始输出不再回传，避免暴露提示词细节）
+            resp.put("reason", suggested.isEmpty() ? "AI 未给出有效建议" : "AI 选择子主题 " + suggested);
         // catch 分支：整体异常转结构化错误
         } catch (Exception e) {
             // AI 辅助失败

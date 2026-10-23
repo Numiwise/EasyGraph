@@ -4,8 +4,8 @@
 # 主题范围解析（查 MySQL 的 topic_binding）、落库与可观测；本端点只跑 AI 子管道，
 # 顺序是 过滤 → 合并 → 重排 → 拼提示词 → 流式生成。
 #
-# 请求体字段与 Java 侧 AnswerRequest 一一对齐，其中 system_template 由 Java 渲染好，
-# 里面带 <<ENTITIES>> / <<RELATIONS>> / <<CONTEXT>> 三个占位符，证据由本服务填。
+# 请求体字段与 Java 侧一致：Java 只传主题元数据与召回结果，
+# 回答提示词由本服务从 app/prompts/answer_system.txt 渲染（Java 不持有提示词）。
 #
 # 响应是 NDJSON（每行一个 JSON 对象），帧类型：
 #   stage / references / evidence / delta / error / stream_end。
@@ -48,8 +48,8 @@ class AnswerRequest(BaseModel):
 
     # 用户问题（必填，缺了 FastAPI 直接返回 422）
     question: str
-    # Java 渲染好的提示词模板（含证据占位符）
-    system_template: str = ""
+    # 用户所选主题（Java 只传元数据）：[{id, title, description}]
+    topics: list[dict[str, Any]] = Field(default_factory=list)
     # 多轮历史，元素形如 {"role": "user"/"assistant", "content": "..."}
     history: list[dict[str, Any]] = Field(default_factory=list)
     # LightRAG 原始召回的文档片段
@@ -67,6 +67,10 @@ class AnswerRequest(BaseModel):
     allowed_entity_keys: list[str] = Field(default_factory=list)
     # 主题内的关系 key 白名单（两端排序后用 U+0001 拼接）
     allowed_relation_keys: list[str] = Field(default_factory=list)
+    # 采样温度（用户可调）；null 用服务端默认值
+    temperature: float | None = None
+    # 最终进入提示词的片段条数（用户可调）；null 用默认值
+    top_k: int | None = None
 
 
 # POST /llm/answer/stream：唯一入口，用 POST 是因为请求体里有召回结果，GET 放不下

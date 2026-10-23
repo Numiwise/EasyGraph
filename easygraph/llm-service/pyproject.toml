@@ -28,16 +28,8 @@ dependencies = [
     "langchain-openai>=0.1.7",
     # langgraph：把多步 LLM 流程编排成状态图（节点 + 边 + 状态合并）
     "langgraph>=0.2.60",
-    # asyncpg：异步 PostgreSQL 驱动，查 LightRAG 的 KV/文档状态表
-    "asyncpg>=0.29.0",
-    # PyYAML：读取 prompt 模板等 YAML 配置文件
-    "PyYAML>=6.0",
-    # tenacity：重试装饰器，LLM 调用失败时按退避策略重试
-    "tenacity>=8.2.3",
     # structlog：结构化日志，输出带字段的 JSON 便于检索
     "structlog>=24.1.0",
-    # rank-bm25：纯 Python 的 BM25 实现，做关键词召回
-    "rank-bm25>=0.2.2",
 # 运行期依赖数组结束
 ]
 

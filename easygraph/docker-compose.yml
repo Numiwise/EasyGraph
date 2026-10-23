@@ -522,32 +522,10 @@ services:
       - ../.env
     # environment 覆盖内网地址与固定参数（优先级高于 env_file）
     environment:
-      # 与 LightRAG 相同的 workspace，保证代理层读写的是同一分区数据
-      LIGHTRAG_WORKSPACE: "all_topics"
-      # LightRAG 的 API 地址，用服务名 + 内网端口
+      # LightRAG 的 API 地址，用服务名 + 内网端口（只用于健康探活）
       LIGHTRAG_BASE_URL: http://lightrag:9621
-      # 向量库地址：langgraph 流程里做语义检索时用
-      QDRANT_URL: http://qdrant:6333
-      # 图数据库 Bolt 地址
-      NEO4J_URI: bolt://neo4j:7687
-      # 图数据库账号
-      NEO4J_USERNAME: neo4j
-      # 图数据库密码，与 neo4j 服务保持一致
-      NEO4J_PASSWORD: ${NEO4J_PASSWORD:-LightRAG2026neo4j}
-      # PG 主机（服务名）
-      PG_HOST: postgres
-      # PG 容器内网端口
-      PG_PORT: 5432
-      # PG 账号
-      PG_USER: ${PG_USER:-lightrag}
-      # PG 密码
-      PG_PASSWORD: ${PG_PASSWORD:-LightRAG2026pg}
-      # PG 库名
-      PG_DATABASE: ${PG_DB:-lightrag}
-      # Redis 连接串，用于缓存/会话状态
-      REDIS_URI: redis://redis:6379
-      # 提示词目录：只读挂载同一个卷，保证读到的提示词与壳写入的一致
-      LIGHTRAG_PROMPT_DIR: /var/lightrag/prompts
+      # 说明：本服务不访问 MySQL/Neo4j/Qdrant/Redis/PG，业务数据读写全在 Java
+      # 注意：提示词已内置在镜像的 app/prompts/，不再从共享卷读取
       # 工作目录：放在自己的卷里，存运行期缓存（与 LightRAG 的数据目录分开）
       LIGHTRAG_WORKING_DIR: /var/lightrag/rag_storage
       # 输入文件目录：与工作目录同处一个卷，导入时使用
@@ -555,10 +533,8 @@ services:
       # 日志回写目标：Java 壳的 /api/admin/log（必须带 /api 前缀）
       # 服务名 backend + 容器端口 11450，日志统一进壳的日志表方便页面展示
       LLM_SERVICE_JAVA_BACKEND_URL: "http://backend:11450/api"
-    # 卷挂载：提示词只读、其余运行数据可写
+    # 卷挂载：只挂运行数据卷；提示词随镜像分发
     volumes:
-      # :ro 表示只读，避免 llm-service 误改壳维护的提示词文件
-      - easygraph_prompts:/var/lightrag/prompts:ro
       # 独立卷存放运行期缓存/中间文件，与 LightRAG 自身存储解耦
       - easygraph_llm_storage:/var/lightrag
     # 加入统一网络
@@ -657,12 +633,8 @@ services:
       # LLM 出口：经 llm-service，不再直连模型
       # 壳调 FastAPI 编排服务的根地址（不带 /v1）
       LIGHTRAG_LLM_SERVICE_BASE_URL: http://llm-service:8000
-      # ★ 关键：覆盖 .env 里的厂商地址，让 Java 侧所有 LLM 调用（langchain4j / simpleLLM）
-      #   都打到 llm-service 的 OpenAI 兼容代理；真 key 只保留在 llm-service 容器里
-      # langchain4j 的 base-url，必须带 /v1
-      LLM_BINDING_HOST: http://llm-service:8000/v1
-      # 代理要求的内部令牌，真实厂商 key 不下发到壳
-      LLM_BINDING_API_KEY: ${INTERNAL_LLM_TOKEN:-internal-llm}
+      # 壳不再直连任何模型：所有 LLM/提示词/重排都由 llm-service 处理，
+      # 因此这里不需要 LLM_BINDING_HOST / LLM_BINDING_API_KEY。
       # LightRAG（图检索 + 实体关系抽取）
       # LightRAG API 地址，召回请求发这里
       LIGHTRAG_SINGLE_BASE_URL: http://lightrag:9621

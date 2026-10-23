@@ -40,7 +40,10 @@ from langgraph.graph import END, StateGraph
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 # 统一 LLM 客户端工厂：模型名、地址、超时都由环境变量决定
-from app.clients.openai_chat import get_chat_model
+# 提示词仓库：回答模板来自 app/prompts/answer_system.txt，本文件不内联提示词
+from app import prompt_store as prompts
+# 按用户温度取客户端（bind 不影响单例）
+from app.graphs.prompt_simple import get_chat_model_for
 # 已有的重排实现（RRF + cross-encoder + 阈值），全服务只此一处
 from app.retrieval.rerank import rerank_chunks
 
@@ -49,14 +52,6 @@ log = logging.getLogger(__name__)
 
 # 关系 key 内部连接符，与 Java TopicBindingService.REL_JOIN 保持一致（两端必须完全相同）
 REL_JOIN = "\u0001"
-
-# 提示词里留给本管道填充的占位符（Java 只注入主题段与问题，证据段在这里填）
-# 实体表占位符
-TOKEN_ENTITIES = "<<ENTITIES>>"
-# 关系表占位符
-TOKEN_RELATIONS = "<<RELATIONS>>"
-# 证据片段占位符
-TOKEN_CONTEXT = "<<CONTEXT>>"
 
 
 # 子管道状态：Java 拼好输入字段，各节点逐步补上过滤/重排/提示词/答案
@@ -67,8 +62,8 @@ class AnswerState(TypedDict, total=False):
     # 输入
     # 用户这一轮的问题
     question: str
-    # Java 渲染好的提示词模板，含三个证据占位符
-    system_template: str
+    # 用户所选主题（Java 只传元数据，不传提示词）：[{id, title, description}]
+    topics: list[dict[str, Any]]
     # 多轮历史，元素形如 {"role": "user"/"assistant", "content": "..."}
     history: list[dict[str, Any]]
     # LightRAG 原始召回的文档片段
@@ -98,6 +93,10 @@ class AnswerState(TypedDict, total=False):
     prompt: str
     # 生成结果（完整答案）；节点返回的 key 必须在 state 里声明，否则 langgraph 拒绝更新
     answer: str
+    # 用户可调：采样温度（None 用服务端默认）
+    temperature: float
+    # 用户可调：最终进入提示词的片段条数（None 用默认 10）
+    top_k: int
 
 
 # 帧推送工具：把一帧交给 langgraph 的 custom stream，路由层据此逐帧下发
@@ -248,8 +247,14 @@ async def rerank_node(state: AnswerState) -> dict[str, Any]:
            # 候选数就是本次重排的输入规模
            "note": f"{len(chunks)} 条候选"})
     # 有候选才调重排：空列表直接给空结果，省一次模型调用；
-    # top_k=10 是"提示词 token 预算"与"证据充分性"的折中
-    ranked = await rerank_chunks(state.get("question", ""), chunks, top_k=10) if chunks else []
+    # top_k 由用户设置（默认 8~10），夹到 1~20 防止一次塞太多片段
+    try:
+        top_k = max(1, min(int(state.get("top_k") or 10), 20))
+    except (TypeError, ValueError):
+        # 脏参数退化成默认值，不能让一次重排因为参数问题整体失败
+        top_k = 10
+    # 重排入口：llm-service 统一用 cross-encoder
+    ranked = await rerank_chunks(state.get("question", ""), chunks, top_k=top_k) if chunks else []
     # 引用：从最终 chunk 反推来源文件（去重，保持首次出现顺序）
     refs: dict[str, dict[str, Any]] = {}
     # 按重排后的顺序遍历，越靠前说明越相关，引用也越靠前
@@ -276,9 +281,9 @@ async def rerank_node(state: AnswerState) -> dict[str, Any]:
     return {"ranked_chunks": ranked}
 
 
-# 节点 4：把证据填进 Java 渲染好的模板，占位符替换完就是最终 system prompt
+# 节点 4：把主题与证据填进提示词模板（模板由本服务的 prompts/answer_system.txt 提供）
 def build_prompt_node(state: AnswerState) -> dict[str, Any]:
-    """节点 4：把证据填进 Java 传来的提示词模板。"""
+    """节点 4：渲染回答提示词（主题 + 问题 + 实体 + 关系 + 片段）。"""
     # 实体来自过滤节点（已按主题裁剪）
     entities = state.get("filtered_entities") or []
     # 关系同来源
@@ -307,21 +312,39 @@ def build_prompt_node(state: AnswerState) -> dict[str, Any]:
     # 片段块：编号即引用角标（[1][2]...），与 references 帧的顺序一致
     ctx_lines = [f"[{i+1}] {c.get('content') or c.get('text','')}" for i, c in enumerate(chunks)]
 
-    # Java 渲染的模板原样取出，只做占位符替换，版式统一由 Java 管
-    template = state.get("system_template") or ""
-    # 依次填实体段 / 关系段 / 证据段
-    prompt = (template
-              # 实体段：表头占 2 行，长度 >2 才算真有数据，否则写"（无）"防止模型把表头当证据
-              .replace(TOKEN_ENTITIES, "\n".join(ent_lines) if len(ent_lines) > 2 else "（无）")
-              # 关系段：判定规则同上
-              .replace(TOKEN_RELATIONS, "\n".join(rel_lines) if len(rel_lines) > 2 else "（无）")
-              # 证据段：无片段时也要占位，避免模板里留下未替换的占位符
-              .replace(TOKEN_CONTEXT, "\n".join(ctx_lines) if ctx_lines else "（无）"))
+    # 主题段：标题 + 描述（描述来自 Java 创建主题时保存的元数据）
+    # 未选主题时明确写"全图检索"，避免模型自行假设主题边界
+    topics = state.get("topics") or []
+    topic_lines = []
+    for t in topics:
+        # 标题缺省用 id 兜底，至少让模型知道这是哪个主题
+        title = str(t.get("title") or t.get("id") or "").strip()
+        if not title:
+            continue
+        # 标题行带 id，便于回答里点名主题时对照
+        topic_lines.append(f"### {title}（{t.get('id','')}）")
+        desc = str(t.get("description") or "").strip()
+        if desc:
+            topic_lines.append(desc)
+    topics_block = "\n".join(topic_lines) if topic_lines else "（未指定主题，按全图检索）"
 
-    # 证据帧：前端右侧子图只展示真正进入生成阶段的实体/关系
+    # 统一从提示词文件渲染：Java 不再参与任何提示词拼装
+    prompt = prompts.render(
+        "answer_system.txt",
+        topics=topics_block,
+        question=state.get("question") or "",
+        # 表头占 2 行，长度 >2 才算真有数据，否则写"（无）"防止模型把表头当证据
+        entities="\n".join(ent_lines) if len(ent_lines) > 2 else "（无）",
+        relations="\n".join(rel_lines) if len(rel_lines) > 2 else "（无）",
+        context="\n".join(ctx_lines) if ctx_lines else "（无）",
+    )
+
+    # 证据帧：前端右侧子图与日志页只展示真正进入生成阶段的证据
     _emit({"type": "evidence",
            # 只推过滤后的，不推原始召回，否则子图会冒出一堆主题外节点
-           "evidence": {"entities": entities, "relations": relations}})
+           "evidence": {"entities": entities, "relations": relations,
+                        # chunk 一并回传：日志页要展示每个回答用了哪些片段、来自哪篇文档
+                        "chunks": chunks}})
     # 进度帧：提示词组装阶段
     _emit({"type": "stage", "stage": "building_prompt", "label": "组织提示词",
            # 片段条数即本次回答的引用上限
@@ -335,8 +358,8 @@ def build_prompt_node(state: AnswerState) -> dict[str, Any]:
 # 节点 5：astream 流式生成，每个 delta 立刻推帧，同时累积完整答案供 Java 落库
 async def generate_node(state: AnswerState) -> dict[str, Any]:
     """节点 5：流式生成（每个 delta 立刻推给调用方）。"""
-    # 取统一封装的 chat 客户端（OpenAI 兼容协议，模型名与超时由环境变量决定）
-    chat = get_chat_model()
+    # 按用户温度取客户端（bind 只影响这次生成，不改全局单例）
+    chat = get_chat_model_for(state.get("temperature"))
     # 系统消息就是上一步拼好的"模板 + 证据"；缺失时给空串，避免消息构造报错
     messages: list[Any] = [SystemMessage(content=state.get("prompt") or "")]
     # 历史按原顺序转成 langchain 消息对象
@@ -346,6 +369,11 @@ async def generate_node(state: AnswerState) -> dict[str, Any]:
         # 空正文没有信息量，部分模型还会因空消息直接报错
         if not text:
             # 跳过这条历史
+            continue
+        # 会话摘要：Java 只传摘要正文，这里用提示词模板包装成系统消息
+        if str(m.get("role")) == "system":
+            messages.append(SystemMessage(
+                content=prompts.render("memory_summary.txt", summary=text)))
             continue
         # 模型自己的旧回答用 AIMessage，其余角色一律当用户消息
         messages.append(AIMessage(content=text) if str(m.get("role")) == "assistant"

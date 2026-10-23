@@ -40,12 +40,9 @@ RUN pip install --no-cache-dir --upgrade pip \
         langchain>=0.1.20 \
         # langchain 的 OpenAI 兼容适配层，项目用它对接统一的模型出口
         langchain-openai>=0.1.7 \
-        # 有状态工作流编排库：把召回、重排、生成串成可控的图结构
-        langgraph>=0.0.60 \
-        # YAML 解析，用于读取主题级提示词 profile
-        PyYAML>=6.0 \
-        # BM25 关键词检索实现，混合检索中的字面匹配部分靠它
-        rank-bm25>=0.2.2 \
+        # 有状态工作流编排库：把过滤、重排、生成串成可控的图结构
+        # 注意与 pyproject.toml 保持一致：>=0.2.60 才支持 get_stream_writer / custom 流
+        "langgraph>=0.2.60" \
         # 结构化日志库，输出可被 Java 壳收集的日志
         structlog>=24.1.0
 
