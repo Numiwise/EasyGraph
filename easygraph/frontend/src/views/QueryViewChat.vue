@@ -61,12 +61,6 @@
           </el-radio-group>
         </section>
 
-        <!-- 管道面板：流式期间显示 Java / LightRAG / AI 子管道三车道进度 -->
-        <ProgressSteps :steps="steps" :stage-keys="stageKeys" :active="stepIdx"
-                       :show="streaming || stageEvents.length > 0"
-                       :events="stageEvents" :elapsed="waitSec"
-                       :loading="streaming" :lightrag="lightragStatus" />
-
         <!-- 消息列表：v-for 渲染 messages 数组；key 用索引（消息只追加不重排，安全） -->
         <div class="qc-messages" ref="msgBox">
           <div v-for="(m, i) in messages" :key="i" :class="['qc-msg', m.role]">
@@ -115,11 +109,18 @@
         </p>
       </main>
 
-      <!-- 右侧：证据子图（EvidenceSubgraph） -->
+      <!-- 右侧：管道面板 + 证据子图（上下排列，管道在上且可折叠） -->
       <aside class="qc-side">
-        <h4>证据子图（本次回答）</h4>
-        <!-- evidence 来自流的 evidence 帧；为 null 时组件显示空态 -->
-        <EvidenceSubgraph :data="evidence" :empty="!evidence" />
+        <!-- 管道面板：宽度更大、可折叠；等待时自动展开，答完自动收起让位给子图 -->
+        <ProgressSteps :steps="steps" :stage-keys="stageKeys" :active="stepIdx"
+                       :show="streaming || stageEvents.length > 0"
+                       :events="stageEvents" :elapsed="waitSec"
+                       :loading="streaming" :lightrag="lightragStatus" />
+        <section class="qc-evidence">
+          <h4>走过的子图</h4>
+          <!-- evidence 来自流的 evidence 帧；为 null 时组件显示空态 -->
+          <EvidenceSubgraph :data="evidence" :empty="!evidence" />
+        </section>
       </aside>
     </div>
   </div>
@@ -273,7 +274,7 @@ function onTopicToggle(id) {
 
 // ===== 发送 =====
 /**
- * onSend —— 主流程：POST /api/chat/stream，手工解析 NDJSON 流。
+ * onSend —— 主流程：POST /api/chat/stream，手工解析 SSE 流（每帧 "data: {json}"）。
  * 流程：校验 → 推 user 消息 → fetch 流式响应 → 逐行 JSON.parse 分帧处理
  *      （delta 累积 / evidence 更新子图 / meta 记 qaId / error 弹错 / stream_end 落消息）
  * 出错后果：网络中断走 catch 弹错；单行解析失败被吞（心跳等非 JSON 行属正常）。
@@ -338,7 +339,7 @@ async function onSend() {
     // 请求 + 读流的全过程都可能抛错（断网、流中断），统一由外面的 catch 兜底
     try {
         // ：调 /api/chat/stream POST，body={query, mode, topicIds}；后端已支持 topicIds 多选
-        // Accept: text/event-stream 告诉服务端要流式响应（其实是 NDJSON 行协议）
+        // Accept: text/event-stream 告诉服务端要 SSE 流式响应（后端 produces 也声明了 SSE）
         const url = `/api/chat/stream?topicIds=${selectedTopicIds.value.join(',')}` +
             // 第二段拼检索模式；encodeURIComponent 防止模式值里的特殊字符破坏 query
             `&mode=${encodeURIComponent(selectedMode.value)}`;
@@ -370,7 +371,7 @@ async function onSend() {
         // acc：AI 回答全文累积器（delta 帧不断追加）
         let acc = '';
 
-        // 持续读流直到 done；每块可能含 0~N 行 NDJSON
+        // 持续读流直到 done；每块可能含 0~N 行 SSE
         while (true) {
             // 读一块字节；value 是 Uint8Array，done=true 表示服务端已结束
             const { value, done } = await reader.read();
@@ -378,15 +379,22 @@ async function onSend() {
             if (done) break;
             // 字节流式解码成字符串追加到缓冲区（多字节字符跨块时会暂存半个，不会乱码）
             buf += decoder.decode(value, { stream: true });
-            // NDJSON 按 \n 切行：只要 buf 里还有完整行就继续处理
+            // 后端返回的是 SSE（produces=text/event-stream），按 \n 切行
             let nl;
             // indexOf 返回 -1 说明剩下的还是半行，留到下一次读块再拼
             while ((nl = buf.indexOf('\n')) !== -1) {
                 // 切出这一行并去首尾空白（Windows 换行会残留 \r）
-                const line = buf.slice(0, nl).trim();
+                const raw = buf.slice(0, nl).trim();
                 // 缓冲区前移，把已经消费掉的行去掉
                 buf = buf.slice(nl + 1);
-                // 空行（心跳 / 分隔符）直接跳过，不当作帧
+                // 空行（SSE 帧分隔符 / 心跳）直接跳过，不当作帧
+                if (!raw) continue;
+                // SSE 还可能有 event: / id: / retry: / 注释行，本协议只用 data:
+                // 不剥掉 "data:" 前缀会导致 JSON.parse 全部失败，表现为"页面什么都不出来"
+                if (!raw.startsWith('data:')) continue;
+                // 去掉 "data:" 这 5 个字符并 trim，得到纯 JSON 文本
+                const line = raw.slice(5).trim();
+                // 空 data 帧（心跳）没有解析价值
                 if (!line) continue;
                 // 单行解析失败不该影响后续帧，所以每行单独 try
                 try {
@@ -759,13 +767,26 @@ function openTab(path) {
     background: #fff;
     border-radius: 8px;
     box-shadow: 0 2px 8px rgba(0,0,0,0.04);
-    padding: 16px;
-    overflow-y: auto;
+    /* 上下两段：管道面板（自适应高度）+ 子图（占满剩余） */
+    padding: 12px;
     display: flex;
     flex-direction: column;
+    gap: 10px;
+    /* 整栏不滚动：滚动交给子图区，管道面板永远钉在顶部可见 */
+    overflow: hidden;
 }
-.qc-side h4 {
-    margin: 0 0 12px;
+/* 管道面板：不参与剩余高度分配，高度由自身内容决定（可折叠） */
+.qc-side :deep(.pp) { flex: 0 0 auto; margin: 0; }
+/* 子图区：吃掉剩余高度，内容超出时内部滚动 */
+.qc-evidence {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: auto;
+}
+.qc-evidence h4 {
+    margin: 0 0 8px;
     font-size: 14px;
     color: #1e293b;
 }

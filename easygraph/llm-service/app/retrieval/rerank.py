@@ -231,7 +231,7 @@ async def rerank_chunks(
     #   _recall_labels 命中的召回路（溯源用）
     #
     # 出错后果：本函数自身不抛异常（reranker 失败已内部降级），
-    # 最多返回空列表 / 1 条兜底证据，build_prompt 仍能拼出可用的 prompt。
+    # 最多返回空列表 / 极少证据，build_prompt 仍能拼出可用的 prompt。
     # 读配置（阈值、条数、融合权重都来自 settings）
     s = get_settings()
     # 最终条数：调用方显式传 top_k 优先，否则用配置默认
@@ -291,12 +291,32 @@ async def rerank_chunks(
     # 按融合分降序（rerank 分相同时 RRF 高者在前）
     kept.sort(key=lambda x: x["score"], reverse=True)
 
-    # 全部低于阈值：保留 RRF 最好的一条，避免证据段彻底为空
-    if not kept and candidates:
-        # 从全部候选里挑融合分最高的一条兜底
-        best = max(candidates, key=lambda x: x["score"])
-        # 只留这一条：宁可给模型一条弱证据，也不要空证据段导致模型乱编
-        kept = [best]
+    # 证据过少兜底：阈值是"绝对分"，不同 reranker 的分数量纲差别很大
+    # （例如 Qwen3-Reranker 对不相关文档常给 1e-4 级，对最相关也只到 0.8），
+    # 用户把 Top-K 调到 8 却只拿到 1 条时，模型很容易直接回答"资料不足"。
+    # 策略：阈值优先，但至少补到 min(final_k, 3) 条（用融合分次优的候选补齐），
+    # 既保留"明显不相关不进 prompt"的收益，又不会让证据段瘦成一条。
+    min_keep = min(final_k, 3)
+    # 当前保留数不足下限，且确实有候选可补
+    if len(kept) < min_keep and candidates:
+        # 用对象 id 判重：candidates 与 kept 里的 dict 是同一批对象引用
+        picked = {id(c) for c in kept}
+        # 按融合分从高到低补齐，已保留的跳过
+        for c in sorted(candidates, key=lambda x: x["score"], reverse=True):
+            # 补到下限就停
+            if len(kept) >= min_keep:
+                # 提前结束补齐循环
+                break
+            # 已在证据集里的跳过，避免重复
+            if id(c) in picked:
+                # 进入下一个候选
+                continue
+            # 补进来
+            kept.append(c)
+            # 记入已选集合
+            picked.add(id(c))
+        # 补齐后重新排序，保证交给提示词时仍是融合分降序
+        kept.sort(key=lambda x: x["score"], reverse=True)
 
     # 完成日志：候选数 → 聚合数 → 保留数 → 最高分，用于观察召回与阈值是否合理
     log.info(

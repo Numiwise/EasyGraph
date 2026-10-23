@@ -38,9 +38,14 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 // Service —— 标记本类为 Spring 业务组件
 import org.springframework.stereotype.Service;
+// Transactional —— 把"查计数 + 清空 + 逐篇重建"放进同一个事务，
+// 其它连接在提交前读不到中间的"已删空、尚未写完"状态
+import org.springframework.transaction.annotation.Transactional;
 
 // ArrayList —— 组装待写入的映射行列表
 import java.util.ArrayList;
+// ConcurrentHashMap —— 每主题一把锁的容器
+import java.util.concurrent.ConcurrentHashMap;
 // LinkedHashSet —— 实体/关系/chunk key 去重且保持稳定顺序
 import java.util.LinkedHashSet;
 // List —— 集合类型
@@ -49,7 +54,7 @@ import java.util.List;
 import java.util.Locale;
 // Map —— Neo4j 查询结果是松散 map 结构
 import java.util.Map;
-// Set —— 去重集合与并发闸门的类型
+// Set —— 去重集合的类型
 import java.util.Set;
 
 /** 主题映射维护服务。 */
@@ -74,11 +79,16 @@ public class TopicBindingService {
     private static final int BATCH = 500;
 
     /**
-     * 回填并发闸门：同一主题同时只允许一个线程回填。
-     * 前端会并行发 /api/chat 与 /api/chat/stream，两个请求都触发 ensureBindings，
-     * 没有闸门会重复全量回填（慢且浪费）。
+     * 每主题一把锁：同一主题的映射回填必须串行，且其它请求要"等待"而不是"跳过"。
+     *
+     * 为什么不能"抢不到就跳过"（旧实现）：
+     *   回填的第一步是 deleteByTopic，把该主题的映射整表删空；
+     *   抢不到闸门的请求会立刻去读这张正在重建的表，读到空白名单，
+     *   于是本次召回的 chunk / 实体 / 关系被全部裁掉——
+     *   表现就是"召回 chunk 20、实体 84，过滤后实体 0、关系 0，模型答不知道"。
+     *   改为阻塞等待后，第二个请求拿锁时回填已提交，读到的就是完整映射。
      */
-    private final Set<String> rebuilding = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<String, Object> locks = new ConcurrentHashMap<>();
 
     // Neo4j 客户端：按文档 id 查图侧实体/关系及其 source_id
     private final Neo4jClient neo4j;
@@ -303,7 +313,12 @@ public class TopicBindingService {
      *
      * 设计取舍：回填是同步的（一次问答最多几百毫秒/每文档），
      * 换来的是"第一次问就过滤准确"，不会出现"先泄漏一次、下次才对"。
+     *
+     * 事务：整段（计数 → 清空 → 逐篇重写）在同一事务里，
+     * 别的连接在提交前看到的是旧映射，绝不会读到"删空但没写完"的中间态。
      */
+    // @Transactional 必须加在外部调用的方法上（类内自调用不走代理，事务不生效）
+    @Transactional
     // 兜底入口：每次问答解析范围前调用，保证映射表不是空的
     public void ensureBindings(List<String> topicIds) {
         // 没有所选主题就无事可做
@@ -312,27 +327,26 @@ public class TopicBindingService {
         for (String tid : topicIds) {
             // 跳过无效 id
             if (tid == null || tid.isBlank()) continue;
-            // 并发闸门：抢不到说明另一个线程正在为该主题回填，本次跳过（下次问答自然命中）
-            if (!rebuilding.add(tid)) continue;
-            // 单个主题回填失败不能影响其他主题
-            try {
-                // count=0 说明这个主题从没写过映射（历史数据或首次问答）
-                if (bindingMapper.countByTopic(tid) <= 0) {
-                    // 记录触发回填，便于解释首次问答为什么稍慢
-                    log.info("[TopicBinding] 主题 {} 无映射，触发同步回填", tid);
-                    // 同步重建；阻塞当前问答线程直到写完
-                    rebuildTopic(tid);
-                // 无映射判断分支结束
+            // 取该主题的锁；没有就新建一个（computeIfAbsent 保证同 id 拿到同一把锁）
+            Object lock = locks.computeIfAbsent(tid, k -> new Object());
+            // 阻塞等待：另一个请求正在回填时等它结束，而不是直接去读空表
+            synchronized (lock) {
+                // 单个主题回填失败不能影响其他主题
+                try {
+                    // count=0 说明这个主题从没写过映射（历史数据或首次问答）
+                    if (bindingMapper.countByTopic(tid) <= 0) {
+                        // 记录触发回填，便于解释首次问答为什么稍慢
+                        log.info("[TopicBinding] 主题 {} 无映射，触发同步回填", tid);
+                        // 同步重建；阻塞当前问答线程直到写完
+                        rebuildTopic(tid);
+                    // 无映射判断分支结束
+                    }
+                // 查询或回填异常
+                } catch (Exception ex) {
+                    // 回填失败不阻断问答：TopicScopeService 会按"无映射"走严格模式
+                    log.warn("[TopicBinding] ensureBindings 失败 topic={}: {}", tid, ex.getMessage());
+                // 锁在 finally 之外释放：synchronized 块结束即释放，无需手工 remove
                 }
-            // 查询或回填异常
-            } catch (Exception ex) {
-                // 回填失败不阻断问答：TopicScopeService 会按"无映射"走严格模式
-                log.warn("[TopicBinding] ensureBindings 失败 topic={}: {}", tid, ex.getMessage());
-            // 无论成功失败都要释放闸门，避免该主题被永久标记为"正在回填"
-            } finally {
-                // 释放闸门后，后续问答或其它线程才能再次触发该主题的回填
-                rebuilding.remove(tid);
-            // finally 块结束：闸门已释放
             }
         // 逐个主题检查循环结束
         }

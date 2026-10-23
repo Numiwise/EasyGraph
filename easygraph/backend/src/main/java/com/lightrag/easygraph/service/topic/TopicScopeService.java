@@ -171,6 +171,15 @@ public class TopicScopeService {
             log.info("[TopicScope] topics={} entity={} relation={} docs={}",
                     // 日志参数：所选主题与三类白名单的规模
                     scope.topicIds, scope.entityKeys.size(), scope.relationKeys.size(), scope.docMd5s.size());
+            // 三张白名单全空 = 该主题没有任何已抽取文档（或回填失败）。
+            // 此时严格模式会把召回内容全裁掉，用户看到的就是"有召回但答不出"，
+            // 用 WARN 把原因钉在日志里，避免再去翻 Neo4j / 映射表
+            if (scope.entityKeys.isEmpty() && scope.relationKeys.isEmpty() && scope.docMd5s.isEmpty()) {
+                // 明确指出是"主题内没有可用映射"而不是"检索不到"
+                log.warn("[TopicScope] 主题 {} 映射为空：本次严格过滤会丢弃全部召回内容，"
+                        // 续行：给出排查方向
+                        + "请确认该主题下有已抽取成功的文档", scope.topicIds);
+            }
             // 返回填好的范围
             return scope;
         // 查库失败（连接池耗尽、SQL 超时、表结构不一致等）

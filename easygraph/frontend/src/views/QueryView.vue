@@ -117,9 +117,12 @@
               <span class="chat-title">智能问答 · {{ currentMeta.name }}</span>
             </div>
             <!-- 管道面板：总管道 7 步 + LightRAG 召回 + AI 子管道三条车道 -->
-            <ProgressSteps :steps="steps" :stage-keys="stageKeys" :active="stepIdx"
-                           :show="showProgress" :events="stageEvents" :elapsed="waitSec"
-                           :loading="loading" :lightrag="lightragStatus" />
+            <!-- pp-slot 提供左右留白：面板自身不再带外边距，方便在不同容器里复用 -->
+            <div class="pp-slot">
+              <ProgressSteps :steps="steps" :stage-keys="stageKeys" :active="stepIdx"
+                             :show="showProgress" :events="stageEvents" :elapsed="waitSec"
+                             :loading="loading" :lightrag="lightragStatus" />
+            </div>
             <!-- 推荐问题：未提问时显示，点击直接提问（runQuery 内部会发送该问题） -->
             <div v-if="messages.length === 0" class="presets-inline">
               <div class="pc-lbl">推荐问题（点击直接提问）</div>
@@ -147,7 +150,7 @@
               <WorkspaceBadge :meta="currentMeta" />
               <span class="chat-title">智能问答 · {{ currentMeta.name }}</span>
             </div>
-            <div v-show="showProgress || loading">
+            <div class="pp-slot" v-show="showProgress || loading">
               <ProgressSteps :steps="steps" :stage-keys="stageKeys" :active="stepIdx"
                              :events="stageEvents" :elapsed="waitSec"
                              :loading="loading" :lightrag="lightragStatus" />
@@ -2241,6 +2244,9 @@ watch(() => route.query.conversationId, (id) => {
 }
 
 /* 进度条 / 步骤条样式已迁移到 components/ProgressSteps.vue */
+
+/* 管道面板插槽：面板自身不带外边距（便于放进右侧栏），留白由容器提供 */
+.pp-slot { padding: 8px 16px 0; }
 
 /* 聊天滚动容器 / 气泡 / 输入区 / typing 动画样式已迁移到 views/components/ChatPane.vue */
 

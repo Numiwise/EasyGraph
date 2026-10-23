@@ -489,14 +489,18 @@ public class ChatController {
      *       {"type":"delta","delta":"..."}
      *       {"type":"stream_end"}
      *
-     * 在问答链路里的位置：前端发问 → 本方法返回 Flux（WebFlux 据此保持 SSE 长连接）
+     * 在问答链路里的位置：前端发问 → 本方法返回 SSE 长连接
      * → Java 转发 LightRAG 召回 / llm-service 生成 → 每段结果作为一帧推回前端
-     * → 流结束写会话消息与 qa_trace。Flux 不 complete，前端就永远停在"生成中"。
+     * → 流结束写会话消息与 qa_trace。流不结束，前端就永远停在"生成中"。
      */
     // 使用 PostMapping 注解定义流式端点，指定返回类型为 SSE 流
+    // 注意返回类型是 SseEmitter 而不是 Flux：本应用是 Spring MVC（Tomcat），
+    // 直接返回 Flux 会被 MVC 的 ReactiveTypeHandler 攒成一批才写出，
+    // 实测 228 帧全部在最后 0.01s 内到达，前端等于"等 13 秒后突然出全文"。
+    // SseEmitter 每次 send 都会 flush，才能做到真正的逐帧推送。
     @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    // 定义公共方法 chatStream，返回 Flux 流式响应
-    public Flux<Map<String, Object>> chatStream(
+    // 定义公共方法 chatStream，返回 SSE 长连接
+    public org.springframework.web.servlet.mvc.method.annotation.SseEmitter chatStream(
 // 标记参数从查询参数中提取
             @RequestParam(required = false) String topicId,
 // 标记参数从查询参数中提取
@@ -577,8 +581,8 @@ public class ChatController {
         // ===== 通道 A：纯 LLM（不检索，按段切分模拟打字机）=====
         if ("llm".equalsIgnoreCase(mode)) {
             // 纯 LLM 通道：历史 + 温度都按用户设置透传给 llm-service
-            return streamFromLlm(query, mode, system, convId, primaryTopicId, subTopicId,
-                    history, temperature);
+            return sse(streamFromLlm(query, mode, system, convId, primaryTopicId, subTopicId,
+                    history, temperature));
         // 结束 if 块：纯 LLM 通道已返回
         }
 
@@ -589,10 +593,63 @@ public class ChatController {
         // 所有检索模式（含 exact）走同一条链：
         //   LightRAG 只召回 → 主题过滤 → 合并 → 重排（llm-service）→ 生成（llm-service）
         // 模式只决定 LightRAG 的召回方式，不再由 LightRAG 生成答案。
-        return streamRagPipeline(query, mode, history, convId, primaryTopicId, subTopicId,
+        return sse(streamRagPipeline(query, mode, history, convId, primaryTopicId, subTopicId,
                 // 参数续行：runId/topicIds + 用户可调的生成参数
-                runId, topicIds, temperature, topK);
+                runId, topicIds, temperature, topK));
         // 结束 chatStream 方法体：各通道的 Flux 已选定并返回
+    }
+
+    /**
+     * 把 Flux 帧桥接成 SSE 长连接（本应用是 Spring MVC，必须用 SseEmitter 才能逐帧 flush）。
+     *
+     * 为什么 subscribeOn：pipeline 内部是阻塞调用（LightRAG 召回、llm-service 流式读），
+     * 不能占住 Tomcat 的请求线程；放到 boundedElastic 上跑，方法可以立刻返回 emitter。
+     *
+     * 出错后果：任何一帧写失败（客户端断开）都会 completeWithError，
+     * 释放连接；pipeline 线程会在下一次 sink.next 时因写失败自行结束。
+     */
+    private org.springframework.web.servlet.mvc.method.annotation.SseEmitter
+    sse(Flux<Map<String, Object>> frames) {
+        // 300s 超时：与 nginx 的 proxy_read_timeout 对齐，长问答不会被框架提前掐断
+        org.springframework.web.servlet.mvc.method.annotation.SseEmitter emitter =
+                new org.springframework.web.servlet.mvc.method.annotation.SseEmitter(300_000L);
+        // 客户端断开 / 超时：直接完成，避免 Tomcat 报 "response already committed"
+        emitter.onError(e -> done(emitter, null));
+        // 订阅 Flux：每帧一到就 send（SseEmitter 内部会 flush，浏览器立刻收到）
+        frames
+                // 阻塞逻辑挪到弹性线程池，避免占用请求线程
+                .subscribeOn(reactor.core.scheduler.Schedulers.boundedElastic())
+                // 逐帧写出；写失败（客户端已断开）就结束这条流
+                .subscribe(frame -> {
+                    try {
+                        // 一个 Map 会被序列化成 "data:{...}" 一行
+                        emitter.send(frame);
+                    } catch (Exception ex) {
+                        // 写失败说明连接已断，直接终止，不用再往下跑
+                        done(emitter, ex);
+                    }
+                // 正常结束：关闭 SSE，前端收到 complete 后解除 loading
+                }, err -> done(emitter, err), () -> done(emitter, null));
+        // 立刻把 emitter 交给 Spring MVC，后面由 pipeline 线程往里推帧
+        return emitter;
+    }
+
+    /**
+     * 幂等地结束 SSE：客户端可能已经断开、emitter 也可能已经 complete，
+     * 重复调用会抛 IllegalStateException，这里统一吞掉，避免污染线程池日志。
+     */
+    private void done(org.springframework.web.servlet.mvc.method.annotation.SseEmitter emitter,
+                      Throwable err) {
+        // 结束调用可能在断开之后才到达，任何状态异常都视为"已经结束了"
+        try {
+            // 有异常就走 completeWithError，否则正常 complete
+            if (err == null) emitter.complete();
+            // 异常分支：让 Spring 记录错误并释放连接
+            else emitter.completeWithError(err);
+        // 已经 complete / 连接已断：无需再处理
+        } catch (Exception ignore) {
+            // 故意忽略：连接状态已经不可控
+        }
     }
 
     // =================== 通道 A：纯 LLM 流式 ===================
