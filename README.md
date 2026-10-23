@@ -235,6 +235,7 @@ LightRAG 侧热加载，无需重启容器。
 | 文档 | 内容 |
 |---|---|
 | [docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md) | **完整技术手册**：项目定位、目录地图、存储分工、核心设计、四条主流程、十种问答模式与 BM25、前端、llm-service、错误码、部署运维、使用手册、改代码索引、已知限制 |
+| [USER_GUIDE.md](USER_GUIDE.md) | **用户使用说明书**（V2.3–V4 界面，保留旧链接可访问；V5 差异见技术手册） |
 | [easygraph/README.md](easygraph/README.md) | 子项目速览：启动命令、命名约定、关键 API |
 | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 第三方组件与开源许可 |
 
