@@ -64,11 +64,11 @@
              - 之后的 chunk 只在展开时显示
              - 如果没有 file 路径，按钮置灰禁用
         -->
-        <button class="isrc-open chunk-open" :class="{ disabled: !s.file }"
+        <el-button class="isrc-open chunk-open" size="small"
           v-show="i < 2 || s.expanded"
           :disabled="!s.file" @click.stop="emit('openOriginal', s.file)">
           {{ s.file ? '查看原文' : '暂无原文链接' }}
-        </button>
+        </el-button>
       </div>
     </div>
 
@@ -76,7 +76,7 @@
     <div v-else-if="!loading" class="chunk">
       <div class="chunk-head">原文片段</div>
       <div class="chunk-scroll"><span class="dim">（该条目未记录原文来源）</span></div>
-      <button class="isrc-open chunk-open disabled" disabled>暂无原文链接</button>
+      <el-button class="isrc-open chunk-open" size="small" disabled>暂无原文链接</el-button>
     </div>
   </div>
 </template>
@@ -105,9 +105,13 @@ import { fetchChunk } from '../composables/useLightragApi.js';
  *   loading   —— 父级 loading 标志，主要用来区分"加载中"和"真的没数据"
  */
 const props = defineProps({
+  // chunk id 数组
   srcIds: { type: Array, default: () => [] },
+  // 文件路径数组
   filePaths: { type: Array, default: () => [] },
+  // workspace id
   ws: { type: String, default: '' },
+  // 加载状态标志
   loading: { type: Boolean, default: false }
 });
 
@@ -119,6 +123,7 @@ const emit = defineEmits(['openOriginal', 'loaded']);
 
 // reactive([]) 让数组内部对象是响应式的。直接修改 chunks[i].para / .expanded
 // 都会触发模板重新渲染。
+// 响应式数组，存储 chunk 数据
 const chunks = reactive([]);
 
 /* ===============================================================
@@ -135,40 +140,60 @@ const chunks = reactive([]);
  *  immediate: true 让 watch 在 setup 第一次运行时就触发一次（不要等数据先变）。
  * =============================================================== */
 watch(
+  // 把三个依赖各拼成字符串再比较：数组内容变了（哪怕顺序变了）也能触发，比浅比较数组稳
   () => [props.srcIds.join('|'), props.filePaths.join('|'), props.ws],
+  // 回调只用到第一项 ids，用来判断"还有没有东西要拉"
   async ([ids]) => {
     // 先清空旧 chunks（splice 比 length=0 更好，避免触发 ref 替换）
+    // 从索引 0 开始删除所有元素，触发响应式更新
     chunks.splice(0, chunks.length);
-    if (!ids) return;   // ids 为空说明没东西要加载
+    // ids 为空说明没东西要加载
+    if (!ids) return;
 
     // 构造一组"占位项"，每项对应一段原文。loading=true 表示还没拉回来。
     // expanded: i < 2 表示头两个默认展开
     const segs = (props.srcIds || []).map((s, i) => ({
+      // chunk id
       srcId: s,
+      // 对应文件路径
       file: (props.filePaths || [])[i] || '',
+      // 段落内容，初始为空
       para: '',
+      // 加载中标志
       loading: true,
+      // 头两个默认展开
       expanded: i < 2
+    // map 结束；此时只是占位对象，para 还是空的，模板显示"载入中…"
     }));
-    chunks.push(...segs);  // 推到响应式数组，触发 UI 重渲染出"载入中"占位
+    // 推到响应式数组，触发 UI 重渲染出"载入中"占位
+    chunks.push(...segs);
 
     // 串行拉取每一段（顺序不重要，并行也行）。每段拉到后更新对应 chunk。
     for (let i = 0; i < chunks.length; i++) {
+      // try 包住单条拉取：某一条失败不能让后面所有段落都停在"载入中…"
       try {
+        // 从 Qdrant 获取内容
         const pl = await fetchChunk(chunks[i].srcId, props.ws);
         // payload.content 是原文片段
+        // 更新段落内容
         chunks[i].para = (pl && pl.content) ? pl.content : '';
         // 如果 props 没传 file_path 但 payload 里有，就用它（更准确）
+        // 补充文件路径
         if (pl && pl.file_path && !chunks[i].file) chunks[i].file = pl.file_path;
+      // 单条失败：把正文留空，后面统一把 loading 收掉，界面显示"未检索到"
       } catch (e) {
-        chunks[i].para = '';   // 出错就当空处理
+        // 出错就当空处理
+        chunks[i].para = '';
       }
+      // 标记加载完成
       chunks[i].loading = false;
     }
 
     // 把"已加载完整列表"回传给父组件，父组件可缓存到 store 或 URL
+    // 触发 loaded 事件，传入副本避免直接修改引用
     emit('loaded', [...chunks]);
   },
+  // 组件挂载时立即执行一次
   { immediate: true }
 );
 </script>
@@ -236,14 +261,6 @@ watch(
   align-self: flex-start;          /* 按钮靠左不拉伸 */
   font-size: 12px !important;
   padding: 5px 14px !important;
-}
-.isrc-open.chunk-open.disabled,
-.isrc-open.chunk-open:disabled {
-  background: var(--surface-2);
-  color: var(--text-3);
-  border-color: var(--border);
-  cursor: not-allowed;
-  opacity: .8;
 }
 .section-head {
   display: flex;

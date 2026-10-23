@@ -1,8 +1,8 @@
 <!--
   ============================================================================
-  TopicCard.vue —— 通用"主题/子图"卡片（V2 紫色渐变风格）
+  TopicCard.vue —— 通用"主题/子图"卡片（紫色渐变风格）
   ============================================================================
-  业务用途（用户要求："首页、主题页整体布局设计风格统一，以 topic 页 V2 的美术为准"）：
+  业务用途（用户要求："首页、主题页整体布局设计风格统一，以 topic 页 的美术为准"）：
     首页（HomeView）的主题卡片墙 和 主题详情页（TopicView）的子图卡片，
     视觉完全一致：深紫渐变背景 + 左侧光条 + 右上角单字徽标 + 底部统计 + 右下"进入 →"。
     抽成组件后两处共用同一份 UI / 样式 / 行为，改一处两边同步。
@@ -55,9 +55,12 @@
       <h3>{{ title }}</h3>
       <!-- 描述：2 行截断（webkit-line-clamp） -->
       <p class="desc">{{ desc || '（无描述）' }}</p>
-      <!-- 底部一行：统计胶囊 + 文档管理胶囊 同一行，最右侧是"进入主题/子图"文字+箭头
-           （用户要求"统计胶囊与文档管理按钮胶囊同一行，最后侧是进入子图或者进入主题，
-           不需要胶囊包着，像之前一样文字加箭头"；放不下时卡片自动加长，胶囊不换行） -->
+      <!-- 进入动作行：独立一行放在统计胶囊上方（用户要求：胶囊 + 进入按钮超宽太挤，
+           把"进入图谱 →"上移一行，右对齐，让胶囊行只放胶囊） -->
+      <div class="go-row">
+        <span class="go" @click.stop="$emit('select')">{{ goText }} <span class="arr">→</span></span>
+      </div>
+      <!-- 底部一行：统计胶囊 + 文档管理胶囊（一行只放胶囊，不再混排进入按钮） -->
       <div class="stat-row">
         <!--
           stats 数组逐个渲染成统计胶囊（圆胶囊）；带 key 的胶囊可点击（emit 'stat'）。
@@ -78,8 +81,6 @@
           v-if="showDocsBtn"
           size="small" round class="doc-btn"
           @click.stop="$emit('docs')">📁 文档管理</el-button>
-        <!-- 进入动作：纯文字 + 箭头（不是按钮胶囊），最右侧 -->
-        <span class="go" @click.stop="$emit('select')">{{ goText }} <span class="arr">→</span></span>
       </div>
     </div>
   </div>
@@ -93,20 +94,31 @@
  * 这样首页与主题页可以各自决定"这张卡代表什么、点了去哪"。
  * ============================================================ */
 defineProps({
+  // 卡片标题，默认空字符串
   title:       { type: String,  default: '' },
+  // 卡片描述，默认空字符串
   desc:        { type: String,  default: '' },
+  // 右上角徽标文字，默认空字符串
   badge:       { type: String,  default: '' },
+  // 主题色，默认蓝色
   accent:      { type: String,  default: '#4fa3ff' },
+  // 统计数据数组，默认空数组
   stats:       { type: Array,   default: () => [] },
+  // 是否显示文档管理按钮，默认不显示
   showDocsBtn: { type: Boolean, default: false },
+  // 右下角动作文案，默认"进入图谱"
   goText:      { type: String,  default: '进入图谱' },
-  variant:     { type: String,  default: 'normal' },  // normal | featured | new
+  // 卡片变体：normal/featured/new
+  variant:     { type: String,  default: 'normal' },
+  // 是否为虚线占位卡，默认否
   ghost:       { type: Boolean, default: false }
 });
 
 /* 事件声明（供 Vue 提示 + 模板内 $emit 类型检查）
-   stat —— 用户点了带 key 的统计胶囊（参数 = 该 stat 对象）；
-           父组件决定跳转目标（如洞察页对应 tab） */
+ *  stat —— 用户点了带 key 的统计胶囊（参数 = 该 stat 对象）；
+ *          父组件决定跳转目标（如洞察页对应 tab）
+ */
+// 声明三个事件：select、docs、stat
 const emit = defineEmits(['select', 'docs', 'stat']);
 
 /**
@@ -115,24 +127,27 @@ const emit = defineEmits(['select', 'docs', 'stat']);
  * 不带 key 的胶囊点击无动作（仍 @click.stop 阻止冒泡到整卡 select）。
  */
 function onStatClick(s) {
+  // 如果统计对象有 key 字段，触发 stat 事件并传递该对象
   if (s && s.key) emit('stat', s);
 }
 </script>
 
 <style scoped>
 /* ============================================================
- * 卡片主体：深紫渐变 + 圆角 + 阴影（V2 同款）
+ * 卡片主体：深紫渐变 + 圆角 + 阴影（同款）
+ * 注意：CSS 不支持 // 行注释，这里一律用块注释
  * ============================================================ */
 .tk-card {
-  position: relative;
+  position: relative; /* 为绝对定位的子元素（光条、徽标）提供参考 */
   color: #fff;
   cursor: pointer;
-  overflow: hidden;
-  /* V2 主题页同款渐变：暗紫 → 靛蓝 → 亮紫 */
+  overflow: hidden; /* 配合伪元素光晕效果 */
+  /* 主题页同款渐变：暗紫 → 靛蓝 → 亮紫 */
   background: linear-gradient(150deg, #3f568e 0%, #2c3e6b 55%, #4a3873 100%);
   border: 1px solid #1c2742;
   border-radius: 12px;
-  padding: 12px 14px 12px 16px;
+  /* 卡片更紧凑：默认 11/13/11/16 → 8/12/9/14，留出更多行内空间给胶囊 */
+  padding: 9px 12px 9px 14px;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -164,56 +179,44 @@ function onStatClick(s) {
 }
 /* 右上角单字徽标 */
 .tk-card .badge {
-  position: absolute; top: 12px; right: 12px;
-  width: 28px; height: 28px;
+  position: absolute; top: 10px; right: 10px;
+  width: 26px; height: 26px;
   border-radius: 8px;
   display: flex; align-items: center; justify-content: center;
   font-size: 13px; font-weight: 900; color: #fff;
   box-shadow: 0 4px 10px rgba(31, 45, 61, .45);
 }
 
-/* 内容体：右侧预留 36px 给徽标，避免标题被徽标压住 */
-.tk-card .body { padding-right: 36px; min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; }
-/*
- * 用户最新要求"标题行字体调大"：15 → 17
- * 加 letter-spacing 让大字号看起来更稳
- */
+/* 内容体：右侧预留 34px 给徽标，避免标题被徽标压住 */
+.tk-card .body { padding-right: 34px; min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; }
+/* 用户要求"标题行字体调大"：15 → 17，加 letter-spacing 更稳 */
 .tk-card h3 {
   font-size: 17px; color: #fff;
-  font-weight: 800; letter-spacing: .4px; line-height: 1.35;
-  margin: 0 0 6px;
+  font-weight: 800; letter-spacing: .4px; line-height: 1.3;
+  margin: 0 0 4px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-/*
- * 描述：用户要求"描述3行才省略" + 高度可高 + 字体调大：
- *   - font-size 12 → 13
- *   - -webkit-line-clamp: 2 → 3
- *   - min-height 36 → 64（保证 3 行文字不被压扁）
- *   - 行高 1.55 → 1.65
- */
+/* 描述：3 行才省略 + 紧凑（min-height 54，line-height 1.5） */
 .tk-card .desc {
-  font-size: 13px; color: #d9e1f4; line-height: 1.65;
-  opacity: .95; margin: 0 0 10px;
-  min-height: 64px;
+  font-size: 12.5px; color: #d9e1f4; line-height: 1.5;
+  opacity: .95; margin: 0 0 8px;
+  min-height: 54px;
   display: -webkit-box;
   -webkit-line-clamp: 3; -webkit-box-orient: vertical;
   overflow: hidden;
 }
 
-/* 底部一行：统计胶囊（圆胶囊）+ 文档管理胶囊 + 右侧"进入 →"文字
-   用户最新反馈："统计胶囊还是用回之前的圆胶囊形状"、"统计胶囊与文档管理按钮胶囊同一行，
-   最后侧是进入子图或者进入主题……文字加箭头"。
-   flex 一行排布，放不下时卡片加长（外层网格控制），胶囊不换行。 */
+/* 底部一行：统计胶囊 + 文档管理胶囊 + 右侧"进入 →"文字 */
 .tk-card .stat-row {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   margin-top: auto;
 }
 .tk-card .count {
-  display: inline-flex; align-items: baseline; gap: 4px;
-  padding: 4px 12px;
+  display: inline-flex; align-items: baseline; gap: 3px;
+  padding: 3px 9px;
   flex: 0 0 auto;
   background: rgba(255, 255, 255, .18);
   border: 1px solid rgba(255, 255, 255, .32);
@@ -222,15 +225,15 @@ function onStatClick(s) {
 }
 .tk-card .count b {
   font-weight: 900; color: #fef3c7;
-  font-size: 14px; line-height: 1.2;
+  font-size: 13px; line-height: 1.2;
   font-variant-numeric: tabular-nums;
 }
 .tk-card .count .cnt-lbl {
-  font-size: 11px; color: rgba(255, 255, 255, .88);
+  font-size: 10.5px; color: rgba(255, 255, 255, .88);
   white-space: nowrap;
 }
 .tk-card .count.dim { opacity: .6; font-weight: 500; }
-/* 可点击的统计胶囊（带 key）：hover 高亮 + 手型光标 + 金边，提示"这是个按钮" */
+/* 可点击的统计胶囊（带 key）：hover 高亮 + 手型光标 + 金边 */
 .tk-card .count.link { cursor: pointer; transition: background .15s, border-color .15s, transform .15s; }
 .tk-card .count.link:hover {
   background: rgba(255, 255, 255, .36);
@@ -243,17 +246,23 @@ function onStatClick(s) {
   flex: 0 0 auto;
   background: rgba(255, 255, 255, .92); color: #1f2937;
   border: 1px solid rgba(255, 255, 255, .6);
-  font-size: 11px; font-weight: 700;
-  padding: 4px 12px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 700;
+  padding: 3px 9px; border-radius: 999px;
 }
 .tk-card .doc-btn:hover {
   background: #fff; color: var(--accent, #1f6feb);
   border-color: var(--accent, #1f6feb);
   box-shadow: 0 4px 10px rgba(31, 111, 235, .30);
 }
-/* 进入动作：纯文字 + 箭头（不是按钮胶囊），靠最右（用户要求"文字加箭头更好看"） */
+/* 进入动作行：独立一行，右对齐（在统计胶囊上方），让胶囊行不再拥挤 */
+.tk-card .go-row {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  margin: 0 0 4px;
+}
+/* 进入动作：纯文字 + 箭头 */
 .tk-card .go {
-  margin-left: auto;
   flex: 0 0 auto;
   color: #fff; opacity: .92; font-weight: 700;
   font-size: 13px; letter-spacing: .3px; white-space: nowrap;
@@ -267,7 +276,7 @@ function onStatClick(s) {
  * variant = featured：总图横卡（整行宽，横向布局，标题更大）
  * ============================================================ */
 .tk-card.featured { display: flex; flex-direction: row; align-items: stretch;
-  padding: 14px 18px;
+  padding: 11px 16px;
   background: linear-gradient(150deg, #4a3873 0%, #2c3e6b 45%, #1f6feb 100%);
   box-shadow: 0 10px 24px rgba(31, 111, 235, .28); }
 .tk-card.featured .badge {
@@ -279,15 +288,14 @@ function onStatClick(s) {
 /* featured 标题也调大：17 → 19 */
 .tk-card.featured h3 { font-size: 19px; white-space: normal; margin-bottom: 2px; }
 .tk-card.featured .desc { font-size: 13.5px; min-height: 0; margin-bottom: 6px; -webkit-line-clamp: 1; }
+.tk-card.featured .go-row { margin: 0 0 2px; }
 .tk-card.featured .stat-row { margin-top: 2px; }
 .tk-card.featured .count { background: rgba(255, 255, 255, .22); border-color: rgba(255, 255, 255, .4); }
 .tk-card.featured .count b { font-size: 15px; }
 .tk-card.featured .count .cnt-lbl { font-size: 11px; }
 
 /* ============================================================
- * variant = new / ghost：创建新主题占位卡
- * 用户最新反馈："模糊看不清，索性白底黑字的卡片吧"。
- * 修正：白底 + 黑色字 + 主题色虚线描边 + 彩色 + 号徽标。
+ * variant = new / ghost：创建新主题占位卡（白底黑字 + 主题色虚线）
  * ============================================================ */
 .tk-card.new,
 .tk-card.ghost {

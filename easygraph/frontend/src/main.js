@@ -1,5 +1,5 @@
 /* ============================================================
- * Vue 3 应用入口文件（src/main.js）
+ * Vue 应用入口文件（src/main.js）
  * ------------------------------------------------------------
  * 业务背景：
  *   本项目是一个 LightRAG 知识图谱可视化前端。整个项目打包后由
@@ -23,17 +23,17 @@
  *     里直接按需拉取 ESM 文件，无需打包。
  *   - for ... of：遍历可迭代对象；Object.entries(obj) 把对象的
  *     [key, value] 拆成二维数组，循环里分别取 key 和 组件定义。
- *   - app.use(插件)：Vue 3 推荐的"安装"方式，等价于调用插件内部
+ *   - app.use(插件)：Vue 推荐的"安装"方式，等价于调用插件内部
  *     的 install(app, options) 方法。
  *   - app.mount('#app')：把根组件渲染到 id="app" 的 DOM 节点里。
  * ============================================================ */
 
-// 从 vue 引入 createApp —— 这是 Vue 3 的工厂函数，作用是"造出一个 Vue 应用"。
-// Vue 2 时代是 new Vue({...})；Vue 3 彻底改为函数式创建，便于 SSR/测试。
+// 从 vue 引入 createApp —— 这是 Vue 的工厂函数，作用是"造出一个 Vue 应用"。
+// 函数式创建的好处是每个应用实例彼此隔离，便于服务端渲染和单元测试。
 import { createApp } from 'vue';
 
 // 引入 Element Plus 的主入口（按全量载入，体积稍大但配置简单）。
-// Element Plus 是基于 Vue 3 的桌面端 UI 组件库，相当于"现成的按钮/弹窗/表格"。
+// Element Plus 是桌面端 UI 组件库，相当于"现成的按钮/弹窗/表格"。
 import ElementPlus from 'element-plus';
 
 // 引入 Element Plus 自带的默认样式（必须引入，否则组件没颜色）。
@@ -71,6 +71,7 @@ const app = createApp(App);
  * 这是一次性"灌入"，运行期间不会变化，所以放在创建 app 之后、mount 之前。
  * ------------------------------------------------------------ */
 for (const [key, comp] of Object.entries(ElementPlusIconsVue)) {
+  // key 是图标名（模板里写的标签名），comp 是对应的组件定义，成对注册到全局
   app.component(key, comp);
 }
 

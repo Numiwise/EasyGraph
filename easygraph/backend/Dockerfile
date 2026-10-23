@@ -1,5 +1,5 @@
 # ============================================================
-# V4 后端镜像 —— 多阶段构建
+# easygraph-backend 后端镜像 —— 多阶段构建
 # ============================================================
 # 一句话：用 vendored 的 Gradle 8.10.2 跑 bootJar，产物 jar 拷到一个
 #        极简 JRE 镜像里跑出来。这样镜像小、启动快、可移植。
@@ -9,7 +9,7 @@
 #   runtime  —— eclipse-temurin:23-jre + 复制 jar + 启动命令
 #
 # 谁调它？
-#   - docker-compose.prod.yml 的 v4-backend service（image: v4-lightrag-backend）
+#   - docker-compose.yml 的 backend service（image: easygraph-backend）
 #
 # 关键概念（给初学者看）
 #
@@ -49,13 +49,14 @@ WORKDIR /app
 #    只要 build.gradle / settings.gradle / gradle.properties 没变，
 #    后面再拷源码时这一步会复用缓存，build 速度大幅提升。
 COPY build.gradle settings.gradle gradle.properties ./
+# 拷 vendored 的 Gradle 发行版：容器内直接用它跑构建，避免 wrapper 联网下载
 COPY gradle-8.10.2 ./gradle-8.10.2
 
 # 2) 拷源码（src 整个目录）
 COPY src ./src
 
 # 3) 跑 bootJar 任务产出可执行 jar
-#    产物路径：build/libs/v4-lightrag-0.1.0.jar
+#    产物路径：build/libs/easygraph-backend-0.1.0.jar
 #    --no-daemon 关闭后台守护进程（容器里用不上）
 RUN ./gradle-8.10.2/bin/gradle bootJar --no-daemon -x test
 

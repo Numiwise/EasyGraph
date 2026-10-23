@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TopicBindingMapper 的 SQL 实现：写入用 INSERT IGNORE，读取只取 obj_key / doc_md5 -->
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.lightrag.easygraph.repository.mapper.TopicBindingMapper">
+
+    <!-- 批量插入：唯一键冲突时静默跳过（重抽取幂等） -->
+    <insert id="insertIgnoreBatch">
+        INSERT IGNORE INTO topic_binding
+            (topic_id, sub_topic_id, obj_type, obj_key, doc_md5)
+        VALUES
+        <foreach collection="list" item="it" separator=",">
+            (#{it.topicId}, #{it.subTopicId}, #{it.objType}, #{it.objKey}, #{it.docMd5})
+        </foreach>
+    </insert>
+
+    <!-- 重抽取前清掉该主题下这篇文档的旧映射 -->
+    <delete id="deleteByTopicAndDoc">
+        DELETE FROM topic_binding
+        WHERE topic_id = #{topicId}
+          AND doc_md5 = #{docMd5}
+    </delete>
+
+    <!-- 文档/主题关系变化时整主题清理（回填会重建） -->
+    <delete id="deleteByTopic">
+        DELETE FROM topic_binding WHERE topic_id = #{topicId}
+    </delete>
+
+    <!-- 问答过滤：一次取回所选主题下某类型的所有 key -->
+    <select id="selectKeysByTopics" resultType="java.lang.String">
+        SELECT DISTINCT obj_key
+        FROM topic_binding
+        WHERE obj_type = #{objType}
+          AND topic_id IN
+        <foreach collection="topicIds" item="tid" open="(" separator="," close=")">
+            #{tid}
+        </foreach>
+    </select>
+
+    <!-- chunk 过滤：取所选主题涉及的文档 md5（chunk_id 里含 md5） -->
+    <select id="selectDocMd5ByTopics" resultType="java.lang.String">
+        SELECT DISTINCT doc_md5
+        FROM topic_binding
+        WHERE doc_md5 IS NOT NULL
+          AND topic_id IN
+        <foreach collection="topicIds" item="tid" open="(" separator="," close=")">
+            #{tid}
+        </foreach>
+    </select>
+
+    <!-- 判断某主题是否已建立映射（0 = 需要回填） -->
+    <select id="countByTopic" resultType="long">
+        SELECT COUNT(*) FROM topic_binding WHERE topic_id = #{topicId}
+    </select>
+
+</mapper>

@@ -184,162 +184,248 @@
 /* ============================================================
  * Imports
  * ============================================================ */
-// Vue 3 组合式 API：ref (响应式) + watch (监听)
+// 引入组合式 API：ref 存响应式状态，watch 负责"弹窗打开 / 换文档"时重新拉数据
 import { ref, watch } from 'vue';
 
-// 用户语言页面级跳转（全部新页签）—— 与父组件保持同一套跳转语义
+/* ============================================================
+ * 页面级跳转工具 openTab
+ * ------------------------------------------------------------
+ * 弹窗里 6 张卡片都是"新页签打开"，不走父组件的 router，所以这里自己拼地址。
+ * 关键：站点用 hash 路由，路径必须接在 # 后面；拼在 pathname 后面会被浏览器
+ * 当成服务端路径去请求，刷新就 404。
+ * ============================================================ */
+// 打开新页签；path 形如 '/doc/xxx?tab=origin'（hash 内部的路径）
 function openTab(path) {
+  // 用当前 origin + pathname 保证部署在子路径下也正确；_blank 让原列表页保持原状
   window.open(window.location.origin + window.location.pathname + '#' + path, '_blank');
 }
 
 /* ============================================================
- * Props / Emits
- * ============================================================
- *   modelValue — 弹窗开关（外部用 v-model）
- *   docId      — 文档主键
- *   事件:
- *     update:modelValue —— 关闭弹窗（v-model 默认）
- *     openDoc           —— 父组件决定跳的 /doc/:id 路径（这里没用，全留 goTab 自己处理）
+ * Props / Emits 契约
+ * ------------------------------------------------------------
+ * 谁在用：文档管理页（DocView）与主题洞察页（TopicInsightsView）的文档列表，
+ *   都挂 <DocInfoDialog v-model="open" :doc-id="currentDocId" />，
+ *   所以全站只有这一份概览弹窗，美术和跳转规则不会走样。
+ * 数据契约：v-model 收开关，docId 收文档主键；
+ *   对外只抛两个事件 —— 关弹窗、以及"父组件自己决定打开详情"。
+ * 空数据：docId 为空或接口失败时，模板落到空分支，一张卡片都不渲染。
  * ============================================================ */
+// 声明对外 props；子组件只读，改值一律通过 emit 上抛（props 单向数据流）
 const props = defineProps({
+  // 弹窗开关，默认关闭；父组件用 v-model 绑定
   modelValue: { type: Boolean, default: false },
+  // 当前要看的文档 id；为空时下面的 watch 会直接返回，不发请求
   docId:      { type: String, default: '' }
 });
+// 声明两个事件：update:modelValue 是 v-model 的约定名，openDoc 交给父页面做路由跳转
 const emit = defineEmits(['update:modelValue', 'openDoc']);
 
 /* ============================================================
  * 响应式状态
+ * ------------------------------------------------------------
+ * info 缓存接口返回的整包概览（文件 / 主题 / 子主题 / 计数 / 事件流 / 引用），
+ *   模板里 6 张卡片都从它取值，避免每个字段再单独发请求。
+ * loading 只在请求期间为 true，用来挡住"先闪一下空壳"的观感。
  * ============================================================ */
-// info：后端 /api/docs/{id}/info 的响应主体
-//   结构: { ok, file:{id,filename,status,...}, topic:{id,title,description}, subTopicName, subTopicLabel, subTopicDescription, entityCount, relationCount, track:{events:[]}, references:[{id,topicTitle,subTopicName,isSelf}] }
-// loading：加载中（true 时显示"加载中…"占位）
+// null 表示还没有数据；模板用 info && info.file 判断，失败时不会误渲染
 const info = ref(null);
+// 请求开始置 true，成功/失败都在 finally 里复位；忘了复位弹窗会永久停在"加载中…"
 const loading = ref(false);
 
 /* ============================================================
- * 加载数据：弹窗打开 + 有 docId 时拉详情
- * ============================================================
- * 监听 [props.modelValue, props.docId] 元组：
- *     - 弹窗关闭 或 docId 为空 → 不拉
- *     - 弹窗打开 + docId 就位 → 拉详情
- *   immediate=true 保证首次挂载如果已经 open 也会触发一次
+ * 数据加载：弹窗打开 + 有 docId 才拉 /api/docs/{id}/info
+ * ------------------------------------------------------------
+ * watch 第一个参数写成"函数返回数组"，Vue 会逐项浅比较，
+ * 任意一项变化就触发回调 —— 等价于同时监听 modelValue 与 docId。
+ * immediate: true 让组件首次挂载（父组件可能已展开并给了 docId）也跑一次。
+ * 失败后果：只打日志、弹窗保持空态，用户关掉再开即可重试。
  * ============================================================ */
+// 监听 [开关, 文档 id] 元组：任一变化就重新判断要不要拉数据
 watch(() => [props.modelValue, props.docId], async ([open, id]) => {
-  // 任一不满足 → 不做事（清空内容 + 退出）
+  // 弹窗没开或没有 id：什么都不做，也不清空，避免关窗瞬间内容闪空
   if (!open || !id) return;
-  // 重置空态 → 避免上一份 info 残留
+  // 先清掉上一份数据：换文档时接口还没回来，模板不会拿旧文档的数字冒充新文档
   info.value = null;
+  // 拉取期间打开加载态，模板显示"加载中…"占位
   loading.value = true;
+  // try 包住网络请求与 JSON 解析，任一步失败都走 catch，不会把异常抛到渲染层
   try {
-    // 后端端点 GET /api/docs/{id}/info
-    //   返回 { ok, file, topic, subTopicName, subTopicLabel, subTopicDescription, entityCount, relationCount, track, references }
+    // encodeURIComponent 防止 id 里出现 / 或 ? 把接口路径拼歪
     const r = await fetch('/api/docs/' + encodeURIComponent(id) + '/info');
+    // 后端返回 JSON；解析失败会抛进 catch，不会污染已有状态
     const j = await r.json();
+    // 只有 ok=true 才认这份数据；ok=false（文档不存在等）保持 null 走空态
     info.value = j && j.ok ? j : null;
+  // 网络异常或解析失败：只记日志，UI 不弹错误，用户重开一次即可重试
   } catch (e) {
-    // 网络错误打 console 即可，UI 不显示（用户能从外部刷新）
+    // 打到控制台方便排查；前缀带上组件名，日志多时好筛
     console.error('[DocInfoDialog] load failed:', e);
+  // finally 一定会执行：成功或失败都要收掉加载态
   } finally {
+    // 不复位 loading 的话，弹窗会一直停在"加载中…"且没有任何卡片
     loading.value = false;
   }
+// immediate 让首次挂载也跑一次：父组件常常是"先设 docId 再展开"，不会再有变化可监听
 }, { immediate: true });
 
 /* ============================================================
- * 跳转动作（用户最新要求"卡片可点击跳转"）
+ * 跳转动作
+ * ------------------------------------------------------------
+ * 概览里 6 张卡片对应 6 个入口：主题 / 子图 / 段落 / 实体 / 关系 / 原文。
+ * 统一套路：先取路由参数，缺了就什么都不做（避免拼出 /topic/undefined），
+ * 然后开新页签，最后 emit 关弹窗 —— 关窗是为了不挡住父页面。
+ * 出错后果：参数缺失时点击表现为"没反应"，比跳到 404 页更好排查。
  * ============================================================ */
-// goDetail —— "查看完整详情 →" 按钮 → 跳文档详情页（默认块 tab）
+// 底部"查看完整详情 →"：只抛事件让父组件决定路由，然后关窗
 function goDetail() {
+  // 父组件拿到 docId 后自己 router.push，弹窗不越权决定页面结构
   emit('openDoc', props.docId);
+  // 不关窗的话，用户从详情页返回时弹窗还压在列表上
   emit('update:modelValue', false);
 }
-// goTab(tab) —— 跳文档详情页 + 指定 tab（origin / chunks）
-//   用户要求"文件格式跳到原文" → goTab('origin')
+
+// 跳文档详情页的某个页签：段落卡片传 chunks，文件格式卡片传 origin
 function goTab(tab) {
+  // 没有 docId 就拼不出详情地址，直接返回（点击表现为无反应）
   if (!props.docId) return;
+  // 两段都 encodeURIComponent，防止 id / tab 里带特殊字符把地址拼歪
   openTab('/doc/' + encodeURIComponent(props.docId) + '?tab=' + encodeURIComponent(tab));
+  // 跳完关窗，避免新页签对应的原页面被弹窗挡住
   emit('update:modelValue', false);
 }
-// goTopic —— 跳主题详情页（新页签）
-//   info.topic.id 是后端 Topic 主键
+
+// 跳主题详情页：主题卡片点击
 function goTopic() {
+  // 主题 id 藏在 info.topic.id；取不到说明后端没补主题信息
   const tid = info.value && info.value.topic && info.value.topic.id;
+  // 没有主题 id：不跳，留在弹窗里（数据不全时宁可无反应）
   if (!tid) return;
+  // hash 路由拼 /topic/<id>，由主题详情页自己再拉数据
   openTab('/topic/' + encodeURIComponent(tid));
+  // 关窗，回到用户原来的列表位置
   emit('update:modelValue', false);
 }
-// goSubGraph —— 跳该子图图谱页
-//   info.subTopicLabel 是后端提供的 neo4j label（例 g03_varieties）
-//   没有子主题（subTopicName 为空）时，跳该主题详情页（兜底）
+
+// 跳子图图谱页；子主题没细分（subTopicLabel 为空）时退化为跳主题详情页
 function goSubGraph() {
+  // 先取主题对象：后面既要用它的 id，也要判空
   const t = info.value && info.value.topic;
+  // 主题 id 既是 /graph 的 topicId 参数，也是无子图时的兜底目标
   const tid = t && t.id;
+  // subTopicLabel 是后端给的 neo4j label（如 g03_varieties），/graph 路由按它加载子图
   const label = info.value && info.value.subTopicLabel;
+  // 连主题都没有：跳过去也是空图，直接放弃
   if (!tid) return;
+  // 有 label 才走子图页，否则走 else 的主题详情兜底
   if (label) {
+    // ?topicId= 让图谱页知道这批节点属于哪个主题，返回按钮才好定位
     openTab('/graph/' + encodeURIComponent(label) + '?topicId=' + encodeURIComponent(tid));
+  // 没 label 的文档属于"未细分"，落到主题总图
   } else {
+    // 没细分子主题：主题总图就是它的"子图"，退到主题详情页
     openTab('/topic/' + encodeURIComponent(tid));
   }
+  // 两种分支都关窗
   emit('update:modelValue', false);
 }
-// goEntities —— 跳主题洞察页 + 实体 tab
+
+// 跳主题洞察页并停在"实体"页签
 function goEntities() {
+  // 洞察页地址依赖主题 id，没有就跳不了
   const tid = info.value && info.value.topic && info.value.topic.id;
+  // 缺主题 id：不跳（洞察页没有独立的文档上下文）
   if (!tid) return;
+  // ?tab=entities 让洞察页默认落在实体列表，而不是关系列表
   openTab('/topic/' + encodeURIComponent(tid) + '/insights?tab=entities');
+  // 关窗
   emit('update:modelValue', false);
 }
-// goRelations —— 跳主题洞察页 + 关系 tab
+
+// 跳主题洞察页并停在"关系"页签
 function goRelations() {
+  // 同样先取主题 id，取不到就放弃
   const tid = info.value && info.value.topic && info.value.topic.id;
+  // 缺主题 id：不跳
   if (!tid) return;
+  // ?tab=relations 让洞察页默认落在关系网格
   openTab('/topic/' + encodeURIComponent(tid) + '/insights?tab=relations');
+  // 关窗
   emit('update:modelValue', false);
 }
 
 /* ============================================================
- * 工具函数（与 DocView 同款 —— 避免两份代码）
+ * 工具函数
+ * ------------------------------------------------------------
+ * 全部是纯函数：不依赖组件状态、不会被 computed 缓存，props 变化也不重算。
+ * 它们只影响一个角标或一行文字，即使输入脏数据也不会阻断弹窗主体渲染。
  * ============================================================ */
-// fileExt —— 从文件名取扩展名（大写，无后缀 → 'BIN'）
+// 取扩展名并转大写；没有文件名时给 'BIN' 兜底，保证格式胶囊永远有字显示
 function fileExt(name) {
+  // 后端字段缺失 / 空文件名：直接兜底，别让下面的正则拿到 undefined
   if (!name) return 'BIN';
-  // 用正则捕获 .xxx 末尾段；无匹配返回 null → 兜底 BIN
+  // 转小写后正则抓末尾的 .xxx；抓不到得到 null，交给下一行兜底
   const m = String(name).toLowerCase().match(/\.([a-z0-9]+)$/);
+  // 命中就返回大写扩展名（模板拿它拼 fmt-md 之类的样式类），否则统一显示 BIN
   return m ? m[1].toUpperCase() : 'BIN';
 }
-// statusText —— 后端 status 枚举值 → 中文（用户要求"用用户语言，不出现英文"）
+
+// status 枚举 → 中文；未知值原样透出，至少不会显示成空白
 function statusText(s) {
+  // 三元链逐项匹配后端状态：extracted / processing / pending / failed
   return s === 'extracted' ? '已抽取'
-       : s === 'processing' ? '处理中'
-       : s === 'pending' ? '待处理'
-       : s === 'failed' ? '失败' : (s || '未知');
+    // 还在跑（模板里是黄色胶囊）
+    : s === 'processing' ? '处理中'
+    // 排队中
+    : s === 'pending' ? '待处理'
+    // 失败；其余未知值原样返回，s 为空时显示"未知"
+    : s === 'failed' ? '失败' : (s || '未知');
 }
-// stageText —— 抽取阶段英文 → 中文（用户需求）
+
+// 抽取阶段英文 → 中文：抽取事件流里每一行的阶段名都靠它翻译
 function stageText(stage) {
+  // 没有阶段（文档还没开始处理）：显示"未开始"，比空字符串友好
   if (!stage) return '未开始';
+  // 用查表映射；表里没有的阶段原样返回，后端新增阶段时不会显示空白
   return ({
+    // 前四个阶段：初始化 → 上传 → 读文件 → 分类归属
     init: '初始化', uploading: '上传中', reading: '读文件', classifying: '分类归属',
+    // 后三个阶段：抽取中 → 完成 / 失败
     uploading_to_lightrag: '抽取中', done: '完成', failed: '失败'
+  // 查表命中就用中文，没命中就原样返回后端给的阶段 key
   })[stage] || stage;
 }
-// fmtTime —— ISO 时间串 → "YYYY-MM-DD HH:mm"
+
+// ISO 时间串 → 'YYYY-MM-DD HH:mm'；解析失败退回原始字符串，绝不抛错
 function fmtTime(iso) {
+  // 空值直接给空串，弹窗上显示为空白而不是 "Invalid Date"
   if (!iso) return '';
+  // try 包住解析与格式化，防止极端输入把整块渲染打断
   try {
+    // new Date 接受 ISO 串；非法串会得到 Invalid Date，后面取出来是 NaN
     const d = new Date(iso);
-    // pad 数字 0..9 → "0n"；其它直接 toString
+    // 补零小工具：个位数前面加 0，保证 09:05 这种格式对齐
     const pad = n => (n < 10 ? '0' + n : '' + n);
+    // 日期部分：年-月-日（getMonth 从 0 开始，所以要 +1）
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
-         + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+      // 时间部分：时:分；秒对概览没意义，故意不显示，让"更新时间"更短
+      + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  // 任何异常都退回原始字符串，用户至少能看到一个值，而不是一片空白
   } catch (_) { return String(iso); }
 }
-// fmtClock —— 时间戳(数字) → "HH:MM:SS"（用于抽取事件流）
+
+// 时间戳 → 'HH:MM:SS'，用于抽取事件流的时刻列
 function fmtClock(ms) {
+  // 空时间戳给空串：事件流该行只显示阶段和说明
   if (!ms) return '';
+  // try 包住解析，避免脏数据把整个事件流渲染打挂
   try {
+    // 毫秒时间戳直接构造 Date；非法值后续取到 NaN
     const d = new Date(ms);
+    // 同样用补零函数，保证 08:03:07 这种对齐
     const pad = n => (n < 10 ? '0' + n : '' + n);
+    // 时分秒三段拼起来；缺位补 0，列宽才稳定
     return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  // 解析失败宁可空着，也不把 NaN:NaN:NaN 打到页面上
   } catch (_) { return ''; }
 }
 </script>

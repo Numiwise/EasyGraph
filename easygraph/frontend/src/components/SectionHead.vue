@@ -33,12 +33,17 @@
 // ============================================================
 // Props / Emits
 // ============================================================
+// 使用 defineProps 声明组件接收的 props，Vue 3 <script setup> 的推荐写法
 defineProps({
+  // 标题文本（必填），父组件必须传入
   title:  { type: String,  required: true },
+  // 是否展开，默认为 true 表示默认展开状态
   open:   { type: Boolean, default: true },
   // 自定义切换文本（可选）。给则优先用；不传则按 open 自动切换。
   toggle: { type: String,  default: '' }
 });
+// 声明组件可以触发的事件，父组件通过 @toggle 监听
+// emit('toggle') 通知父组件切换展开/收起状态
 const emit = defineEmits(['toggle']);
 </script>
 
@@ -47,31 +52,32 @@ const emit = defineEmits(['toggle']);
    圆角浅蓝卡片 + 加粗标题 + 右侧小标签式切换指示。
    这里保留一套等价的 scoped 样式（不依赖外部样式，组件独立可用）。 */
 .section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: var(--primary-soft);
-  border: 1px solid var(--border);
-  cursor: pointer;
-  user-select: none;
-  margin-bottom: 6px;
-  transition: background 0.15s;
+  display: flex; /* 使用 flex 布局让标题和切换文本左右分布 */
+  align-items: center; /* 垂直居中对齐 */
+  justify-content: space-between; /* 两端对齐，标题在左，切换文本在右 */
+  gap: 8px; /* 标题和切换文本之间留 8px 间距 */
+  padding: 6px 10px; /* 内边距保持紧凑 */
+  border-radius: 6px; /* 圆角设计 */
+  background: var(--primary-soft); /* 使用 CSS 变量定义的浅蓝色背景 */
+  border: 1px solid var(--border); /* 边框颜色由 CSS 变量控制 */
+  cursor: pointer; /* 鼠标悬停时显示手型光标，提示可点击 */
+  user-select: none; /* 禁止用户选中文本，提升点击体验 */
+  margin-bottom: 6px; /* 与下方内容留 6px 间距 */
+  transition: background 0.15s; /* 背景色过渡动画，时长 0.15s */
 }
 .section-head:hover {
+  /* hover 时背景色变为渐变蓝，增强交互反馈 */
   background: linear-gradient(95deg, #d3e4ff, #c2d6fb);
 }
 .sh-title {
-  font-size: 12.5px;
-  font-weight: 700;
-  color: var(--primary-strong);
-  letter-spacing: 0.5px;
+  font-size: 12.5px; /* 标题字号 */
+  font-weight: 700; /* 加粗显示 */
+  color: var(--primary-strong); /* 标题颜色使用 CSS 变量定义的主色 */
+  letter-spacing: 0.5px; /* 字间距略微增加，提升可读性 */
 }
 .sh-tog {
-  font-size: 11px;
-  color: var(--text-2);
-  font-weight: 500;
+  font-size: 11px; /* 切换文本字号比标题小 */
+  color: var(--text-2); /* 使用次要文本颜色 */
+  font-weight: 500; /* 中等字重 */
 }
 </style>

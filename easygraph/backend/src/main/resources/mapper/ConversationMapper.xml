@@ -4,9 +4,9 @@
 -->
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
         "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
-<mapper namespace="com.lightrag.v4.repository.mapper.ConversationMapper">
+<mapper namespace="com.lightrag.easygraph.repository.mapper.ConversationMapper">
 
-    <select id="selectByTopicId" resultType="com.lightrag.v4.domain.Conversation">
+    <select id="selectByTopicId" resultType="com.lightrag.easygraph.domain.Conversation">
         SELECT id, topic_id, sub_topic_id, title, mode, source,
                summary_text, summary_msg_count, memory_turns, status,
                created_at, updated_at
@@ -16,7 +16,7 @@
     </select>
 
     <!-- 列全部会话（历史会话列表页用） -->
-    <select id="selectAll" resultType="com.lightrag.v4.domain.Conversation">
+    <select id="selectAll" resultType="com.lightrag.easygraph.domain.Conversation">
         SELECT id, topic_id, sub_topic_id, title, mode, source,
                summary_text, summary_msg_count, memory_turns, status,
                created_at, updated_at
@@ -25,7 +25,7 @@
         ORDER BY updated_at DESC
     </select>
 
-    <select id="selectByTopicAndSubTopic" resultType="com.lightrag.v4.domain.Conversation">
+    <select id="selectByTopicAndSubTopic" resultType="com.lightrag.easygraph.domain.Conversation">
         SELECT id, topic_id, sub_topic_id, title, mode, source,
                summary_text, summary_msg_count, memory_turns, status,
                created_at, updated_at

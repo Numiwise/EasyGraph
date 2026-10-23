@@ -56,19 +56,25 @@ export const loading = ref(false);
  * 成功 → 写 topics.value；失败 → ElMessage.error。
  */
 export async function refresh() {
-    loading.value = true;             // 立刻把 loading 拨成 true（按钮变转圈）
+    // 立刻把 loading 拨成 true：所有引用它的按钮进入转圈状态（响应式传播）
+    loading.value = true;
+    // try 把"发请求 → 检查状态 → 反序列化 → 写 ref"整串包住：任何一步抛错都落到同一个 catch
     try {
-        // 调后端
+        // 调后端 GET /api/topics；fetch 失败（断网）会直接抛进 catch
         const r = await fetch('/api/topics');
-        // r.ok 是 fetch 自带的状态码字段（200..299 = true）
+        // r.ok 是 fetch 自带的状态码字段（200..299 = true），404/500 走 throw
         if (!r.ok) throw new Error('拉主题失败 status=' + r.status);
-        const j = await r.json();      // 反序列化 JSON
-        // j.topics 是 List<Topic>（按 createdAt 倒序已在后端排序）
+        // 反序列化 JSON；后端返非 JSON 时这里抛错进 catch
+        const j = await r.json();
+        // j.topics 是 List<Topic>（按 createdAt 倒序已在后端排序）；兜底空数组避免 undefined.length
         topics.value = j.topics || [];
+    // 出错统一收口：只弹一条错误消息，不把异常继续抛给调用方（刷新失败是"可恢复"状态）
     } catch (e) {
+        // 失败只弹提示不改 topics.value —— 保留旧数据比清空对用户更友好
         ElMessage.error(e.message || String(e));
+    // finally 无条件执行：成功失败都要关掉转圈，否则按钮会一直卡在 loading
     } finally {
-        // 不管成败都恢复 loading
+        // 不管成败都恢复 loading，否则失败时按钮永远转圈
         loading.value = false;
     }
 }
@@ -80,12 +86,30 @@ export async function refresh() {
 export const currentTopicId = ref(null);
 
 /**
+ * 当前主题名（全局单例 ref）。
+ *
+ * 为什么单独维护一个 name 而不每次 topics.value.find(...)：
+ *   - 需要"当前主题名"的地方（如页面标题、面包屑）是渲染即读的热点路径，
+ *     O(1) 取值比每次遍历数组稳；
+ *   - 主题被改名后，只要 setCurrentTopic 再跑一次就会同步到新名字。
+ *   （历史上曾供全局导航条 GlobalNav 使用；该方案已回滚，ref 保留备用。）
+ */
+export const currentTopicName = ref('');
+
+/**
  * 切换当前主题（App.vue 顶部下拉触发）。
  * 把传入的 id 写到 currentTopicId.value，并触发一次 refresh（让侧栏列表保持最新）。
+ * 顺带把主题名同步到 currentTopicName，供 GlobalNav 面包屑直接读。
  *
  * @param {string} topicId
  */
 export async function setCurrentTopic(topicId) {
+    // 先写全局 id：其它组件 watch 这个 ref 立即响应（props 单向数据流的"源"在这里）
     currentTopicId.value = topicId;
+    // 在已加载列表里找主题名；列表还没拉到时 hit 为 undefined
+    const hit = topics.value.find(t => t && t.id === topicId);
+    // 名字找不到就置空串，面包屑显示降级（不能把 undefined 渲染到 DOM）
+    currentTopicName.value = (hit && hit.title) ? hit.title : '';
+    // 刷新一次主题列表，保证侧栏与全局下拉数据一致；await 让失败先于调用方继续传播
     await refresh();
 }

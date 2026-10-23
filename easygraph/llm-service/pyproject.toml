@@ -1,0 +1,67 @@
+# 本文件是 Python 项目的标准元数据清单（PEP 621 规范），pip/uv 安装时读取
+# [project] 段：项目身份与运行依赖，属于打包元数据而非业务代码
+[project]
+# 包名：安装后 `pip show easygraph-llm-service` 看到的名称
+name = "easygraph-llm-service"
+# 包版本标识：仅用于构建产物区分，不代表业务版本号
+version = "0.1.0"
+# 一句话描述：出现在 pip 元数据与镜像仓库页面上
+description = "EasyGraph - LLM orchestration service (langgraph + FastAPI)"
+# Python 版本下限：代码里用到了 3.11 的类型语法，低版本会在解析阶段就失败
+requires-python = ">=3.11"
+
+# 运行期依赖清单（方括号数组，每项一条 "包名>=最低版本"）
+dependencies = [
+    # FastAPI：异步 Web 框架，提供路由、依赖注入、自动 OpenAPI 文档
+    "fastapi>=0.110.0",
+    # uvicorn[standard]：ASGI 服务器；standard 额外带 uvloop/httptools 提升性能
+    "uvicorn[standard]>=0.29.0",
+    # Pydantic v2：请求/响应模型的数据校验与序列化
+    "pydantic>=2.6.0",
+    # pydantic-settings：把环境变量/配置文件自动映射成强类型配置对象
+    "pydantic-settings>=2.2.0",
+    # httpx：异步 HTTP 客户端，调用 LLM、LightRAG 等下游服务
+    "httpx>=0.27.0",
+    # langchain：LLM 应用基础抽象（Prompt、Runnable、输出解析）
+    "langchain>=0.1.20",
+    # langchain-openai：OpenAI 兼容协议的 LangChain 适配层
+    "langchain-openai>=0.1.7",
+    # langgraph：把多步 LLM 流程编排成状态图（节点 + 边 + 状态合并）
+    "langgraph>=0.2.60",
+    # asyncpg：异步 PostgreSQL 驱动，查 LightRAG 的 KV/文档状态表
+    "asyncpg>=0.29.0",
+    # PyYAML：读取 prompt 模板等 YAML 配置文件
+    "PyYAML>=6.0",
+    # tenacity：重试装饰器，LLM 调用失败时按退避策略重试
+    "tenacity>=8.2.3",
+    # structlog：结构化日志，输出带字段的 JSON 便于检索
+    "structlog>=24.1.0",
+    # rank-bm25：纯 Python 的 BM25 实现，做关键词召回
+    "rank-bm25>=0.2.2",
+# 运行期依赖数组结束
+]
+
+# [project.optional-dependencies]：可选依赖组，只在开发/测试时安装
+[project.optional-dependencies]
+# dev 组：本地开发与 CI 用的工具链
+dev = [
+    # pytest：测试框架
+    "pytest>=8.0.0",
+    # pytest-asyncio：让 pytest 支持 async def 测试函数
+    "pytest-asyncio>=0.23.0",
+    # ruff：极快的 Python 代码检查与格式化工具
+    "ruff>=0.3.0",
+# dev 可选依赖数组结束
+]
+
+# [build-system]：声明用哪套构建后端把本项目打成可安装包
+[build-system]
+# 构建期依赖：执行打包动作前需要先装好的工具
+requires = ["setuptools>=68"]
+# 指定构建后端入口：setuptools 的 PEP 517 实现
+build-backend = "setuptools.build_meta"
+
+# [tool.setuptools]：setuptools 专属配置段
+[tool.setuptools]
+# 显式声明要打包的顶层包目录，避免把 tests 等目录误打进去
+packages = ["app"]

@@ -1,7 +1,7 @@
 $env:GOOS = "linux"
 $env:GOARCH = "amd64"
 $env:CGO_ENABLED = "0"
-Set-Location "e:\Trae_coding\lightRAG_agent\lightrag-deploy\lightrag-v4\v4-minio\minio-master"
+Set-Location (Join-Path $PSScriptRoot "minio-master")
 $argList = @('-o', 'minio-linux', '-tags=kqueue,dev', '.')
 $out = & "C:\Go\bin\go.exe" build @argList 2>&1
 $out | Select-Object -Last 30

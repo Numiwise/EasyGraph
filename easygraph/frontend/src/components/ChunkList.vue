@@ -31,11 +31,12 @@
         <span v-if="c.content" class="cl-len">全文 {{ c.content.length }} 字</span>
         <!--
           展开/收起按钮 —— 用户最新要求"反正用户想看可以点展开或用滚条"
-          圆角胶囊 + 蓝色（默认收起态）/ 绿色（展开态）
+          圆角胶囊：收起态蓝色 / 展开态绿色（type 切换，配 plain 保持胶囊观感）
         -->
-        <button class="cl-toggle" @click.stop="toggle(i)">
+        <el-button class="cl-toggle" size="small" plain
+          :type="opened[i] ? 'success' : 'primary'" @click.stop="toggle(i)">
           {{ opened[i] ? '收起 ▴' : '展开 ▾' }}
-        </button>
+        </el-button>
       </div>
       <!--
         正文：默认只显示前 4 行（用户要求"高度太高，缩小到二分之一"）
@@ -49,11 +50,25 @@
 </template>
 
 <script setup>
+/* ============================================================
+ * ChunkList —— 块（chunk）卡片列表
+ * ------------------------------------------------------------
+ * 被谁用：文档详情页的"块"页签、主题洞察页的块网格
+ *   （洞察页外面套 InsightListView，负责分页和顶部"全部展开"）。
+ * props：items（块数组）、emptyText、layout（list/matrix）、forceExpand。
+ * emits：无 —— 展开/收起是纯展示状态，父组件只负责给数据。
+ * 空数据：items 为空时显示一行灰色 emptyText，不渲染任何卡片。
+ * ============================================================ */
+// 引入 reactive 存每张卡的展开态，watch 同步父级的批量展开开关
 import { reactive, watch } from 'vue';
+// 声明 props；块数据由父组件传入，本组件只负责渲染和"单卡展开"状态
 const props = defineProps({
+  // 块列表数组，默认空数组
   items:      { type: Array,  default: () => [] },
+  // 空状态提示文本
   emptyText:  { type: String, default: '' },
-  layout:     { type: String, default: 'list' },   // list | matrix
+  // list | matrix，布局模式
+  layout:     { type: String, default: 'list' },
   /*
    * forceExpand —— InsightListView 顶部"全部展开/收起"按钮传下来的状态
    *   - true：所有块卡都展开（行高自适应）
@@ -61,6 +76,7 @@ const props = defineProps({
    * 用户最新要求"上方展开按钮应该讲当前页块都展开"：
    *   点 InsightListView 顶部按钮 → forceExpand=true → 所有块卡自动展开
    */
+  // 是否强制展开所有块
   forceExpand: { type: Boolean, default: false }
 });
 /*
@@ -68,7 +84,9 @@ const props = defineProps({
  * 默认收起（opened[i]=false）：仅显示前几行
  * 展开（opened[i]=true）：显示完整全文
  */
+// reactive 让对象内部属性变化时触发视图更新
 const opened = reactive({});
+// 切换第 i 个卡片的展开状态
 function toggle(i) { opened[i] = !opened[i]; }
 
 /*
@@ -77,8 +95,11 @@ function toggle(i) { opened[i] = !opened[i]; }
  * watch 立即触发（immediate:false 让初次挂载不响应），让用户单独点卡行为不受干扰。
  */
 watch(() => props.forceExpand, (v) => {
+  // 获取当前页数据，空数组兜底
   const list = props.items || [];
+  // 遍历所有卡片，同步展开状态
   for (let i = 0; i < list.length; i++) opened[i] = !!v;
+// immediate: true 确保组件挂载时立即执行一次
 }, { immediate: true });
 </script>
 
@@ -128,24 +149,8 @@ watch(() => props.forceExpand, (v) => {
 .cl-toggle {
   margin-left: auto;
   flex: 0 0 auto;
-  padding: 3px 12px;
-  font-size: 14px;
   font-weight: 700;
-  border: 1px solid #c5d4e8;
   border-radius: 999px;
-  background: #e0e7ff;
-  color: #4338ca;
-  cursor: pointer;
-  transition: background .15s, border-color .15s, color .15s;
-}
-.cl-toggle:hover {
-  background: #c7d2fe;
-  border-color: #6366f1;
-}
-.cl-item.open .cl-toggle {
-  background: #dcfce7;
-  border-color: #16a34a;
-  color: #15803d;
 }
 
 /*

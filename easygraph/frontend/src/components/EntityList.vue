@@ -36,27 +36,48 @@
 </template>
 
 <script setup>
+/* ============================================================
+ * EntityList —— 实体卡片列表（list / matrix 两种排布）
+ * ------------------------------------------------------------
+ * 被谁用：文档详情页的"实体"页签、主题洞察页的实体网格
+ *   （洞察页外面还套一层 InsightListView，负责分页和"全部展开"）。
+ * props：items（实体数组）、emptyText（空态文案）、layout、forceExpand。
+ * emits：无 —— 点卡片只改本组件内部的展开态，不向父级抛事件。
+ * 空数据：items 为空时只显示一行灰色 emptyText，不留空白卡片。
+ * ============================================================ */
+// 引入 reactive 存每张卡的展开态，watch 同步父级的批量展开开关
 import { reactive, watch } from 'vue';
+// 引入实体类型颜色映射
 import { entityTypeColor } from '../utils/entityTypePalette';
+// 声明 props；实体数据由父组件传入，本组件只记"哪张卡被点开"，不回写数据
 const props = defineProps({
+  // 实体列表数组
   items:      { type: Array,  default: () => [] },
+  // 空状态提示文本
   emptyText:  { type: String, default: '' },
   // list = 一行一条；matrix = 三列紧凑（用户要求"实体也是三列"）
+  // 布局模式
   layout:     { type: String, default: 'list' },
   /*
    * forceExpand —— InsightListView 顶部"全部展开/收起"按钮传下来的状态
    *   - true：所有实体的描述字段都展开（行高自适应）
    *   - false：默认（单击卡片单独切换）
    */
+  // 是否强制展开所有实体
   forceExpand: { type: Boolean, default: false }
 });
+// 获取实体类型颜色
 function typeColor(t) { return entityTypeColor(t); }
 // 每张卡的"描述展开"状态（默认截断，点击展开/收起）
+// 响应式对象，存储每个卡片的展开状态
 const opened = reactive({});
+// 切换第 i 个卡片的展开状态
 function toggle(i) { opened[i] = !opened[i]; }
 // filePath 取最后一段（basename）—— 在 Windows / Linux 都能切
 function baseName(p) {
+  // 空路径返回空字符串
   if (!p) return '';
+  // 按 / 或 \ 分割，取最后一段
   return String(p).split(/[\\/]/).pop();
 }
 
@@ -64,8 +85,11 @@ function baseName(p) {
  * 监听 forceExpand：顶部"全部展开/收起"按钮触发时批量展开/收起
  */
 watch(() => props.forceExpand, (v) => {
+  // 获取实体列表
   const list = props.items || [];
+  // 遍历所有卡片，同步展开状态
   for (let i = 0; i < list.length; i++) opened[i] = !!v;
+// 组件挂载时立即执行
 }, { immediate: true });
 </script>
 

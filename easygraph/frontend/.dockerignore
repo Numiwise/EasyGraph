@@ -1,0 +1,5 @@
+# 构建上下文排除项：避免宿主 Windows 版 node_modules 覆盖容器内
+# Linux 版依赖（esbuild/rollup 原生二进制跨平台不兼容），同时加速构建
+node_modules
+dist
+.git

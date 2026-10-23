@@ -35,29 +35,52 @@
 </template>
 
 <script setup>
+/* ============================================================
+ * 组件契约
+ * ------------------------------------------------------------
+ * 被谁用：文档详情页的"关系"页签、主题洞察页的关系网格，
+ *   统一走 InsightListView 包装（matrix 三列）；也支持 list 一行一条。
+ * props：items（三元组数组）、emptyText（空态文案）、layout（list/matrix）、
+ *   forceExpand（父级"全部展开/收起"开关）。
+ * 空数据：items 为空时只渲染一行灰色 emptyText，不画任何卡片。
+ * ============================================================ */
+// 引入 reactive 存每张卡的展开态，watch 同步父级的批量展开
 import { reactive, watch } from 'vue';
+
+// 声明 props；数据完全由父组件喂，本组件不修改 items，只记"谁被点开了"
 const props = defineProps({
+  // 关系列表数组
   items:      { type: Array,  default: () => [] },
+  // 空状态提示文本
   emptyText:  { type: String, default: '' },
-  layout:     { type: String, default: 'list' },  // list | matrix
+  // list | matrix，布局模式
+  layout:     { type: String, default: 'list' },
   /*
    * forceExpand —— InsightListView 顶部"全部展开/收起"按钮传下来的状态
    *   - true：所有关系的描述字段都展开（行高自适应）
    *   - false：默认（单击卡片单独切换）
    */
+  // 是否强制展开所有关系
   forceExpand: { type: Boolean, default: false }
 });
 // 每张卡的描述展开态（默认收起，只显示一行截断）
+// 响应式对象，存储每个卡片的展开状态
 const opened = reactive({});
+// 切换第 i 个卡片的展开状态
 function toggle(i) { opened[i] = !opened[i]; }
 // 顶部"全部展开/收起"按钮 → 批量同步
 watch(() => props.forceExpand, (v) => {
+  // 获取关系列表
   const list = props.items || [];
+  // 遍历所有卡片，同步展开状态
   for (let i = 0; i < list.length; i++) opened[i] = !!v;
+// 组件挂载时立即执行
 }, { immediate: true });
 // 收起时只显示前 60 字
 function clip(s) {
+  // 转换为字符串
   const str = String(s || '');
+  // 超长截断
   return str.length > 60 ? str.slice(0, 60) + '…' : str;
 }
 
@@ -69,25 +92,39 @@ function clip(s) {
  *   3) rel 兜底
  */
 function relLabel(r) {
+  // 空对象或没数据：返回空串，卡片上就是一片空白而不是 "undefined"
   if (!r) return '';
+  // 优先用关键词：它通常已经是用户能读懂的短词（如"属于""位于"）
   if (r.relKeywords) {
+    // 分割关键词
     const k = String(r.relKeywords).split(/[,，;；]/).map(s => s.trim()).filter(Boolean);
+    // 返回第一个关键词
     if (k.length) return k[0];
   }
+  // 没有关键词就退回描述：描述更长，需要截断才塞得进胶囊
   if (r.relDesc) {
+    // 去除首尾空格
     const d = String(r.relDesc).trim();
+    // 长度合适直接返回
     if (d.length && d.length <= 16) return d;
+    // 截断返回
     if (d.length) return d.substring(0, 14) + '…';
   }
+  // 兜底返回
   return r.rel || r.relation || '相关';
 }
 // 描述超过 16 字才算"长"——需要展示展开/收起按钮
 function hasExtra(r) {
+  // 空对象返回 false
   if (!r) return false;
+  // 描述超长返回 true
   if (r.relDesc && String(r.relDesc).trim().length > 16) return true;
+  // 否则返回 false
   return false;
 }
+// 取关系描述的完整文本（展开时显示），没有描述就返回空串
 function extraText(r) {
+  // 返回描述文本
   return r && r.relDesc ? String(r.relDesc) : '';
 }
 </script>

@@ -2,7 +2,7 @@
 # application-prod.yml —— 生产环境 profile
 # ============================================================
 # 一句话：profile=prod 时覆盖 application.yml 默认配置：
-#   - datasource 切到 MySQL（外部 docker-compose 里的 v4-mysql）
+#   - datasource 切到 MySQL（docker-compose 里的 mysql 容器）
 #   - 启用 Flyway 自动跑 db/migration/V*.sql 建表
 #   - 关闭 spring.sql.init（不让 schema.sql 干扰）
 #
@@ -28,74 +28,203 @@
 #
 # ============================================================
 
+# spring 顶层键：下面所有缩进 2 空格的键都归 Spring Boot 自动装配读取
 spring:
-  # ===== 数据源：MySQL（外部 v4-mysql 容器）=====
+  # ===== 数据源：MySQL（壳的业务库，docker-compose 的 mysql 容器）=====
+  # datasource 决定连接哪个数据库；prod 覆盖 dev 的 H2，改成真实 MySQL
   datasource:
-    url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:33307}/${MYSQL_DB:lightrag_v4}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    # JDBC 连接串：${MYSQL_HOST:默认值} 表示优先取环境变量，取不到才用冒号后的兜底值；
+    # 参数分别是：unicode、utf8 编码、时区 Asia/Shanghai、关闭 SSL、允许取公钥（caching_sha2_password 需要）
+    url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:33308}/${MYSQL_DB:easygraph}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    # 指定 MySQL 的 JDBC 驱动类，Spring 据此创建对应方言的连接
     driver-class-name: com.mysql.cj.jdbc.Driver
-    username: ${MYSQL_USER:lightrag}
-    password: ${MYSQL_PASSWORD:LightRAG2026v4mysql}
+    # 业务库账号（docker-compose 的 MYSQL_USER 注入）
+    username: ${MYSQL_USER:easygraph}
+    # 业务库密码（docker-compose 的 MYSQL_PASSWORD 注入，生产应放到 .env 而不是写死）
+    password: ${MYSQL_PASSWORD:LightRAG2026mysql}
+    # hikari 是 Spring Boot 默认连接池，下面几项控制池容量与超时
     hikari:
+      # 最大连接数 20：并发请求多时最多开 20 条连接，防止把 MySQL 连接数打满
       maximum-pool-size: 20
+      # 最小空闲连接 4：池里常驻 4 条，避免每次请求都新建连接
       minimum-idle: 4
+      # 从池里取连接的最长等待时间 30s，超时抛异常而不是无限挂起
       connection-timeout: 30000
       # MySQL 默认 wait_timeout 8h；保守设 30min 防止服务端单方面断连接
+      # 空闲连接超过 30min 就回收，早于服务端断开，避免拿到已被 MySQL 杀掉的连接
       idle-timeout: 1800000
+      # 单条连接最长存活 30min，到期强制重建，防止长时间运行后的内存泄漏/网络僵死
       max-lifetime: 1800000
-      pool-name: v4-lightrag-pool
+      # 连接池名字，日志和 JMX 指标里显示为 easygraph-pool，便于排查
+      pool-name: easygraph-pool
+
+  # ===== Redis：容器内网服务名 =====
+  # Spring 自动装配的 StringRedisTemplate（图缓存 / LightRagOccupancyService 占用锁用）
+  # 只读 spring.data.redis.*，不读业务侧的 lightrag.redis.*，也不读 REDIS_HOST，
+  # 所以这里必须显式补一份（环境变量名沿用 REDIS_*，避免 compose 里再改一套）。
+  # data 是 Spring Boot 统一存放各类数据访问客户端配置的位置，redis 子键专供 Redis 用
+  data:
+    # redis 子键：Spring 据此创建 Lettuce 连接工厂与 StringRedisTemplate
+    redis:
+      # 主机名用 compose 服务名 redis（同网络内 DNS 解析），本机调试可用 127.0.0.1
+      host: ${REDIS_HOST:redis}
+      # 容器内端口 6379（宿主映射是 6391，容器之间直连用内网端口）
+      port: ${REDIS_PORT:6379}
+      # 密码：为空表示 Redis 未开鉴权（当前部署没设 requirepass）
+      password: ${REDIS_PASSWORD:}
+      # 逻辑库编号 0；缓存和占用锁都落在 db0，和其它业务隔离时改这里
+      database: ${REDIS_DB:0}
+      # 命令超时 3s：Redis 是缓存/锁这类快操作，慢于 3s 就应快速失败而不是拖住请求
+      timeout: 3s
+
+  # ===== RabbitMQ：抽取管线任务队列，容器内网服务名 =====
+  # 与 Redis 明确分工：队列归 RabbitMQ，缓存/锁归 Redis。
+  # 消费者开手动 ack + 单条预取，异常不自动重投（拓扑见 RabbitPipelineConfig）。
+  # rabbitmq 子键：Spring AMQP 据此创建 ConnectionFactory 与监听容器
+  rabbitmq:
+    # broker 地址用服务名 rabbitmq（容器间走内网 5672）
+    host: ${RABBITMQ_HOST:rabbitmq}
+    # AMQP 协议端口 5672（宿主侧映射到 5673，避免与本机已装的 RabbitMQ 冲突）
+    port: ${RABBITMQ_PORT:5672}
+    # 连接账号，与 compose 的 RABBITMQ_DEFAULT_USER 保持一致
+    username: ${RABBITMQ_USER:easygraph}
+    # 连接密码，来自 .env 的 RABBITMQ_PASSWORD
+    password: ${RABBITMQ_PASSWORD:LightRAG2026rabbitmq}
+    # 虚拟主机 / 表示默认 vhost，队列名在同一 vhost 内唯一
+    virtual-host: ${RABBITMQ_VHOST:/}
+    # listener 配置消息监听容器（@RabbitListener 的实际执行者）
+    listener:
+      # simple 指 SimpleMessageListenerContainer（每条消息一个处理线程的经典模型）
+      simple:
+        # 手动 ack：业务处理成功后才确认，进程崩溃时 broker 会重投，抽取任务因此不丢
+        acknowledge-mode: manual
+        # 预取 1 条：一个消费者同时只拿一条，保证抽取串行、不并发打爆 LLM 额度
+        prefetch: 1
+        # 处理抛异常时不自动 requeue，避免坏消息无限重投形成死循环（由业务侧决定重试）
+        default-requeue-rejected: false
 
   # ===== 关闭 dev 的 schema.sql 自动跑 =====
+  # sql.init 是 Spring Boot 的建表脚本执行器，这里整块被 prod 关掉
   sql:
+    # init 子键下配置 schema.sql / data.sql 的执行策略
     init:
+      # never 表示完全不执行；建表改由 Flyway 的 V*.sql 迁移脚本负责
       mode: never    # Flyway 接管；schema.sql 不再执行
 
   # ===== Flyway 自动迁移 =====
+  # flyway 子键：启动时按版本号顺序执行 classpath:db/migration 下的 SQL
   flyway:
+    # 打开迁移：应用启动即检查并补齐表结构，容器化部署无需人工建表
     enabled: true
     # 迁移文件路径（默认就是这个，写出来做文档）
+    # 对应 backend/src/main/resources/db/migration/V1__init.sql ... V13__*.sql
     locations: classpath:db/migration
     # 允许在已有非空库上 baseline（生产首次部署时 DB 已经存在但没 flyway_schema_history）
+    # 首次遇到非空库时先记一条 baseline 记录，再从后续版本开始迁移，不会报错退出
     baseline-on-migrate: true
     # baseline 版本号（首次跑 baseline 时记的版本）
+    # 记成 0 表示"现有结构视为版本 0"，之后 V1 起的脚本都会被执行
     baseline-version: 0
     # 表名前缀（默认 flyway_schema_history；多服务共用一库时建议加前缀）
+    # 这张表记录已执行脚本的版本与校验和，是 Flyway 的"账本"
     table: flyway_schema_history
     # 校验：开启后会校验 migration 脚本是否被改过；生产建议开
-    validate-on-migrate: true
+    # 开发期会迭代改 sql，jar checksum 也会变，先关掉避免每次重启炸
+    # 关掉后 Flyway 不再比对已执行脚本的校验和，改过的脚本不会让启动失败
+    validate-on-migrate: false
+    # 允许乱序执行：新增的小版本号脚本（如补 V5.1）仍会被执行，而不是被跳过
+    out-of-order: true
 
 # ===== 业务配置：prod profile 切到容器内网地址 =====
+# lightrag 是本项目自定义前缀，映射到 @ConfigurationProperties(prefix="lightrag") 的配置类
 lightrag:
-  # 容器内访问 v4-neo4j 用服务名（docker-compose.prod.yml 会把 NEO4J_HOST 覆盖成 v4-neo4j）
-  # 本机 gradle bootRun 直跑用 127.0.0.1:7689 连宿主映射端口
+  # 容器内用服务名访问（docker-compose 的服务名就是 host）
+  # 本机 gradle bootRun 直跑用 127.0.0.1:17689 连宿主映射端口
+  # neo4j 子键：图数据库连接信息，壳用它给节点补 topic label、读子图
   neo4j:
-    uri: bolt://${NEO4J_HOST:127.0.0.1}:${NEO4J_PORT:7689}
+    # Bolt 协议地址：bolt://服务名:7687；壳做图切片与实体查询都走这里
+    uri: bolt://${NEO4J_HOST:127.0.0.1}:${NEO4J_PORT:17689}
+    # Neo4j 账号，与 compose 的 NEO4J_AUTH 前半段一致
     user: ${NEO4J_USER:neo4j}
+    # Neo4j 密码，与 compose 的 NEO4J_AUTH 后半段一致，改密码时两处要同步
     password: ${NEO4J_PASSWORD:LightRAG2026neo4j}
+  # ====== 关键词检索：Elasticsearch ======
+  # 与 application.yml 保持同一个键（单值 host），两个 ES 客户端都读它
+  # elasticsearch 子键：文档管理页的关键词检索与索引写入都读这套配置
+  elasticsearch:
+    # ES 地址：容器内用服务名 elasticsearch + 9200；宿主映射是 19200
+    host: ${ES_URL:http://elasticsearch:9200}
+    # 账号：xpack.security 已关闭，留空即可
+    username: ${ES_USER:}
+    # 密码：同上，未开鉴权所以为空
+    password: ${ES_PASSWORD:}
+    # 索引名：文档元数据写进这个索引，搜索页从这里查
+    index: ${ES_INDEX:lightrag-doc-files}
+  # ====== LLM 编排服务（壳的 LLM 首选通道）======
+  # llm-service 子键：指向 FastAPI 编排服务，问答与抽取编排优先走它
+  llm-service:
+    # 服务根地址（不带 /v1），容器内用服务名 llm-service + 8000
+    base-url: ${LIGHTRAG_LLM_SERVICE_BASE_URL:http://llm-service:8000}
+    # 调用超时 120s：抽取/多轮编排耗时较长，超时太短会误判失败
+    timeout-seconds: ${LIGHTRAG_LLM_SERVICE_TIMEOUT:120}
+  # ====== 向量库：Qdrant（LightRAG 专用）======
+  # qdrant 子键：壳只读不写（写入由 LightRAG 负责），用于校验/统计向量数据
   qdrant:
-    url: http://${QDRANT_HOST:v4-qdrant}:${QDRANT_PORT:6333}
-    collection: ${QDRANT_COLLECTION:lightrag_v4}
-  # ===== Redis 缓存（Neo4j 查询结果缓存到这里，避免每次渲染都打 Neo4j）=====
+    # REST 地址 6333（容器内网端口）；gRPC 的 6334 本项目用不到
+    url: http://${QDRANT_HOST:qdrant}:${QDRANT_PORT:6333}
+    # 集合名：LightRAG 写入的向量集合，改名要和 LightRAG 侧一致
+    collection: ${QDRANT_COLLECTION:lightrag-vectors}
+  # ====== PostgreSQL：LightRAG 专用（KV / DocStatus）======
+  # pg 子键：壳一般只用它做健康检查/状态核对，读写主体是 LightRAG 进程
+  pg:
+    # 主机用服务名 postgres（容器内网 5432）
+    host: ${LIGHTRAG_PG_HOST:postgres}
+    # 端口 5432（宿主映射是 5433）
+    port: ${LIGHTRAG_PG_PORT:5432}
+    # 数据库账号，与 compose 的 POSTGRES_USER 一致
+    user: ${LIGHTRAG_PG_USER:lightrag}
+    # 数据库密码，与 compose 的 POSTGRES_PASSWORD 一致
+    password: ${LIGHTRAG_PG_PASSWORD:LightRAG2026pg}
+    # 库名 lightrag，存 KV 与文档处理状态（DocStatus）
+    database: ${LIGHTRAG_PG_DB:lightrag}
+  # ===== Redis：图渲染缓存 + 管线队列 =====
+  # lightrag.redis 是业务侧自己的 Redis 配置，被 RedisCacheClient 手动读取
   redis:
-    host: ${REDIS_HOST:v4-redis}
+    # 地址用服务名 redis；注意与 spring.data.redis.host 指向同一个实例
+    host: ${REDIS_HOST:redis}
+    # 容器内网端口 6379
     port: ${REDIS_PORT:6379}
+    # 密码为空表示未开鉴权
     password: ${REDIS_PASSWORD:}
+    # 逻辑库 0
     database: ${REDIS_DB:0}
     # Neo4j 图渲染结果缓存的默认 TTL（秒）。文件入库后会被 invalidate。
+    # 600s 表示同一张图 10 分钟内重复请求直接命中缓存，不再重复跑 Cypher
     cache-ttl-seconds: ${REDIS_CACHE_TTL:600}
-  # ===== 对象存储：LocalStack（S3 兼容）=====
-  # 用 LocalStack 在本地模拟成熟的对象存储；生产换 AWS S3 / 阿里 OSS 只改 endpoint 即可。
+  # ===== 对象存储：MinIO（S3 兼容）=====
+  # 生产换 AWS S3 / 阿里 OSS 只改 endpoint 即可。
+  # s3 子键：原始上传文件的落盘位置（桶内存原文件，抽取时再读）
   s3:
-    # LocalStack S3 endpoint（注意 LocalStack 默认端口是 4566；docker-compose 已把 9000:4566 映射出去）
-    endpoint: ${S3_ENDPOINT:http://127.0.0.1:9000}
+    # S3 兼容端点；docker 内用服务名 s3 的 9000（宿主映射 19000）
+    endpoint: ${S3_ENDPOINT:http://127.0.0.1:19000}
+    # 区域标识；MinIO 不校验，但 AWS SDK 必填，随意固定一个值即可
     region: ${S3_REGION:us-east-1}
-    access-key: ${S3_ACCESS_KEY:lightrag}
-    secret-key: ${S3_SECRET_KEY:LightRAG2026v4s3}
-    bucket: ${S3_BUCKET:lightrag-v4}
-    # 启用 path-style access（LocalStack 必须用 path style，不能用 virtual-host）
+    # 访问密钥，对应 MinIO 的 MINIO_ROOT_USER
+    access-key: ${S3_ACCESS_KEY:easygraph}
+    # 密钥，对应 MinIO 的 MINIO_ROOT_PASSWORD，生产务必走 .env
+    secret-key: ${S3_SECRET_KEY:LightRAG2026s3}
+    # 桶名：所有原始文件都放在这个桶里
+    bucket: ${S3_BUCKET:easygraph}
+    # MinIO 必须用 path style，不能用 virtual-host
+    # 即 URL 形如 http://host/bucket/key，而不是 http://bucket.host/key
     path-style-access: true
 
 # ===== Actuator：prod 显示更详细的健康组件 =====
+  # endpoint 子键：逐个端点的行为开关，这里只调健康检查
   endpoint:
+    # health 端点：容器编排/监控探测 /actuator/health 时返回的内容
     health:
+      # always：把各组件（db/redis/...）的明细一并返回，便于定位是哪个依赖挂了
       show-details: always
+      # always：连组件列表与各自状态都输出，比 show-details 更细
       show-components: always

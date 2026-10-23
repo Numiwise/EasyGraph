@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  favicon.svg —— EasyGraph 浏览器页签图标（站点图标）。
+
+  为什么用 SVG 而不是 png/ico：
+    - 现代浏览器（Chrome/Edge/Firefox/Safari 14+）都支持 SVG favicon，矢量缩放任意尺寸不糊；
+    - 一个文件就够，不用维护 favicon.ico / favicon-16x16.png / apple-touch-icon.png 三件套；
+    - 体积只有 1KB 左右，比位图小。
+
+  图案含义（与产品定位一致）：
+    - 深紫 → 靛蓝渐变底：延续首页 / 主题页的紫金配色，卡片风格统一；
+    - 3 个圆点 + 2 条连线：抽象的"知识图谱"——节点（实体）与关系（边）；
+    - 中心节点带高光：呼应"向 AI 提问 → 命中核心实体"的检索语义。
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- 圆角方形底板：浏览器会把 SVG 裁成圆形/方形，随浏览器设置 -->
+  <defs>
+    <linearGradient id="egBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="55%" stop-color="#5b21b6"/>
+      <stop offset="100%" stop-color="#312e81"/>
+    </linearGradient>
+    <linearGradient id="egGold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffe9a3"/>
+      <stop offset="100%" stop-color="#f5b301"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 底板 -->
+  <rect x="0" y="0" width="64" height="64" rx="14" fill="url(#egBg)"/>
+
+  <!-- 连线（关系）：先画线，再画点，点会盖在线端点上，看起来更干净 -->
+  <g stroke="#c4b5fd" stroke-width="2.6" stroke-linecap="round" opacity="0.9">
+    <line x1="20" y1="21" x2="32" y2="33"/>
+    <line x1="44" y1="20" x2="32" y2="33"/>
+    <line x1="32" y1="33" x2="22" y2="45"/>
+    <line x1="32" y1="33" x2="44" y2="44"/>
+    <line x1="22" y1="45" x2="44" y2="44"/>
+  </g>
+
+  <!-- 外围节点（实体） -->
+  <circle cx="20" cy="21" r="5" fill="#ddd6fe"/>
+  <circle cx="44" cy="20" r="5" fill="#ddd6fe"/>
+  <circle cx="22" cy="45" r="4.6" fill="#ddd6fe"/>
+  <circle cx="44" cy="44" r="4.6" fill="#ddd6fe"/>
+
+  <!-- 中心节点（金色高光 = 被检索命中的核心实体） -->
+  <circle cx="32" cy="33" r="8" fill="url(#egGold)"/>
+  <circle cx="29.5" cy="30.5" r="2.6" fill="#fff8e1" opacity="0.85"/>
+</svg>

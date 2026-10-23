@@ -29,8 +29,14 @@
         - 左：共 N 条
         - 展开/收起按钮（用户最新要求"上方还需要展开按钮，让所有当前页块都展开"）
     -->
-    <div v-if="total > 0" class="ilv-toolbar-top">
+    <div v-if="total > 0 || $slots.toolbarExtra" class="ilv-toolbar-top">
       <span class="ilv-info">共 <b>{{ total }}</b> 条</span>
+      <!--
+        具名插槽 toolbarExtra：父组件可在此注入"实体类型筛选下拉复选框"等控件，
+        与"共 N 条"同一行融为一体（用户要求：不要大色块图例，参考本行设计）。
+        注意：即使 total=0（筛选后没有数据）工具条仍显示，用户能重新勾选。
+      -->
+      <slot name="toolbarExtra"></slot>
       <span class="ilv-spacer"></span>
       <!--
         展开/收起切换：当前页所有块都展开
@@ -38,11 +44,12 @@
         - collapsed=false：当前页所有块展开全文（行高自适应）
         用户最新要求"上方展开按钮应该讲当前页块都展开"
       -->
-      <button class="ilv-toggle" :class="{ expanded: !collapsed }"
-              :title="collapsed ? '展开（当前页所有块都展开全文）' : '收起（当前页所有块恢复收起）'"
-              @click.stop="toggleCollapse">
+      <el-button class="ilv-toggle" size="small" plain
+        :type="collapsed ? 'primary' : 'success'"
+        :title="collapsed ? '展开（当前页所有块都展开全文）' : '收起（当前页所有块恢复收起）'"
+        @click.stop="toggleCollapse">
         <span class="ilv-toggle-icon">{{ collapsed ? '全部展开 ▾' : '全部收起 ▴' }}</span>
-      </button>
+      </el-button>
     </div>
 
     <!--
@@ -95,17 +102,25 @@
  *   emptyText —— 列表子组件的 empty-text prop
  *   defaultPageSize —— 默认每页条数（用户要求 "9 条 = 三行九格"，默认 9）
  * ============================================================ */
+// 引入响应式 API
 import { ref, computed, watch } from 'vue';
 
 // 事件透传：让父组件能捕获列表内部点击事件（DocDetailView 点块卡片弹块详情）
+// 声明 itemClick 事件
 const emit = defineEmits(['itemClick']);
 
+// 声明 props；本组件只做"切片 + 分页 + 全展开开关"，不碰数据内容
 const props = defineProps({
+  // 数据数组
   items:      { type: Array,  default: () => [] },
+  // 列表组件
   listComp:   { type: [Object, Function], required: true },
+  // 布局模式
   layout:     { type: String, default: 'matrix' },
+  // 空状态文本
   emptyText:  { type: String, default: '' },
   // 用户最新要求："都设置为 10 行默认"→"三行九格" → 默认 9（matrix 三列 × 三行）
+  // 默认每页条数
   defaultPageSize: { type: Number, default: 9 }
 });
 
@@ -113,33 +128,45 @@ const props = defineProps({
  * 响应式状态
  * ============================================================ */
 // 当前页码
+// 当前页码
 const page = ref(1);
 // 每页条数：默认 9（matrix 3 列 × 3 行），可由外部 defaultPageSize 覆盖
+// 每页条数
 const pageSize = ref(props.defaultPageSize);
 // 折叠状态：true = 当前页所有卡片压缩（默认），false = 当前页所有卡片展开
 //   用户最新要求："上方展开按钮应该讲当前页块都展开" → 顶部按钮控制所有当前页块的展开
+// 折叠状态
 const collapsed = ref(true);
 
 /* ============================================================
  * 计算属性
  * ============================================================ */
 // 总条数
+// 计算总条数
 const total = computed(() => (props.items || []).length);
 // 总页数（最少 1 页）
+// 计算总页数
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)));
 // 当前页要显示的切片
 const pagedItems = computed(() => {
+  // 获取数据列表
   const list = props.items || [];
+  // 计算起始索引
   const start = (page.value - 1) * pageSize.value;
+  // 切片返回当前页数据
   return list.slice(start, start + pageSize.value);
 });
 
 /* ============================================================
  * 动作：分页按钮
  * ============================================================ */
+// 跳转到第一页
 function goFirst() { page.value = 1; }
+// 上一页
 function prev()    { if (page.value > 1) page.value--; }
+// 下一页
 function next()    { if (page.value < totalPages.value) page.value++; }
+// 跳转到最后一页
 function goLast()  { page.value = totalPages.value; }
 
 /*
@@ -148,7 +175,9 @@ function goLast()  { page.value = totalPages.value; }
  *   - el-input-number 的 @change 会传 n 进来；非法值（n=undefined 等）会被忽略
  */
 function goPage(n) {
+  // 非法值直接返回
   if (!n || n < 1 || n > totalPages.value) return;
+  // 设置页码
   page.value = n;
 }
 
@@ -159,12 +188,15 @@ function goPage(n) {
  *   - 子组件（如 ChunkList）根据 force-expand 批量同步所有卡片展开
  */
 function toggleCollapse() {
+  // 切换折叠状态
   collapsed.value = !collapsed.value;
 }
 
 // 监听数据总量变化时回到第 1 页（避免停留在空页）
 watch(total, (n) => {
+  // 数据变少（筛选后）可能让当前页越界：停在空页用户会以为没数据，必须退回第 1 页
   if (page.value > Math.max(1, Math.ceil(n / pageSize.value))) {
+    // 重置到第一页
     page.value = 1;
   }
 });
@@ -191,24 +223,8 @@ watch(total, (n) => {
 /* 全部展开 / 收起按钮（用户最新要求"上方展开按钮应该讲当前页块都展开"）
    默认收起态（蓝色）→ 点击变展开态（绿色） */
 .ilv-toggle {
-  display: inline-flex; align-items: center; gap: 4px;
-  padding: 5px 14px;
-  font-size: 13px; font-weight: 700;
-  border: 1px solid #c5d4e8;
+  font-weight: 700;
   border-radius: 999px;
-  background: #f1f5f9;
-  color: #1f6feb;
-  cursor: pointer;
-  transition: background .15s, border-color .15s, color .15s;
-}
-.ilv-toggle:hover {
-  background: #e0e7ff;
-  border-color: #6366f1;
-}
-.ilv-toggle.expanded {
-  background: #dcfce7;
-  border-color: #16a34a;
-  color: #15803d;
 }
 .ilv-toggle-icon {
   font-size: 12px;

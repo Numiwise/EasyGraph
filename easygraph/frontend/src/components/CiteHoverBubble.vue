@@ -59,10 +59,15 @@
  *   content —— 原文片段（可能很长，但本组件会用 overflow-y 滚动）
  */
 const props = defineProps({
+  // 气泡可见性
   visible: { type: Boolean, default: false },
+  // x 坐标
   x: { type: Number, default: 0 },
+  // y 坐标
   y: { type: Number, default: 0 },
+  // 标题文本
   title: { type: String, default: '' },
+  // 内容文本
   content: { type: String, default: '' }
 });
 
@@ -81,6 +86,7 @@ const emit = defineEmits(['enter', 'move', 'leave']);
  * 鼠标进入气泡或移动时调用 —— 用户已经"明确进入"气泡，不能再消失。
  * （延迟隐藏逻辑由父组件 QueryView 的 scheduleHoverHide 管理）
  */
+// 空实现，预留接口
 function cancelHide() {}
 
 /* ============================================================
@@ -89,8 +95,11 @@ function cancelHide() {}
  *  onMove  气泡内移动 → 取消延迟 + 通知父组件
  *  onLeave 离开气泡  → 取消延迟 + 通知父组件 visible=false
  * ============================================================ */
+// 进入气泡
 function onEnter() { cancelHide(); emit('enter'); }
+// 气泡内移动
 function onMove()  { cancelHide(); emit('move'); }
+// 离开气泡
 function onLeave() { cancelHide(); emit('leave'); }
 </script>
 
