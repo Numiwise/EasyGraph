@@ -66,9 +66,11 @@ desktop.ini
 backend-bootrun.log
 
 # ---- 文档 ----
-# docs/ 下只提交合并后的技术手册；其他本地笔记、草稿不入仓库
+# docs/ 下只提交技术手册与用户说明书配图；其他本地笔记、草稿不入仓库
 /docs/*
 !/docs/PROJECT_GUIDE.md
+!/docs/assets/
+!/docs/assets/**
 
 # ---- 嵌套第三方源码 ----
 # minio 与 lightrag 都随仓库提交：
