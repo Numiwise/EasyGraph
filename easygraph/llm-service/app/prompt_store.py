@@ -15,9 +15,11 @@ from __future__ import annotations
 import logging
 from functools import lru_cache
 from pathlib import Path
+# structlog：结构化日志（key=value）
+import structlog
 
 # 模块级 logger：占位符没填完时告警，便于上线后第一时间发现模板写错
-log = logging.getLogger(__name__)
+log = structlog.get_logger()
 
 # 提示词目录：与本文件同级（app/prompts/），容器里路径固定为 /app/app/prompts
 PROMPT_DIR = Path(__file__).resolve().parent / "prompts"

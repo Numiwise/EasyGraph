@@ -15,8 +15,8 @@ from __future__ import annotations
 
 # json：把一帧序列化成一行文本
 import json
-# logging：出错时打日志（此时 HTTP 状态码已经发出去了，只能靠日志+error 帧）
-import logging
+# structlog：结构化日志（key=value），错误路径上用它避免 stdlib logger 抛 TypeError
+import structlog
 # Any / AsyncIterator：请求体字段宽松用 Any，流式生成器返回类型用 AsyncIterator
 from typing import Any, AsyncIterator
 
@@ -33,8 +33,11 @@ from app.graphs.answer import get_answer_graph
 from app.clients.error_map import classify_llm_error
 
  
-# 模块级 logger：路由内出错且无法改状态码时，靠它留痕
-log = logging.getLogger(__name__)
+# 模块级 logger：路由内出错且无法改状态码时，靠它留痕。
+# 用 structlog：下面要按 key=value 打结构化字段，stdlib logging 的
+# .error(msg, **kwargs) 不接受任意关键字参数，传 error=... 会抛 TypeError；
+# 而这行在异常处理路径上，日志自己炸掉会盖住真正的原始异常。
+log = structlog.get_logger()
 
 # main.py 以 prefix="/llm/answer" 挂载
 router = APIRouter()
