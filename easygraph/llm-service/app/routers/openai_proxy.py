@@ -14,13 +14,13 @@
 from __future__ import annotations
 
 # json：构造/解析错误体
-# logging：记录代理调用（容器 stdout）
-import logging
 # Any：请求体是任意 JSON
 from typing import Any
 
 # httpx：代理转发用异步 HTTP 客户端（支持流式读取）
 import httpx
+# structlog：结构化日志（key=value），错误路径上用它避免 stdlib logger 抛 TypeError
+import structlog
 # APIRouter：把 /v1 下三个端点注册到 main.py
 from fastapi import APIRouter, Request
 # JSONResponse：非流式透传；Response：错误体原样回传
@@ -29,8 +29,13 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 # get_settings：读上游地址与密钥（lru_cache 单例）
 from app.settings import get_settings
 
-# 模块日志
-log = logging.getLogger(__name__)
+# 模块日志：用 structlog 而不是 stdlib logging。
+# 为什么：下面几处日志要按 key=value 打结构化字段（stream/model/error），
+#   stdlib logging 的 .info(msg, **kwargs) 不接受任意关键字参数，
+#   传 error=... 会直接抛 TypeError —— 而这行日志恰好在**错误处理路径**上，
+#   一旦上游连接失败，日志自己再炸一次，异常就会盖住真正的原始异常，
+#   上游原本该收到的 502 也退化成 500 + ASGI 堆栈。
+log = structlog.get_logger()
 
 # 本模块路由实例；main.py 以 prefix="/v1" 挂载
 router = APIRouter()

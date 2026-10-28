@@ -48,9 +48,11 @@ from app.graphs.prompt_simple import get_chat_model_for
 from app.retrieval.rerank import rerank_chunks
 # BM25 关键词召回：模式名里带 bm25 时启用，与图谱/向量召回合并后统一重排
 from app.retrieval.bm25 import bm25_retrieve
+# structlog：结构化日志（key=value）
+import structlog
 
 # 模块级 logger：日志名就是模块路径，便于按模块过滤
-log = logging.getLogger(__name__)
+log = structlog.get_logger()
 
 # 关系 key 内部连接符，与 Java TopicBindingService.REL_JOIN 保持一致（两端必须完全相同）
 REL_JOIN = "\u0001"

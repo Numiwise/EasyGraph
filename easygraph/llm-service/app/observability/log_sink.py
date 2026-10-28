@@ -31,9 +31,14 @@ from typing import Any, Optional
 
 # httpx：异步 POST 日志到 Java 后端，连接池复用
 import httpx
+# structlog：结构化日志（key=value）
+import structlog
 
-# 本模块 logger：只用于"日志推送失败"这类自检告警，不会递归推送到 Java 端
-log = logging.getLogger(__name__)
+# 本模块 logger：只用于"日志推送失败"这类自检告警，不会递归推送到 Java 端。
+# 用 structlog：下面几处要按 key=value 打结构化字段，stdlib logging 的
+# .warning(msg, **kwargs) 不接受任意关键字参数，传 error=... 会抛 TypeError，
+# 而这几行都在异常处理路径上，日志自己炸掉会盖住真正的原始异常。
+log = structlog.get_logger()
 
 
 # 时间戳工具：全服务埋点共用它，保证 Java 端按时间排序时口径一致
