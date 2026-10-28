@@ -1,0 +1,147 @@
+# ============================================================
+# EasyGraph 腾讯云部署覆盖文件（cloud override）
+# ------------------------------------------------------------
+# 用途：把「本地开发调试」配置收敛成「云上安全部署」配置。
+#
+# 叠加方式（务必两个 -f 一起给，只给一个不会生效）：
+#   cd easygraph
+#   docker compose -p easygraph-v5 \
+#     -f docker-compose.yml -f docker-compose.cloud.yml up -d
+#
+# ------------------------------------------------------------
+# 【为什么用覆盖文件，而不是直接改 docker-compose.yml】
+#   仓库那份 docker-compose.yml 是给本地开发调试用的：
+#   本机确实需要用浏览器直连 Neo4j Browser(17476)、MinIO 控制台(19001)
+#   这些端口来排查问题。云端部署则不该把数据库暴露到公网。
+#   两套环境端口策略本就不同，用 override 各自表达，源码不用分叉。
+#
+# 【本文件覆盖了两件事】
+#   1. ports  —— 把所有数据库端口从 0.0.0.0 收到 127.0.0.1，
+#                只留 frontend(12800) 作为公网入口。
+#   2. networks —— 换成独立网络 easygraph-v5-net，
+#                与 V2.3 云端版用的 easygraph-net 彻底隔离（否则 IP 段冲突）。
+#
+# 【关键：为什么必须用 !override / !reset 标签】
+#   compose 覆盖文件对「列表型字段」(ports / networks / volumes) 默认是【追加】，
+#   不是替换。若直接写：
+#       ports:
+#         - "127.0.0.1:17476:7474"
+#   合并后实际是：
+#       ports:
+#         - "17476:7474"                        # 仓库原值，绑 0.0.0.0
+#         - "127.0.0.1:17476:7474"             # 覆盖新增，绑 127.0.0.1
+#   同一个宿主端口被绑两次（一次 0.0.0.0 一次 127.0.0.1），
+#   Docker 直接报 "failed to bind host port ...: address already in use"。
+#   !override 表示「整个替换掉」，!reset 表示「清空后用下面的」。
+#   需要 Compose v2.24+（实测 v5.1.4 支持）。
+# ============================================================
+
+services:
+  # ============================================================
+  # 对外入口：前端 nginx（唯一需要公网可访问的服务）
+  # ============================================================
+  frontend:
+    ports: !override
+      - "12800:10200"
+    networks: !override
+      easygraph-v5-net: {}
+
+  # ============================================================
+  # 以下服务一律只绑 127.0.0.1
+  # 端口仍发布到宿主机，但只有本机能连（宿主机上的排查工具仍可用）；
+  # 公网侧（腾讯云安全组 + 外部扫描）完全打不开。
+  # ============================================================
+
+  # LightRAG 检索引擎：WebUI 入口，nginx 通过容器名反代
+  lightrag:
+    ports: !override
+      - "127.0.0.1:19621:9621"
+    networks: !override
+      easygraph-v5-net: {}
+
+  # LLM 统一网关：只允许 backend 容器内访问 + 本机排查
+  llm-service:
+    ports: !override
+      - "127.0.0.1:18000:8000"
+    networks: !override
+      easygraph-v5-net: {}
+
+  # Neo4j 图数据库：Bolt(7687) 与 HTTP(7474) 都不对外开放
+  neo4j:
+    ports: !override
+      - "127.0.0.1:17476:7474"
+      - "127.0.0.1:17689:7687"
+    networks: !override
+      easygraph-v5-net: {}
+
+  # Qdrant 向量库：REST(6333) 与 gRPC(6334)
+  qdrant:
+    ports: !override
+      - "127.0.0.1:16335:6333"
+      - "127.0.0.1:16336:6334"
+    networks: !override
+      easygraph-v5-net: {}
+
+  # MySQL 业务库
+  mysql:
+    ports: !override
+      - "127.0.0.1:33308:3306"
+    networks: !override
+      easygraph-v5-net: {}
+
+  # Redis 缓存与抽取占用锁
+  redis:
+    ports: !override
+      - "127.0.0.1:6391:6379"
+    networks: !override
+      easygraph-v5-net: {}
+
+  # MinIO 对象存储：API(9000) 与控制台(9001)
+  s3:
+    ports: !override
+      - "127.0.0.1:19000:9000"
+      - "127.0.0.1:19001:9001"
+    networks: !override
+      easygraph-v5-net: {}
+
+  # Elasticsearch 关键词检索
+  elasticsearch:
+    ports: !override
+      - "127.0.0.1:19200:9200"
+    networks: !override
+      easygraph-v5-net: {}
+
+  # RabbitMQ 队列：AMQP(5672) 与管理台(15672)
+  rabbitmq:
+    ports: !override
+      - "127.0.0.1:5673:5672"
+      - "127.0.0.1:15673:15672"
+    networks: !override
+      easygraph-v5-net: {}
+
+  # PostgreSQL：存放 LightRAG 的 KV 与文档状态
+  postgres:
+    ports: !override
+      - "127.0.0.1:5433:5432"
+    networks: !override
+      easygraph-v5-net: {}
+
+  # backend 只在容器网内暴露（compose 里本来就是 expose），不需要宿主端口
+  backend:
+    ports: !reset []
+    networks: !override
+      easygraph-v5-net: {}
+
+networks:
+  # ============================================================
+  # V5 专用网络
+  # ------------------------------------------------------------
+  # 实际名带 v5 后缀，与 V2.3 云端版的 easygraph-net 完全隔离。
+  # 原因：easygraph-net 是 V4.0 时代的遗留网络，V2.3 的 lightrag-server
+  #       至今仍挂在上面。若 V5 复用同一个网络，两套服务的容器 IP
+  #       会落在同一网段，Docker 的 endpoint 分配会互相干扰，
+  #       表现为「宿主机明明没占端口，Docker 却报 address already in use」。
+  # ============================================================
+  easygraph-v5-net:
+    name: easygraph-v5-net
+    driver: bridge

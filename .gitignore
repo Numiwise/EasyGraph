@@ -46,6 +46,7 @@ _refactor_bak/
 *.bak
 backup/                            # 部署期间打包的容器卷备份目录
 data-pack-tmp/                     # 跨机器传输卷数据时的临时目录
+.migrate/                          # 数据迁移导出的备份包（scripts/export-data.ps1 产出）
 
 # ---- IDE 与系统 ----
 .idea/
