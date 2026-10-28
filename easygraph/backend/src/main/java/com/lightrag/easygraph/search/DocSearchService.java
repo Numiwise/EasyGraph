@@ -168,19 +168,28 @@ public class DocSearchService {
         // size：返回条数，夹在 1..100 之间（ES 默认上限保护）
         query.put("size", Math.max(1, Math.min(limit, 100)));
 
-        // bool.must: 主搜索（filename / body / tags）
-        // bool 查询的 must 子句容器（multi_match 放这里）
-        Map<String, Object> must = new LinkedHashMap<>();
+        // bool 查询体：ES 的 bool 只接受 must / should / filter / must_not 作为子句键，
+        // 而且每个子句的值必须是【数组】。
+        // 曾经的写法是把 multi_match 直接塞进 bool 里（当成一个键），
+        // ES 会返回 400 "[bool] unknown field [multi_match]"，
+        // 异常被下面的 onErrorResume 吞掉 → resp == null → 静默降级到 MySQL 兜底。
+        // 后果：ES 明明有数据，检索却恒定走 mysql-fallback，
+        //       而 MySQL 兜底只对 filename / topic_id 做整串子串匹配，
+        //       查正文里的中文词永远 0 条。
+        Map<String, Object> boolQuery = new LinkedHashMap<>();
+
+        // must 子句数组：主搜索（filename / body / tags）
         // multi_match：对多个字段分别评分取最优（best_fields 模式）
-        must.put("multi_match", Map.of(
-                // 用户关键词
-                "query", q,
-                // 字段权重：文件名^3 > 标签^2 > 正文，标题命中排前
-                "fields", List.of("filename^3", "tags^2", "body"),
-                // best_fields：取评分最高的那个字段的得分作为文档得分
-                "type", "best_fields"
-        // multi_match 子句组装完毕
-        ));
+        boolQuery.put("must", List.of(Map.of(
+                "multi_match", Map.of(
+                        // 用户关键词
+                        "query", q,
+                        // 字段权重：文件名^3 > 标签^2 > 正文，标题命中排前
+                        "fields", List.of("filename^3", "tags^2", "body"),
+                        // best_fields：取评分最高的那个字段的得分作为文档得分
+                        "type", "best_fields"
+                // multi_match 子句组装完毕
+        ))));
 
         // filter: 主题 / 状态 / 共享键
         // filter 子句列表：term 精确过滤，不参与评分且可被 ES 缓存
@@ -205,12 +214,12 @@ public class DocSearchService {
         }
         // 至少有一个过滤条件才写入 filter（空 filter 会被 ES 拒绝）
         if (!filters.isEmpty()) {
-            // filter 子句挂到 bool 查询上
-            must.put("filter", filters);
+            // filter 子句挂到 bool 查询上（值必须是数组）
+            boolQuery.put("filter", filters);
         // 非空过滤判断 if 的右花括号
         }
         // 把 bool 查询挂到顶层 query 字段
-        query.put("query", Map.of("bool", must));
+        query.put("query", Map.of("bool", boolQuery));
 
         // 发 POST /{index}/_search：bodyValue 写请求体，retrieve 触发执行
         Map<String, Object> resp = webClient.post()
