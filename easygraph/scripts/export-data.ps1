@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 # ============================================================================
 # export-data.ps1 —— 从本地（源端）导出 V5 全套数据备份
 # ============================================================================
@@ -53,6 +53,9 @@ $NeoDir     = Join-Path $OutDir "neo4j"
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 New-Item -ItemType Directory -Force -Path $NeoDir  | Out-Null
 
+# python 命令是否存在（ES 与 Neo4j 的导出都要用它）
+$py = Get-Command python -ErrorAction SilentlyContinue
+
 function Step($msg) { Write-Output ""; Write-Output "########## $msg ##########" }
 
 # ============================================================================
@@ -99,10 +102,21 @@ docker run --rm -v "easygraph_easygraph_prompts:/src:ro" -v "${OutDir}:/dst" alp
 if (Test-Path "$OutDir\prompts.tar.gz") { Write-Output ("  OK {0:N1} MB" -f ((Get-Item "$OutDir\prompts.tar.gz").Length/1MB)) }
 
 # ============================================================================
-# 6. Neo4j CSV
+# 6. Elasticsearch 关键词索引
 # ============================================================================
-Step "6. Neo4j 图数据（走 HTTP API + Python 清洗）"
-$py = Get-Command python -ErrorAction SilentlyContinue
+Step "6. Elasticsearch 索引（mapping + 全部文档）"
+# 为什么单独导出：ES 索引是独立的一份数据，不在任何 SQL/图库里。
+#   漏掉它，关键词检索会静默失效（图谱能看，但搜不到文档）。
+if (-not $py) {
+    Write-Output "  未找到 python，跳过 ES 导出"
+} else {
+    & python (Join-Path $ScriptDir "export_es_index.py") "http://127.0.0.1:19200" "lightrag-doc-files" (Join-Path $OutDir "es") 2>&1 | ForEach-Object { Write-Output "  $_" }
+}
+
+# ============================================================================
+# 7. Neo4j CSV
+# ============================================================================
+Step "7. Neo4j 图数据（走 HTTP API + Python 清洗）"
 if (-not $py) {
     Write-Output "  未找到 python，跳过 Neo4j 导出"
 } else {
@@ -113,7 +127,7 @@ if (-not $py) {
 }
 
 # ============================================================================
-# 7. 汇总
+# 8. 汇总
 # ============================================================================
 Step "导出汇总"
 Get-ChildItem $OutDir -Recurse -File | ForEach-Object {

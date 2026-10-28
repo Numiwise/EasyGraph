@@ -82,9 +82,23 @@ else
 fi
 
 # ============================================================================
-# 4. PostgreSQL KV
+# 4. Elasticsearch 关键词索引
 # ============================================================================
-log "4/6 PostgreSQL KV"
+# 为什么单独一步：ES 索引是独立的一份数据，不在任何 SQL/图库里。
+#   漏掉它，关键词检索会静默失效（图谱能看，但搜不到文档）。
+#   索引的 mapping 必须与源端一致，否则 text 变 keyword 会让中文分词失效。
+log "4/7 Elasticsearch 关键词索引"
+if [ -f "$M/es/docs.ndjson" ]; then
+  python3 "$COMPOSE_DIR/scripts/import_es_index.py" \
+    "http://127.0.0.1:19200" "lightrag-doc-files" "$M/es" 2>&1 | sed 's/^/  /'
+else
+  warn "  跳过（没有 $M/es/docs.ndjson）"
+fi
+
+# ============================================================================
+# 5. PostgreSQL KV
+# ============================================================================
+log "5/7 PostgreSQL KV"
 if [ -f "$M/pg_lightrag.sql" ]; then
   $C stop postgres lightrag >/dev/null 2>&1
   # 容器停了不能 exec，先 start 让它初始化数据目录，再拷文件进去
@@ -112,7 +126,7 @@ fi
 # ============================================================================
 # 5. MinIO 原始文件
 # ============================================================================
-log "5/6 MinIO 原始文件"
+log "6/7 MinIO 原始文件"
 if [ -f "$M/s3_bk.tar.gz" ]; then
   $C stop s3 >/dev/null 2>&1
   docker run --rm -v easygraph-v5_easygraph_s3_data:/dst -v "$M":/src alpine sh -c \
@@ -126,7 +140,7 @@ fi
 # ============================================================================
 # 6. 抽取提示词
 # ============================================================================
-log "6/6 抽取提示词"
+log "7/7 抽取提示词"
 if [ -f "$M/prompts.tar.gz" ]; then
   # backend 写、lightrag 与 llm-service 读，三方都要停
   $C stop backend lightrag llm-service >/dev/null 2>&1
@@ -168,3 +182,5 @@ docker exec easygraph-postgres psql -U lightrag -d lightrag -t -c \
 echo ""
 echo "--- MinIO 文件数 ---"
 docker exec easygraph-s3 sh -c "find /data -type f | wc -l" 2>&1
+echo "--- Elasticsearch 索引 ---"
+curl -s --max-time 8 "http://127.0.0.1:19200/_cat/indices?h=index,docs.count" 2>&1
