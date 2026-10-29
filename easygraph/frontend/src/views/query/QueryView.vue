@@ -43,7 +43,7 @@
       </el-button>
       <label class="lbl">主题（可多选）</label>
       <!-- EasyGraph 主题下拉：数据来自 /api/topics；multiple = 跨主题提问（后端 topicIds）。
-           勾多个主题 = 跨主题检索（与 /query/chat 页的多选 chip 语义一致）；
+           勾多个主题 = 跨主题检索；
            第一个选中主题是"主主题"（决定子图下拉 / 会话归属）。 -->
       <el-select v-model="topicSel" size="small" style="width:200px"
                  multiple collapse-tags collapse-tags-tooltip
@@ -343,7 +343,7 @@ import AttrTable from '../../components/common/AttrTable.vue';
 import SectionHead from '../../components/common/SectionHead.vue';
 // 4 步进度条：解析问题 → 图谱检索 → 取回原文 → 组织答案
 import ProgressSteps from '../../components/chat/ProgressSteps.vue';
-// 生成参数面板：历史轮数 / 温度 / Top-K（与 /query/chat 页共用）
+// 生成参数面板：历史轮数 / 温度 / Top-K
 import ChatSettings from '../../components/chat/ChatSettings.vue';
 // 参数的默认值与持久化
 import { loadChatParams } from '../../composables/useChatParams.js';
@@ -427,7 +427,7 @@ async function initTopicGraphSelection() {
   // 没有任何主题时保持默认，后续用户创建主题即可
   if (!topics.value.length) return;
 
-  // ---- 1) 解析主题（支持 ?topicId=a,b,c 多主题；与 /query/chat 页的 URL 约定一致）----
+  // ---- 1) 解析主题（支持 ?topicId=a,b,c 多主题）----
   // 拆分 + 去空白 + 过滤空串 → 再做"主题真实存在"校验，防脏 URL 带进不存在的 id
   const rawIds = String(q.topicId || '').split(',').map(x => x.trim()).filter(Boolean);
   // 再过滤一遍：只保留 topics 列表里真实存在的 id；不校验的话脏 URL 会带进不存在的主题，导致后面查不到任何数据

@@ -47,6 +47,8 @@ _refactor_bak/
 backup/                            # 部署期间打包的容器卷备份目录
 data-pack-tmp/                     # 跨机器传输卷数据时的临时目录
 .migrate/                          # 数据迁移导出的备份包（scripts/export-data.ps1 产出）
+.tmp_*                             # 排查与对账用的临时脚本/中间产物
+audit_*.json                       # 数据完整性对账结果（audit_data.py 产出）
 
 # ---- IDE 与系统 ----
 .idea/

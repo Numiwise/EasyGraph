@@ -10,8 +10,8 @@
  *   基本功能（独立页面）：
  *     /                  → HomeView        EasyGraph 主题选择墙（多主题卡片 + "+ 创建新主题"按钮）
  *     /graph/:ws         → GraphView       原版图谱（vis-network 力导向）
- *     /query             → QueryView       原版问答（SSE 流式）
- *     /query/chat        → QueryViewChat   双栏问答（多主题 + 证据子图）
+ *     /query             → QueryView       问答页（顶部蓝 bar + 左侧历史抽屉 + 右侧子图分栏）
+ *     /query/chat        → 重定向到 /query （旧地址兼容）
  *     /doc               → DocView         文档管理
  *     /doc/:id           → DocDetailView   单文档详情
  *     /topic/new         → TopicNewView    专门页面式"新建主题"（表单 + prompt 预览）
@@ -96,10 +96,17 @@ const router = createRouter({
 
         // /query：问答页。QueryView 内部读 ?ws=xxx。
         // 用 query 而不是路径段传 workspace，便于在同一页面内切换主题而不触发路由重建
+        //
+        // 布局说明（用户 2026-10-29 明确要求恢复到这一版设计）：
+        //   顶部渐变蓝 bar（品牌 + 首页 + 图谱视图 + 新建对话 + 历史按钮
+        //   + 主题下拉 + 图谱下拉 + 模式选择 + 生成参数）
+        //   左侧可折叠的历史对话抽屉（HistoryDrawer，汉堡按钮开合）
+        //   右侧 el-splitter 分栏：左边聊天流，右边"走过的子图"占半屏
         { path: '/query', name: 'query', component: QueryView },
-        // /query/chat：双栏问答（多主题 + 证据子图）
-        // 这一条写成懒加载 import()：首屏不下载这份代码，点进来时才加载，减小初始包体
-        { path: '/query/chat', name: 'query-chat', component: () => import('./views/query/QueryViewChat.vue') },
+        // /query/chat：曾用 QueryViewChat（chip 多选主题 + 右侧证据子图），
+        // 与用户要的"下拉框选主体 + 左侧历史抽屉"设计不符。
+        // 现在统一走 /query，这里保留一条重定向，老书签不会 404。
+        { path: '/query/chat', redirect: (to) => ({ path: '/query', query: to.query }) },
 
         /* ----------------------------------------------------------
          * 日志中心（父路由 + 侧边导航布局）

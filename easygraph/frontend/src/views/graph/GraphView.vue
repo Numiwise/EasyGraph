@@ -42,13 +42,12 @@
         <el-option :value="GRAPH_KIND_MASTER" label="📊 总图（并集）"></el-option>
         <el-option v-for="s in subs" :key="s.id" :value="s.id" :label="'📁 ' + s.name"></el-option>
       </el-select>
-      <!-- 新增：QA 路径图选择（默认隐藏，没有 trace 时不显示） -->
-      <label class="lbl" v-if="traceList.length">问答路径</label>
-      <el-select v-if="traceList.length" v-model="traceSel" size="small" style="width:200px"
-                 placeholder="选一份问答" @change="onTraceChange">
-        <el-option v-for="t in traceList" :key="t.id" :value="t.id"
-                   :label="(t.question ? t.question.slice(0,14) : '问答') + (t.mode ? ' [' + t.mode + ']' : '')"></el-option>
-      </el-select>
+      <!--
+        QA 路径图选择已从菜单栏移除（用户 2026-10-29 反馈"图谱菜单栏没有所谓问答路径的，莫名其妙"）。
+        这个入口混在图谱的"主题/图谱/跳数"之间，既不像图谱操作也不像导航操作。
+        问答路径图仍可通过 URL 直达：/graph?topicId=xxx&qaTraceId=yyy
+        （问答页的"看 AI 走过的图"按钮就是这么跳的），能力不丢，只是不占菜单位。
+      -->
       <label class="lbl">跳数</label>
       <el-select v-model="hops" @change="onHopsChange" style="width:78px">
         <el-option v-for="h in hopsOptions" :key="h" :value="h" :label="h + '跳'"></el-option>
@@ -231,10 +230,10 @@ const subs = ref([]);
 //   graphKind=qa_trace  → graphSel = qaTraceId
 // 当前图谱值（默认 master；由 graphKind + graphSel 决定后端调图参数）
 const graphSel = ref('');
-// QA trace：列出该主题最近的问答；选中后弹到 GraphView 渲染"AI 走过的图"
+// QA trace：当前渲染的问答路径图 id。
+// 只由 URL 的 ?qaTraceId= 决定（问答页"看 AI 走过的图"按钮跳过来），
+// 菜单栏里已不再提供选择入口（用户 2026-10-29 要求去掉那个下拉）。
 const traceSel = ref('');
-// trace 下拉的数据源：该主题最近 10 条问答记录，空数组时顶栏不显示这一组控件
-const traceList = ref([]);
 
 // 当前 workspace id（兼容老路由 /graph/:ws）：当前是 topicId（master）或 subTopicId（sub_topic）
 const ws = ref(props.ws0 || GRAPH_KIND_MASTER);
@@ -425,7 +424,7 @@ function goQuery() {
   // 序列化成 topicId=xxx&subTopicId=yyy 这样的字符串
   const qs = params.toString();
   // 有参数就拼到问答页地址后面；没参数就走默认 /query
-  openTab('/query/chat' + (qs ? '?' + qs : '/query'));
+  openTab('/query' + (qs ? '?' + qs : ''));
 }
 
 /* ============================================================
@@ -559,8 +558,6 @@ async function initTopicGraphSelection() {
     // ws 也回到 master
     ws.value = GRAPH_KIND_MASTER;
   }
-  // 拉 trace 列表（无论当前是否选中 trace，让用户能切换）
-  await loadTraceList(tid);
 }
 
 /**
@@ -580,28 +577,8 @@ async function loadSubsForSel(tid) {
 }
 
 /**
- * loadTraceList —— 拉某主题的最近 trace 列表（问答路径图下拉的数据源）。
- */
-async function loadTraceList(tid) {
-  // 没有主题 id → trace 列表清空，顶栏不显示"问答路径"这一组下拉
-  if (!tid) { traceList.value = []; return; }
-  // trace 接口属于"锦上添花"，失败也不能让图谱页初始化流程中断
-  try {
-    // 调 QA trace 列表接口：按主题 id 过滤，最多取最近 10 条
-    const r = await fetch('/api/qa/trace/list?topicId=' + encodeURIComponent(tid) + '&limit=10');
-    // 非 2xx（接口不存在 / 后端报错）→ 清空下拉，页面不显示问答路径入口
-    if (!r.ok) { traceList.value = []; return; }
-    // 解析响应体
-    const j = await r.json();
-    // 后端约定返回 { items: [...] }；同样的空值兜底
-    traceList.value = (j && j.items) || [];
-  // 网络异常 → 清空列表，不能让它把整个图谱页的初始化流程打断
-  } catch (_) { traceList.value = []; }
-}
-
-/**
  * onTopicChange —— 用户切换主题：
- *   1) 重新拉该主题的子图（切换后只能选其下子图）+ 拉 trace 列表
+ *   1) 重新拉该主题的子图（切换后只能选其下子图）
  *   2) 图谱默认回到总图
  *   3) 同步 ws 并自动重新渲染
  */
@@ -610,8 +587,6 @@ async function onTopicChange(tid) {
   topicSel.value = tid;
   // 重新拉该主题的子图列表（旧主题的子图不能留在下拉里）
   await loadSubsForSel(tid);
-  // 重新拉该主题的 trace 列表（问答路径图也换了）
-  await loadTraceList(tid);
   // 换主题后图谱默认回到"总图（并集）"
   graphKind.value = GRAPH_KIND_MASTER;
   // 下拉选中总图
@@ -648,18 +623,6 @@ async function onGraphChange(v) {
     traceSel.value = '';
   }
   // 重新销毁/创建 Network 并拉这套图的数据
-  await switchWorkspace();
-}
-
-/**
- * onTraceChange —— 用户选择某条 trace 图（AI 走过的图）。
- */
-async function onTraceChange(qaId) {
-  // 空值（用户清空了下拉）直接忽略，不触发重绘
-  if (!qaId) return;
-  // 把 trace id 写到路由 query 上；让用户能复制 URL + 浏览器后退能保留状态
-  router.replace({ query: Object.assign({}, route.query, { qaTraceId: qaId }) }).catch(() => {});
-  // 让主题 / 主图谱下拉保持原状；只是图渲染切到 trace 视图
   await switchWorkspace();
 }
 
