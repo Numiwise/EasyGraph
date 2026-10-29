@@ -72,7 +72,10 @@ def main() -> int:
             print(f"  !! 删除失败: {e}")
             return 2
 
-    body = {"settings": {"number_of_shards": 1, "number_of_replicas": 1},
+    body = {"settings": {"number_of_shards": 1,
+                          # 单节点部署：副本永远分配不到，设为 0 让集群健康状态为 green
+                          # （与 EsClient.ensureIndex 的配置保持一致）
+                          "number_of_replicas": 0},
             "mappings": {"properties": props}}
     es_request(uri, "PUT", index, body=body)
     print(f"  索引已创建，字段 {len(props)} 个")

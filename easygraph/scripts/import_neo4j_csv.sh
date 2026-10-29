@@ -11,18 +11,28 @@
 # 前提：
 #   - CSV 由 export_neo4j_csv.py 生成（已清洗控制字符、无 BOM）
 #   - CSV 已放到 Neo4j 容器的 import 目录（/var/lib/neo4j/import）
-#   - MySQL 业务库里已有 topic_file 表（标签映射要从那里取）
+#   - nodes.csv 带 labels 列（源端节点上真实的 topic_/sub_ 标签）
 #
-# 【标签恢复是必须的】
-#   LightRAG 写入实体节点时带两类标签：
+# 【标签恢复是必须的，而且只能"照搬"不能"反推"】
+#   LightRAG 写入实体节点时带三类标签：
+#     all_topics          —— LightRAG 自己的 workspace 主标签（MERGE 时就打）
 #     topic_<topicId>    —— 主题级隔离（图谱页按主题过滤）
-#     sub_<subTopicId>  —— 子主题级隔离
-#   标签名里带的是 ID，不是名字，无法从 CSV 直接还原。
-#   所以要从业务库 topic_file 表反查：
-#     doc_id       → 实体节点的 source_id 前缀（source_id = doc_id + '-chunk-NNN'）
-#     topic_id     → topic_<id>
-#     sub_topic_id → sub_<id>
-#   业务库的 doc_id 字段本身已经带 'doc-' 前缀，拼接时不要再加一次。
+#     sub_<subTopicId>   —— 子主题级隔离
+#   后两类是壳（EasyGraph）按"文档属于哪个主题/子图"追加的。
+#
+#   为什么不能从业务库反推：
+#     1) 同一份文档（同一个 doc_id）可以被上传到【不同的子图】——
+#        topic_file 表里就有这种行（同名文件多行，如 electromagnetism.md
+#        同时属于"电磁学"和"大学物理"两个子图）。
+#     2) LightRAG 以 doc_id 为主键，同一文档二次抽取会【重建节点】，
+#        节点最终只带最后一次抽取时打的那个 sub_ 标签。
+#     3) 于是源端节点的标签集 = 各轮抽取"最后一次覆盖"的结果，
+#        任何基于 doc_id 的反推规则都还原不出来。
+#   实测：反推出来的子图实体数与源端在 4 个子图上对不上（差 30~127 个节点）。
+#
+#   结论：标签是【事实】，只能照搬。
+#   所以 export_neo4j_csv.py 在导出节点时多带一列 labels，
+#   本脚本直接把这一列原样 SET 回目标端 —— 1:1 复刻源端结构。
 # ============================================================================
 set -u
 
@@ -64,6 +74,19 @@ done
 # Neo4j 5.x 的 LOAD CSV 只允许读 import 目录下的文件
 docker exec "$CONTAINER" mkdir -p /var/lib/neo4j/import 2>&1
 
+# 导入用的 Cypher 脚本也要进容器：
+# 它们与 CSV 同目录（scripts/neo4j/），但 cypher-shell -f 读的是容器内路径，
+# 所以必须显式复制 —— 漏了这一步会报 "No such file or directory"，
+# 而且因为 cypher-shell 找不到文件时不报错退出，脚本会静默导入 0 个节点。
+SCRIPT_DIR="$(dirname "$0")/neo4j"
+for F in import_nodes.cypher import_rels.cypher; do
+  if [ ! -f "$SCRIPT_DIR/$F" ]; then
+    fail "缺少 $SCRIPT_DIR/$F"
+    exit 1
+  fi
+  docker cp "$SCRIPT_DIR/$F" "$CONTAINER:/var/lib/neo4j/import/$F" 2>&1
+done
+
 # ============================================================================
 # 3. 清空图（导入前先归零，保证可重跑）
 # ============================================================================
@@ -93,29 +116,84 @@ echo "  关系数: $REL_CNT"
 # ============================================================================
 # 6. 恢复 topic_ / sub_ 标签
 # ============================================================================
-log "恢复标签（从业务库反查 doc_id -> topic_id/sub_topic_id）"
+# 标签直接取自 nodes.csv 的 labels 列 —— 那是源端节点上真实存在的标签事实。
+#
+# 【为什么不能反推】
+#   曾经的思路是"从业务库 topic_file 反查 doc_id -> topic_id/sub_topic_id，
+#   再用 source_id CONTAINS/STARTS WITH doc_id 定位节点打标签"。这条路走不通：
+#     1) 同一份文档（同一个 doc_id）可以被上传到【不同的子图】——
+#        topic_file 表里就有这种行（同名文件多行，如 electromagnetism.md
+#        同时属于"电磁学"和"大学物理"两个子图）。
+#     2) LightRAG 以 doc_id 为主键，同一文档二次抽取会【重建节点】，
+#        节点最终只带最后一次抽取时打的那个 sub_ 标签。
+#     3) 于是源端节点的标签集 = 所有历史抽取轮次的"最后一次覆盖"结果，
+#        任何基于 doc_id 的反推规则都还原不出来。
+#   实测：反推出来的子图实体数与源端在 4 个子图上对不上（差 30~127 个节点）。
+#
+#   结论：标签是【事实】，只能照搬，不能推算。
+#
+# 实现：Neo4j 的 SET n:<label> 要求 label 名是字面量，不能在运行时动态拼接
+#   （除非装 APOC）。所以这里先扫出 CSV 里出现过的全部标签名，
+#   为每个标签生成一条 Cypher：
+#     MATCH (n:all_topics) WHERE '标签名' IN split(coalesce(n._labels,''), '|')
+#     SET n:`标签名`
+#   再执行。CSV 里的 labels 列已用 '|' 连接，一一对应。
+log "恢复标签（直接搬 nodes.csv 的 labels 列）"
 
-# 映射查询：doc_id 已经带 'doc-' 前缀
-docker exec "$MYSQL_CONTAINER" mysql -u"$MYSQL_USER" -p"$MYSQL_PASS" "$MYSQL_DB" -N -B \
-  -e "SELECT DISTINCT tf.doc_id, tf.topic_id, IFNULL(tf.sub_topic_id,'') FROM topic_file tf WHERE tf.doc_id IS NOT NULL AND tf.doc_id <> '';" \
-  2>&1 | grep -v Warning > /tmp/docmap.tsv
+# 一次性做完两件事：
+#   1) 生成 node_labels.csv（entity_id + labels 两列，供 LOAD CSV 读）
+#   2) 生成 labels.cypher（每个标签一条 SET 语句）
+# 脚本最后一行输出标签种类数。
+#
+# 为什么按标签逐条生成语句：
+#   Neo4j 的 SET n:<label> 要求 label 名是字面量，不能运行时拼接
+#   （除非装 APOC 插件）。标签种类是几十个量级，逐条生成完全够用。
+#
+# 为什么用 entity_id 精确匹配而不是 source_id：
+#   source_id 里含 '<SEP>' 与中文，字符串比较容易被引号/编码坑到；
+#   entity_id 是干净的主键，MERGE 时用的就是它。
+LABEL_CNT=$(python3 - "$CSV_DIR/nodes.csv" "$CSV_DIR/node_labels.csv" /tmp/labels.cypher <<'PYEOF'
+import csv, sys
 
-MAP_CNT=$(wc -l < /tmp/docmap.tsv)
-echo "  映射条数: $MAP_CNT"
+src, labels_csv, cypher_out = sys.argv[1:4]
 
-if [ "$MAP_CNT" -gt 0 ]; then
-  # 生成 Cypher：每条文档一条语句
-  # 用 while read 逐行处理，避免 shell 对 $ 与引号的层层转义
-  : > /tmp/label_cypher.cypher
-  while IFS=$'\t' read -r DOC TID SID; do
-    [ -z "$DOC" ] && continue
-    LBL="topic_$TID"
-    [ -n "$SID" ] && LBL="$LBL:sub_$SID"
-    echo "MATCH (n:all_topics) WHERE n.source_id STARTS WITH '${DOC}-chunk-' SET n:$LBL;" \
-      >> /tmp/label_cypher.cypher
-  done < /tmp/docmap.tsv
+# 1) 读源 CSV，收集标签集合 + 写两列 CSV
+labels = set()
+rows = []
+with open(src, encoding="utf-8", newline="") as f:
+    for row in csv.DictReader(f):
+        v = (row.get("labels") or "").strip()
+        if not v:
+            continue
+        rows.append((row["entity_id"], v))
+        for l in v.split("|"):
+            l = l.strip()
+            if l:
+                labels.add(l)
 
-  docker cp /tmp/label_cypher.cypher "$CONTAINER:/var/lib/neo4j/import/labels.cypher"
+with open(labels_csv, "w", encoding="utf-8", newline="") as f:
+    w = csv.writer(f, quoting=csv.QUOTE_ALL, lineterminator="\n")
+    w.writerow(["entity_id", "labels"])
+    for eid, v in rows:
+        w.writerow([eid, v])
+
+# 2) 每个标签一条 Cypher
+with open(cypher_out, "w", encoding="utf-8") as f:
+    for l in sorted(labels):
+        f.write("LOAD CSV WITH HEADERS FROM 'file:///node_labels.csv' AS row\n")
+        f.write("MATCH (n:all_topics {entity_id: row.entity_id})\n")
+        f.write("WHERE '%s' IN split(coalesce(row.labels, ''), '|')\n" % l)
+        f.write("SET n:`%s`;\n" % l)
+
+print(len(labels))
+PYEOF
+)
+echo "  标签种类数: $LABEL_CNT"
+
+if [ "$LABEL_CNT" -gt 0 ]; then
+  # LOAD CSV 只能读容器 import 目录里的文件
+  docker cp "$CSV_DIR/node_labels.csv" "$CONTAINER:/var/lib/neo4j/import/node_labels.csv" 2>&1
+  docker cp /tmp/labels.cypher "$CONTAINER:/var/lib/neo4j/import/labels.cypher"
   docker exec "$CONTAINER" cypher-shell -u neo4j -p "$NEO_PASSWORD" --format plain \
     -f /var/lib/neo4j/import/labels.cypher 2>&1 | head -8
 fi
@@ -133,6 +211,9 @@ echo -n "  topic 标签种类:        "
 $CYPHER "MATCH (n:all_topics) UNWIND labels(n) AS l WITH l WHERE l STARTS WITH 'topic_' RETURN count(DISTINCT l);" 2>&1 | tail -1
 echo -n "  sub 标签种类:          "
 $CYPHER "MATCH (n:all_topics) UNWIND labels(n) AS l WITH l WHERE l STARTS WITH 'sub_' RETURN count(DISTINCT l);" 2>&1 | tail -1
+# 标签个数分布：与源端比对的关键指纹（多标签节点必须一致）
+echo "  标签个数分布:"
+$CYPHER "MATCH (n:all_topics) RETURN size(labels(n)) AS c, count(n) AS cnt ORDER BY c;" 2>&1 | tail -n +2 | sed 's/^/    /'
 
 # ============================================================================
 # 8. 恢复 LightRAG
@@ -143,3 +224,15 @@ docker compose -p easygraph-v5 -f docker-compose.yml -f docker-compose.cloud.yml
 
 echo
 log "图数据导入完成（节点 $NODE_CNT / 关系 $REL_CNT）"
+
+# ============================================================================
+# 9. 硬校验：导入结果必须非空
+# ============================================================================
+# cypher-shell 找不到脚本文件时不报错退出，会静默导入 0 个节点；
+# 后面 "恢复 LightRAG" 照常跑，看起来一切正常，实际图是空的。
+# 所以这里必须显式检查，失败就以非 0 退出码结束。
+if [ "$NODE_CNT" -lt 1 ] || [ "$REL_CNT" -lt 1 ]; then
+  fail "导入结果为空（节点 $NODE_CNT / 关系 $REL_CNT）—— 图谱不可用，请检查 import 目录与 CSV"
+  exit 5
+fi
+log "导入结果校验通过"
