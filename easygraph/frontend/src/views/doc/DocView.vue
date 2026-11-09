@@ -131,11 +131,13 @@
         </div>
         <!-- 拖拽上传区 -->
         <div class="up-drop" @click="$refs.fileInput.click()" @drop="onDrop" @dragover="onDragOver">
-          <input ref="fileInput" type="file" style="display:none" @change="onFileChange" />
+          <!-- accept 绑后端白名单：文件选择器直接过滤掉不支持的格式 -->
+          <input ref="fileInput" type="file" style="display:none" :accept="supportedFormatsAccept" @change="onFileChange" />
           <div v-if="!uploadFile" class="up-empty">
             <div class="up-icon">📤</div>
             <div class="up-tip">拖拽文件到此处 或 点击选择</div>
-            <div class="up-sub">支持 .docx / .pdf / .md / .txt</div>
+            <!-- 支持范围读自后端（=LightRAG 实际解析能力），不再写死一份清单 -->
+            <div class="up-sub">支持 {{ supportedFormatsText }}</div>
           </div>
           <div v-else class="up-file">
             <div class="up-file-name">{{ uploadFile.name }}</div>
@@ -279,6 +281,55 @@ const uploadHint = ref('');
 const uploadSuggestLoading = ref(false);
 // "开始上传"按钮的 loading：true 时按钮转圈，防止双击造成同一文件被重复入队两次
 const uploadSubmitting = ref(false);
+
+// 受支持的后缀白名单（带前导点，如 ['.docx', '.pdf']）
+//
+// 这份清单**不写死在前端**：后端从 LightRAG 的 /documents/supported_file_types
+// 取实际解析能力（受装了哪些解析引擎、什么 LIGHTRAG_PARSER 路由影响），
+// 前端只负责展示与预检。以前这里硬编码 '.docx/.pdf/.md/.txt'，
+// 装了 docling 之后界面还在说"暂不支持"，就是这个漂移。
+//
+// 取不到时用 null 表示"还不知道"，此时不做后缀预检（让后端裁决），
+// 而不是用一份可能过期的本地清单把合法的文件挡在门外。
+const supportedExtensions = ref(null);
+
+/**
+ * 支持格式的展示文案。
+ * 白名单还没拉到时显示一句兜底提示，而不是空白或错误的清单。
+ */
+const supportedFormatsText = computed(() => {
+  if (!supportedExtensions.value || !supportedExtensions.value.length) {
+    return '.pdf / .docx / .md / .txt';
+  }
+  return supportedExtensions.value.join(' / ');
+});
+
+/**
+ * 文件选择器的 accept 属性值。
+ * 白名单未拉到时不设 accept（不过滤），让后端裁决。
+ */
+const supportedFormatsAccept = computed(() => {
+  if (!supportedExtensions.value || !supportedExtensions.value.length) return '';
+  return supportedExtensions.value.join(',');
+});
+
+/**
+ * 拉取后端的白名单。
+ * @returns {Promise<void>} 无返回值，失败时保持 null（跳过前端预检）
+ */
+async function loadSupportedExtensions() {
+  try {
+    const r = await fetch('/api/docs/supported-formats');
+    const j = await r.json();
+    // 后端返回 {ok, extensions:[...], engines:{...}}
+    if (j && j.ok && Array.isArray(j.extensions) && j.extensions.length) {
+      // 统一小写并保留后端给的顺序
+      supportedExtensions.value = j.extensions.map((e) => String(e).toLowerCase());
+    }
+  } catch (_) {
+    // 拉取失败：保持 null，预检跳过（后端仍会校验）
+  }
+}
 
 // 管线进度（上传后展示抽取阶段）
 // 后端 /api/upload 返回 runIds，这里取第一个展示。
@@ -670,14 +721,21 @@ async function confirmUpload() {
   if (!uploadTopic.value) { uploadHint.value = '请选择主题'; return; }
   // 没选文件就提交会得到一个空 multipart，后端直接报错，不如前端先拦
   if (!uploadFile.value) { uploadHint.value = '请选择文件'; return; }
-  // 格式校验：后端解析器只认这四种，前端先拦一道省一次无效上传
+  // 格式校验：白名单读自后端（=LightRAG 实际解析能力），前端先拦一道省一次无效上传。
+  // 白名单还没拉到时跳过这一步——让后端裁决，而不是用一份可能过期的本地清单
+  // 把合法文件挡在门外。
   const name = uploadFile.value.name.toLowerCase();
-  // 转小写再比对后缀，避免 .PDF / .Docx 因大小写被误判为不支持
-  if (!name.endsWith('.docx') && !name.endsWith('.pdf') && !name.endsWith('.md') && !name.endsWith('.txt')) {
-    // 明确告知支持范围，减少用户反复试错
-    uploadHint.value = '暂不支持的格式，仅支持 .docx/.pdf/.md/.txt';
-    // 直接结束，不发起请求
-    return;
+  if (supportedExtensions.value && supportedExtensions.value.length) {
+    // 取最后一个点之后的后缀（含点）；没有点则视为无后缀
+    const dot = name.lastIndexOf('.');
+    const suffix = dot >= 0 ? name.slice(dot) : '';
+    // 后缀不在白名单就拦下
+    if (!supportedExtensions.value.includes(suffix)) {
+      // 明确告知当前支持范围，减少用户反复试错
+      uploadHint.value = '暂不支持的格式，当前支持：' + supportedFormatsText.value;
+      // 直接结束，不发起请求
+      return;
+    }
   }
   // 按钮进入 loading 态防重复点击（双击会重复入队两个任务）
   uploadSubmitting.value = true;
@@ -1046,6 +1104,9 @@ async function pollIngest(trackId) {
 onMounted(async () => {
   // 先拉主题下拉（筛选条渲染依赖它）
   await loadTopics();
+  // 拉上传格式白名单（读自后端 = LightRAG 实际解析能力）
+  // 不 await：白名单只影响上传弹窗的提示与预检，不该拖慢首屏
+  loadSupportedExtensions();
   // 接受 URL 参数预选主题/子主题（从 TopicView "文档管理" 按钮带过来的）
   // route.query 是响应式对象：在 <script setup> 顶层拿一次即可（本页不监听 query 变化）
   const rq = route.query;

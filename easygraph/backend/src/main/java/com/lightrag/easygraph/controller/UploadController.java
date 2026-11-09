@@ -94,6 +94,9 @@ public class UploadController {
     // pipeline_run 台账（进度记录）
     // 声明 final 字段，存储 PipelineRunService 依赖
     private final PipelineRunService pipelineRunService;
+    // 上传格式白名单（读自 LightRAG 实际解析能力，非硬编码）
+    // 声明 final 字段，存储 SupportedFormatsService 依赖
+    private final com.lightrag.easygraph.service.ingest.SupportedFormatsService supportedFormatsService;
 
     // 定义构造函数，Spring 容器会自动注入所需的依赖 bean
     public UploadController(IngestService ingestService,
@@ -108,7 +111,9 @@ public class UploadController {
                             // 续行参数：RabbitMQ 队列客户端，负责投递抽取任务
                             RabbitPipelineClient pipelineQueue,
                             // 续行参数：管线运行台账服务，负责建 run 记录与标记失败
-                            PipelineRunService pipelineRunService) {
+                            PipelineRunService pipelineRunService,
+                            // 续行参数：格式白名单服务，上传格式校验的唯一事实源
+                            com.lightrag.easygraph.service.ingest.SupportedFormatsService supportedFormats) {
         // 将注入的 IngestService 赋值给实例字段
         this.ingestService = ingestService;
         // 将注入的 IngestTracker 赋值给实例字段
@@ -123,7 +128,9 @@ public class UploadController {
         this.pipelineQueue = pipelineQueue;
         // 将注入的 PipelineRunService 赋值给实例字段
         this.pipelineRunService = pipelineRunService;
-    // 构造器结束：七个依赖全部注入完毕，后续方法体只读使用
+        // 将注入的 SupportedFormatsService 赋值给实例字段
+        this.supportedFormatsService = supportedFormats;
+    // 构造器结束：八个依赖全部注入完毕，后续方法体只读使用
     }
 
     /**
@@ -192,10 +199,23 @@ public class UploadController {
         List<String> runIds = new ArrayList<>();
         // 成功处理的文件计数器，最后放进响应体给前端展示"传了几个"
         int count = 0;
+        // 因格式不支持而被跳过的文件计数（前端据此提示"有 N 个文件未上传"）
+        int skipped = 0;
         // 逐个文件处理：遍历前端上传的 multipart 文件数组
         for (MultipartFile f : files) {
             // 空文件（0 字节）直接跳过，不进落盘流程
             if (f.isEmpty()) continue;
+            // 格式预检：白名单读自 LightRAG 的实际解析能力（不硬编码）。
+            // 不支持的文件记一笔跳过，不中断整批——其它文件照常入队。
+            String origName = f.getOriginalFilename();
+            if (!supportedFormatsService.isSupported(origName)) {
+                // 打警告日志说明跳过了哪个文件
+                log.warn("[UploadController] 跳过不支持格式的文件: {}", origName);
+                // 累计跳过数（响应里回给前端）
+                skipped++;
+                // 继续处理下一个文件
+                continue;
+            }
             // try 包住单文件的"落盘 + 台账 + 入队"，任何一步抛异常都只影响当前文件
             try {
                 // 把上传的文件一次性读进内存字节数组（MultipartFile 拿内容的标准姿势），后面落盘用它
@@ -254,6 +274,10 @@ public class UploadController {
         resp.put("runIds", runIds);
         // 返回成功处理的文件数量
         resp.put("count", count);
+        // 因格式不支持而被跳过的文件数：前端据此提示"有 N 个文件未上传"
+        resp.put("skipped", skipped);
+        // 当前实际支持的后缀清单（前端可据此解释为什么被跳过）
+        resp.put("supportedExtensions", supportedFormatsService.supportedExtensions());
         // HTTP 200 + resp 作为 JSON body 返回
         return ResponseEntity.ok(resp);
     // upload 方法结束：返回 200 + 本批文件的 trackIds / runIds / 成功数

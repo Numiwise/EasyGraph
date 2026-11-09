@@ -293,9 +293,28 @@ public class IngestService {
             // return 语句结束
             }
             // if 语句结束
-            // 抽前 800 字符给 LLM 抽实体（LightRAG 容器自己会做完整抽取，这里不需要）
-            // 把字节按 UTF-8 解码为文本（text 端点降级上传时用）
-            String text = new String(content, StandardCharsets.UTF_8);
+            // ===== stage 2.6：纯文本降级载荷（只对文本类文件准备）=====
+            // 为什么不能对所有文件都做这个降级？
+            //   multipart 上传失败时，doUpload 会降级调 /documents/text（纯文本入口）。
+            //   但 /documents/text 只能接受 UTF-8 文本——把 PDF/Word 的字节直接
+            //   按 UTF-8 解码，得到的不是"文本稍差"，而是一堆替换字符与乱码，
+            //   照样进图谱污染召回。实测这正是旧版的行为。
+            // 所以降级载荷只对**本来就是文本**的文件准备；二进制格式
+            // （pdf/docx/pptx/xlsx）上传失败就直接判失败，不降级。
+            // 判据用文件名的后缀：与 LightRAG 侧的解析路由一致。
+            String text = null;
+            // 变量声明结束
+            if (isTextualFormat(tf.getFilename())) {
+            // if 体开始
+                // 文本类文件：按 UTF-8 解码，作为 text 端点的降级载荷
+                text = new String(content, StandardCharsets.UTF_8);
+            // if 体结束
+                // 打日志说明二进制文件不走降级
+                log.info("[IngestService] {} 是二进制格式，multipart 失败时不做文本降级（避免乱码入库）",
+                // 日志参数换行
+                        tf.getFilename());
+            // if 体结束
+            }
             // 变量声明结束
 
             // ===== stage 2.5：激活本主题的抽取提示词（关键步骤） =====
@@ -785,16 +804,67 @@ public class IngestService {
             // 冲突错误直接上抛交由兜底流程处理
             if (msg.contains("409") || msg.toLowerCase().contains("conflict")) throw e;
             // 上抛语句结束
+            // 二进制格式没有可用的文本降级载荷：直接上抛，让这篇文档判失败。
+            // 降级上传一份乱码进图谱，比明确失败糟得多——它会污染召回，
+            // 而且从图谱上看不出问题来源。
+            if (text == null) {
+            // if 体开始
+                // 打错误日志说明为什么不降级
+                log.error("[IngestService] uploadFile 失败且该格式无文本降级路径，直接判失败: {}", msg);
+                // 日志语句结束
+                // 上抛原异常，交由上层标记 failed 并写入失败原因
+                throw e;
+            // if 体结束
+            }
             // 非冲突错误打警告日志
             log.warn("[IngestService] uploadFile 失败 fallback text: {}", msg);
             // 日志语句结束
-            // 降级为 /documents/text 纯文本上传
+            // 降级为 /documents/text 纯文本上传（仅文本类格式走到这里）
             return lightRagClient.uploadText(baseUrl, workspace, tf.getFilename(), text).block();
         // catch 体结束
         }
         // try-catch 语句结束
     }
     // 方法体结束
+
+    /**
+     * 判断文件名是不是"本来就是文本"的格式。
+     *
+     * <p>只有这些格式才能安全地降级到 {@code /documents/text}（纯文本入口）：
+     * 它们的字节按 UTF-8 解码后就是可读文本。二进制格式（PDF / Word / PPT /
+     * Excel）解码后是乱码，降级上传等于把垃圾写进图谱。
+     *
+     * <p>判据用文件名的后缀，与 LightRAG 侧的解析路由保持一致。
+     *
+     * @param filename 文件名（可含路径）
+     * @return true 表示可以按纯文本降级
+     */
+    // 静态方法：纯函数，不依赖实例状态
+    private static boolean isTextualFormat(String filename) {
+    // 方法体开始
+        if (filename == null || filename.isBlank()) {
+        // if 体开始
+            // 没有文件名就当二进制处理（保守：宁可不降级）
+            return false;
+        // if 体结束
+        }
+        // 统一小写做后缀判断，避免 .MD / .Txt 被误判
+        String lower = filename.toLowerCase();
+        // 逐个比对纯文本类后缀
+        return lower.endsWith(".md")
+                || lower.endsWith(".markdown")
+                || lower.endsWith(".txt")
+                || lower.endsWith(".text")
+                || lower.endsWith(".csv")
+                || lower.endsWith(".json")
+                || lower.endsWith(".html")
+                || lower.endsWith(".htm")
+                || lower.endsWith(".xml")
+                || lower.endsWith(".yaml")
+                || lower.endsWith(".yml")
+                || lower.endsWith(".tex");
+    // 方法体结束
+    }
 
     /**
      * 把抽取链路的异常翻译成"能直接照做"的失败原因。

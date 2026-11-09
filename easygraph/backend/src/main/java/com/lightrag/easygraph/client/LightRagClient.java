@@ -285,6 +285,29 @@ public class LightRagClient {
     }
 
     /**
+     * GET /documents/supported_file_types —— 服务端实际支持的上传格式白名单。
+     *
+     * <p>这是**格式白名单的唯一事实源**：后缀由 LightRAG 的解析注册表 +
+     * {@code LIGHTRAG_PARSER} 路由规则实时推导，因此装了哪个解析引擎、
+     * 配了什么路由，支持的格式就跟着变。壳与前端都读它，不再各自维护一份
+     * 硬编码后缀列表（那三份列表必然会漂移）。
+     *
+     * <p>返回体形如 {@code {"supported_extensions":[".docx",".md"], "engines":{...}}}。
+     */
+    public Mono<Map> supportedFileTypes(String baseUrl, String workspace) {
+        // 发 GET：走 LightRAG 的只读能力查询端点
+        return clientFor(baseUrl).get()
+                .uri(uriBuilder -> uriBuilder.path("/documents/supported_file_types").build())
+                // 带 workspace 头：不同工作区可能有不同的路由规则
+                .header("LIGHTRAG-WORKSPACE", workspace)
+                // 发请求
+                .retrieve()
+                // 解成 Map（supported_extensions 数组 + engines 映射）
+                .bodyToMono(Map.class);
+    // supportedFileTypes 方法结束
+    }
+
+    /**
      * DELETE /documents/delete_document —— 删除 lightrag 中的一篇文档。
      *
      * 契约（从 lightrag/api/routers/document_routes.py 的 delete_document 端点抄下来的）：

@@ -77,7 +77,29 @@ class ExternalParserBase(BaseParser):
         ...
 
     def validate_ir(self, ir: "IRDoc", *, file_path: str, raw_dir: Path) -> None:
-        """Optional post-build validation hook (default no-op)."""
+        """Optional post-build validation hook (default no-op).
+
+        Synchronous by contract.  An engine whose validation needs to
+        *call* something (e.g. a vision model for a sampling audit)
+        overrides :meth:`validate_ir_async` instead.
+        """
+
+    async def validate_ir_async(
+        self,
+        ir: "IRDoc",
+        *,
+        file_path: str,
+        raw_dir: Path,
+        ctx: ParseContext,
+    ) -> None:
+        """Async post-build validation hook.
+
+        The default implementation delegates to the synchronous
+        :meth:`validate_ir`.  The parse context is passed so an engine
+        can reach the LightRAG instance (and through it a role's LLM
+        func).
+        """
+        self.validate_ir(ir, file_path=file_path, raw_dir=raw_dir)
 
     # --- template ------------------------------------------------------------
     async def parse(self, ctx: ParseContext) -> ParseResult:
@@ -154,7 +176,9 @@ class ExternalParserBase(BaseParser):
             )
 
         ir = self.build_ir(raw_dir, rs.document_name)
-        self.validate_ir(ir, file_path=ctx.file_path, raw_dir=raw_dir)
+        await self.validate_ir_async(
+            ir, file_path=ctx.file_path, raw_dir=raw_dir, ctx=ctx
+        )
         parsed_data = write_sidecar(
             ir,
             parsed_dir=rs.parsed_dir,

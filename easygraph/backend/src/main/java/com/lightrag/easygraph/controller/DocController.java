@@ -159,6 +159,8 @@ public class DocController {
     private final com.lightrag.easygraph.search.DocIndexService docIndexService;
     // 依赖注入：主题业务层，用于上传时兜底创建系统子主题「其他」
     private final com.lightrag.easygraph.service.topic.TopicService topicService;
+    // 依赖注入：格式白名单服务，上传格式校验的唯一事实源（读自 LightRAG 的实际解析能力）
+    private final com.lightrag.easygraph.service.ingest.SupportedFormatsService supportedFormatsService;
 
     // 构造函数，通过依赖注入初始化所有字段
     public DocController(TopicFileMapper topicFileMapper,
@@ -199,7 +201,9 @@ public class DocController {
                          // 续行参数：主题业务层，上传时兜底创建系统子主题
                          com.lightrag.easygraph.service.topic.TopicService topicService,
                          // 续行参数：llm-service 客户端，文档归类等 AI 能力走它
-                         com.lightrag.easygraph.client.LlmServiceClient llmService) {
+                         com.lightrag.easygraph.client.LlmServiceClient llmService,
+                         // 续行参数：格式白名单服务，上传格式校验的唯一事实源
+                         com.lightrag.easygraph.service.ingest.SupportedFormatsService supportedFormats) {
         // 把注入的参数保存到实例字段，供后续方法使用
         this.topicFileMapper = topicFileMapper;
         // 保存文件存储服务句柄
@@ -240,7 +244,36 @@ public class DocController {
         this.topicService = topicService;
         // 保存 llm-service 客户端句柄
         this.llmService = llmService;
+        // 保存格式白名单服务句柄
+        this.supportedFormatsService = supportedFormats;
     // 构造器结束：全部依赖与配置已固定，实例化后只读使用
+    }
+
+    /**
+     * GET /api/docs/supported-formats —— 当前实际支持的上传格式。
+     *
+     * <p>前端上传弹窗读它来决定"支持哪些后缀"，这样界面上显示的支持范围
+     * 与后端真正的解析能力永远一致——装了 docling 就能上传 PDF，改了路由
+     * 规则界面立刻跟着变。
+     *
+     * <p>响应：{@code {ok:true, extensions:[".docx",".pdf"], engines:{...}}}
+     */
+    // 映射 GET 请求到本方法，完整路径为 /api/docs/supported-formats
+    @org.springframework.web.bind.annotation.GetMapping("/supported-formats")
+    // 返回一个 Map，前端直接读 extensions 字段
+    public Map<String, Object> supportedFormats() {
+    // 方法体开始
+        // 响应体
+        Map<String, Object> resp = new LinkedHashMap<>();
+        // 标记成功
+        resp.put("ok", true);
+        // 受支持的后缀列表（带前导点）
+        resp.put("extensions", supportedFormatsService.supportedExtensions());
+        // 引擎能力矩阵：引擎名 → 它支持的后缀
+        resp.put("engines", supportedFormatsService.engineCapabilities());
+        // 返回响应体
+        return resp;
+    // 方法体结束
     }
 
     /**
@@ -2578,17 +2611,16 @@ public class DocController {
             // if 块结束：主题不存在时已提前返回
             }
             // 2) 校验文件后缀
+            //    白名单来自 LightRAG 的 supported_file_types（服务端实际能力），
+            //    不再在这里硬编码一份——硬编码的清单必然会与解析路由漂移。
             String origName = file.getOriginalFilename() == null ? "" : file.getOriginalFilename();
-            // 统一小写做后缀判断
-            String lower = origName.toLowerCase();
-            // 白名单：Word / PDF / Markdown / 纯文本
-            boolean ok = lower.endsWith(".docx") || lower.endsWith(".pdf") || lower.endsWith(".md") || lower.endsWith(".txt");
-            // 不在白名单就拒绝，避免后端解析器抛奇怪的异常
-            if (!ok) {
+            // 用白名单服务判定后缀是否受支持
+            if (!supportedFormatsService.isSupported(origName)) {
+            // if 体开始
                 // 文件格式不支持
                 resp.put("ok", false);
-                // 列出支持的后缀
-                resp.put("error", "暂不支持的文件格式，仅支持 .docx/.pdf/.md/.txt");
+                // 列出当前实际支持的后缀（读自 LightRAG，附带兜底清单）
+                resp.put("error", "暂不支持的文件格式，当前支持：" + supportedFormatsService.describeSupported());
                 // 结束方法
                 return resp;
             // if 块结束：后缀不在白名单时已提前返回

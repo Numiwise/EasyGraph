@@ -183,6 +183,22 @@ _FAKE_DOCLING_JSON = {
 }
 
 
+#: The Markdown twin docling-serve produces alongside the JSON.
+#:
+#: It must be a *faithful* rendering of :data:`_FAKE_DOCLING_JSON` — the
+#: adapter cross-checks the two renderings and refuses the document when
+#: they disagree about its size or its table / formula counts.  A stub
+#: like ``"# fake md"`` would (correctly) trip that check.
+_FAKE_DOCLING_MD = """# Intro
+
+Body paragraph.
+
+<table><tr><th>h1</th><th>h2</th></tr><tr><td>a</td><td>b</td></tr></table>
+
+$$ E = mc^2 $$
+"""
+
+
 def _install_fake_download(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
     """Replace ``DoclingRawClient.download_into`` with a recorder that
     writes a synthetic raw bundle and a valid manifest."""
@@ -195,7 +211,7 @@ def _install_fake_download(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
         raw_dir.mkdir(parents=True, exist_ok=True)
         main_json = raw_dir / "demo.json"
         main_json.write_text(json.dumps(_FAKE_DOCLING_JSON), encoding="utf-8")
-        (raw_dir / "demo.md").write_text("# fake md", encoding="utf-8")
+        (raw_dir / "demo.md").write_text(_FAKE_DOCLING_MD, encoding="utf-8")
         art = raw_dir / "artifacts"
         art.mkdir(exist_ok=True)
         (art / "img_000000.png").write_bytes(b"\x89PNG fake")
@@ -600,7 +616,9 @@ def test_parse_docling_zero_blocks_raises(
             raw_dir.mkdir(parents=True, exist_ok=True)
             main_json = raw_dir / "demo.json"
             main_json.write_text(json.dumps(empty_json), encoding="utf-8")
-            (raw_dir / "demo.md").write_text("# empty", encoding="utf-8")
+            # The twin must agree with the JSON (both are empty) — the
+            # adapter cross-checks the two renderings.
+            (raw_dir / "demo.md").write_text("", encoding="utf-8")
 
             src_size, src_hash = compute_size_and_hash(source_file_path)
             crit_size, crit_hash = compute_size_and_hash(main_json)

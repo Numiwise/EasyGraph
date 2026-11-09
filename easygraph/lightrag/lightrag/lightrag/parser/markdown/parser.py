@@ -1687,6 +1687,31 @@ class NativeMarkdownParser(NativeParserBase):
             raise ValueError(f"no markdown text file found in textpack: {source_name}")
         return markdown[0]
 
+    def extract_markdown_text(
+        self,
+        md_text: str,
+        *,
+        bundle_root: Path | None = None,
+        raw_cache: NativeImageRawCache | None = None,
+        cancel_events: tuple = (),
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+        """Public entry: Markdown text -> (blocks, warnings, metadata).
+
+        The text→blocks step is the part other engines need: the ``mdconv``
+        engine converts a document to Markdown and then hands it here, so
+        it reuses this exact splitter instead of reimplementing it.
+
+        ``bundle_root`` anchors relative image references (a ``.textpack``
+        bundle directory); ``None`` means relative references are skipped
+        by design.
+        """
+        return self._extract_text(
+            md_text,
+            bundle_root=bundle_root,
+            raw_cache=raw_cache,
+            cancel_events=cancel_events,
+        )
+
     def _extract_text(
         self,
         md_text: str,

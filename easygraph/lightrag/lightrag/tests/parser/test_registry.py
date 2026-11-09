@@ -13,7 +13,9 @@ pytestmark = pytest.mark.offline
 
 def test_supported_engines_are_user_selectable_only():
     engines = registry.supported_parser_engines()
-    assert engines == frozenset({"native", "legacy", "mineru", "docling"})
+    assert engines == frozenset(
+        {"native", "legacy", "mineru", "docling", "mdconv"}
+    )
     # Internal format handlers are registered but not user-selectable.
     assert "reuse" not in engines
     assert "passthrough" not in engines
@@ -25,6 +27,21 @@ def test_suffix_capabilities_lookup():
         {"docx", "md", "textpack"}
     )
     assert registry.suffix_capabilities("unknown-engine") == frozenset()
+
+
+def test_mdconv_covers_only_formats_without_a_native_parser():
+    """DOCX is absent on purpose — the native DOCX parser keeps more.
+
+    Routing DOCX through the Markdown middle layer would flatten merged
+    cells and detach the image bytes, so it must stay on the native
+    engine.
+    """
+    suffixes = registry.suffix_capabilities("mdconv")
+    assert "pptx" in suffixes
+    assert "xlsx" in suffixes
+    assert "html" in suffixes
+    assert "docx" not in suffixes
+    assert "pdf" not in suffixes
 
 
 def test_docling_additional_suffixes_are_routable():

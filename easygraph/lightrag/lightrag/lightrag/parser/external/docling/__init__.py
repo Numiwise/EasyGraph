@@ -29,13 +29,19 @@ from lightrag.parser.external.docling.cache import (  # noqa: E402
 from lightrag.parser.external.docling.client import (  # noqa: E402
     DoclingRawClient,
 )
+from lightrag.parser.external.docling.md_twin import (  # noqa: E402
+    TwinComparison,
+    compare_with_md_twin,
+)
 
 __all__ = [
     "DOCLING_RAW_DIR_SUFFIX",
     "MANIFEST_ENGINE",
     "DoclingIRBuilder",
     "DoclingRawClient",
+    "TwinComparison",
     "clear_dir_contents",
+    "compare_with_md_twin",
     "is_bundle_valid",
     "raw_dir_for_parsed_dir",
 ]

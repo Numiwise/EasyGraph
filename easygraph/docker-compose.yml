@@ -462,6 +462,26 @@ services:
       RERANK_BINDING_HOST: http://llm-service:8000/v1/rerank
       # 重排接口的内部令牌
       RERANK_BINDING_API_KEY: ${INTERNAL_LLM_TOKEN:-internal-llm}
+      # ===== 文档解析路由 =====
+      # 按后缀指定解析引擎（分号分隔，顺序匹配，第一条可用者胜出）：
+      #   docx:native-teP   → Word 走内置结构化解析器（合并单元格/图片/公式全保真）
+      #   md:native-teP     → Markdown 走内置解析器（标题层级/表格/公式不再被拍平）
+      #   pptx:mdconv-teP   → PPT 先转 Markdown 再抽取
+      #   xlsx:mdconv-teP   → Excel 先转 Markdown 再抽取
+      #   pdf:docling-teP   → PDF 走 docling 版面解析（容器内 http://docling:5001）
+      #   *:legacy-R        → 兜底（旧版纯文本抽取）
+      # 这条规则是"所有文档先转结构化再抽取"的关键：不配 LIGHTRAG_PARSER
+      # 的话所有文件都落到 legacy，标题/表格/公式会全部丢失。
+      # 注意：规则之间只能用分号分隔——逗号是规则内部的分隔符，写成
+      # "pptx,xlsx:mdconv" 会被拆成两条半截规则导致启动校验失败。
+      LIGHTRAG_PARSER: "docx:native-teP;md:native-teP;textpack:native-teP;pptx:mdconv-teP;xlsx:mdconv-teP;html:mdconv-teP;htm:mdconv-teP;pdf:docling-teP;*:legacy-R"
+      # docling-serve 的内网地址（base URL，客户端自己拼 /v1/convert/file/async）
+      DOCLING_ENDPOINT: http://docling:5001
+      # docling 默认开启 OCR（中文教辅的扫描件靠它），并按中文+英文识别
+      DOCLING_DO_OCR: "true"
+      DOCLING_OCR_LANG: '["zh", "en"]'
+      # 准入校验开关：格式/结构不合规的文件在入队前被拒（默认开）
+      DOC_GATE_ENABLED: "true"
     # 只挂提示词卷：与 backend 双向共享，壳写的提示词 LightRAG 能立刻读到
     volumes:
       # 命名卷挂到提示词目录；数据本身落在 PG/Qdrant/Neo4j，无需额外挂数据卷
@@ -496,6 +516,49 @@ services:
       # 注意：这里不能 depends_on llm-service —— llm-service 的健康检查依赖
       # lightrag 就绪（它的 /llm 会探 LightRAG），加上会形成依赖环。
       # LightRAG 只在"真正抽取/问答"时才访问 llm-service，那时它早已启动。
+
+  # ====== docling：文档版面解析服务（PDF → Markdown）======
+  # docling-serve：把 PDF/Office 的版面结构（标题层级、表格、公式、图片）
+  # 还原成结构化文档，并同时输出 JSON 与 Markdown 双份结果。
+  # 选它的原因：CPU 就能跑（不需要本机的 4GB 显存），自带 RapidOCR 中文
+  # 识别，输出的 Markdown 可被 LightRAG 的 native markdown 引擎直接消费。
+  docling:
+    # 直接用官方镜像，不本地构建（这是第三方服务，不在本仓改）
+    image: ghcr.io/docling-project/docling-serve-cu130:main
+    # 固定容器名
+    container_name: easygraph-docling
+    # 自动重启
+    restart: unless-stopped
+    # 端口映射：宿主 15001 → 容器 5001，供本机直接调试这个服务
+    ports:
+      # 宿主 15001 供本机直连调试，容器内 docling-serve 监听 5001
+      - "15001:5001"
+    environment:
+      # 关闭遥测上报：教学语料不出本地
+      DOCLING_SERVE_ENABLE_UI: "true"
+      # 单个文档的处理超时（秒）
+      DOCLING_SERVE_MAX_QUEUED_REQUESTS: "8"
+      # 允许的来源：只有本 compose 网络内的 lightrag 容器
+      DOCLING_SERVE_ALLOWED_ORIGINS: '["*"]'
+      # 模型缓存目录（挂卷后重启不必重下模型）
+      DOCLING_SERVE_CACHE_DIR: /app/models
+    volumes:
+      # 模型缓存卷：首次启动会下载版面/OCR模型，之后复用
+      - easygraph_docling_models:/app/models
+    # 加入统一网络，lightrag 才能用服务名 docling 访问它
+    networks:
+      - easygraph-net
+    healthcheck:
+      # slim 镜像无 wget，用 python 做健康检查
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/health', timeout=5)\""]
+      # 每 15 秒探一次
+      interval: 15s
+      # 单次超时 10 秒
+      timeout: 10s
+      # 连续失败 10 次判 unhealthy（首次启动要下模型，给足时间）
+      retries: 10
+      # 启动宽限期 180 秒：首次拉取模型较慢
+      start_period: 180s
 
   # ====== llm-service：FastAPI + langgraph，壳的 LLM 出口 ======
   # llm-service：统一代理模型调用（对话/向量/重排），真 key 只存在这个容器里
@@ -732,3 +795,5 @@ volumes:
   easygraph_prompts:
   # llm-service 的运行时缓存与中间文件
   easygraph_llm_storage:
+  # docling 的版面/OCR 模型缓存（首次启动下载，之后复用）
+  easygraph_docling_models:

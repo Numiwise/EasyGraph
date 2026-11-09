@@ -370,6 +370,10 @@ PARSER_ENGINE_LEGACY = "legacy"
 PARSER_ENGINE_NATIVE = "native"
 PARSER_ENGINE_MINERU = "mineru"
 PARSER_ENGINE_DOCLING = "docling"
+# Structure-preserving document -> Markdown middle layer.  Registered in
+# lightrag.parser.registry; converts the source, runs the fidelity gate,
+# then hands the Markdown to the native markdown parser.
+PARSER_ENGINE_MDCONV = "mdconv"
 PARSED_DIR_NAME = "__parsed__"  # Dir for parsed files (renamed from __enqueued__)
 # Reserved doc_status.metadata key holding the custom-chunk patch journal
 # (issue #3400 Phase 3). While present, the document has an in-flight or

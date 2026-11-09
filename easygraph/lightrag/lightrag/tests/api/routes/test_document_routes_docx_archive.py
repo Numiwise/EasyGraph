@@ -50,6 +50,27 @@ async def _parse_via_registry(rag, engine, doc_id, file_path, content_data):
     return result.to_dict()
 
 
+def _real_docx_bytes() -> bytes:
+    """A minimal but *structurally valid* .docx payload.
+
+    The upload path runs the admission gate, which compares the bytes
+    against the declared suffix.  A placeholder like ``b"docx bytes"``
+    is not a zip, so the gate correctly refuses it — the upload tests
+    need bytes that actually look like the format they claim.
+    """
+    from zipfile import ZIP_DEFLATED, ZipFile
+
+    buffer = BytesIO()
+    with ZipFile(buffer, "w", ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0"?><w:document '
+            'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>正文</w:t></w:r></w:p></w:body></w:document>",
+        )
+    return buffer.getvalue()
+
+
 pipeline_index_file = _document_routes.pipeline_index_file
 pipeline_enqueue_scan_batch = _document_routes.pipeline_enqueue_scan_batch
 _ScanCandidate = _document_routes._ScanCandidate
@@ -1432,7 +1453,7 @@ async def test_upload_rejects_malformed_hint_with_detail(tmp_path, monkeypatch):
     upload_file = _document_routes.UploadFile(
         # F and R are two chunking modes -> invalid hint combination.
         filename="bad.[native-FR].docx",
-        file=BytesIO(b"docx bytes"),
+        file=BytesIO(_real_docx_bytes()),
     )
 
     with pytest.raises(_document_routes.HTTPException) as excinfo:
@@ -1457,7 +1478,7 @@ async def test_upload_rejects_c_without_custom_callback_before_writing(
     ][-1]
     upload_file = _document_routes.UploadFile(
         filename="custom.[native-C].docx",
-        file=BytesIO(b"docx bytes"),
+        file=BytesIO(_real_docx_bytes()),
     )
 
     with pytest.raises(_document_routes.HTTPException) as excinfo:
@@ -1492,7 +1513,7 @@ async def test_upload_accepts_c_when_custom_callback_is_injected(tmp_path, monke
     ][-1]
     upload_file = _document_routes.UploadFile(
         filename="custom.[native-C].docx",
-        file=BytesIO(b"docx bytes"),
+        file=BytesIO(_real_docx_bytes()),
     )
 
     managed: set = set()
@@ -1535,7 +1556,7 @@ async def test_upload_succeeds_concurrent_with_pipeline_busy(tmp_path, monkeypat
     ][-1]
     upload_file = _document_routes.UploadFile(
         filename="while_busy.docx",
-        file=BytesIO(b"docx bytes"),
+        file=BytesIO(_real_docx_bytes()),
     )
 
     # Gate the managed child so the enqueue slot stays reserved until we let it
@@ -1598,7 +1619,7 @@ async def test_upload_returns_409_when_scanning_classification(tmp_path, monkeyp
     ][-1]
     upload_file = _document_routes.UploadFile(
         filename="while_scanning.docx",
-        file=BytesIO(b"docx bytes"),
+        file=BytesIO(_real_docx_bytes()),
     )
 
     with pytest.raises(_document_routes.HTTPException) as excinfo:
@@ -1637,7 +1658,7 @@ async def test_upload_returns_409_when_manual_freeze(tmp_path, monkeypatch):
     ][-1]
     upload_file = _document_routes.UploadFile(
         filename="while_freezing.docx",
-        file=BytesIO(b"docx bytes"),
+        file=BytesIO(_real_docx_bytes()),
     )
 
     with pytest.raises(_document_routes.HTTPException) as excinfo:
@@ -1681,7 +1702,7 @@ async def test_upload_succeeds_during_scan_processing_phase(tmp_path, monkeypatc
     ][-1]
     upload_file = _document_routes.UploadFile(
         filename="upload_during_scan_processing.docx",
-        file=BytesIO(b"docx bytes"),
+        file=BytesIO(_real_docx_bytes()),
     )
 
     import asyncio
@@ -2628,12 +2649,12 @@ async def test_two_concurrent_uploads_both_succeed_when_pipeline_busy(
 
     managed: set = set()
 
-    upload_a = _document_routes.UploadFile(filename="a.docx", file=BytesIO(b"a bytes"))
+    upload_a = _document_routes.UploadFile(filename="a.docx", file=BytesIO(_real_docx_bytes()))
     response_a = await upload_endpoint(managed, upload_a)
     assert response_a.status == "success"
     assert pipeline_status["pending_enqueues"] == 1
 
-    upload_b = _document_routes.UploadFile(filename="b.docx", file=BytesIO(b"b bytes"))
+    upload_b = _document_routes.UploadFile(filename="b.docx", file=BytesIO(_real_docx_bytes()))
     response_b = await upload_endpoint(managed, upload_b)
     assert response_b.status == "success"
     # Both reservations coexist while the gated managed tasks run.
@@ -3046,7 +3067,7 @@ async def test_upload_managed_task_released_on_shutdown_drain(tmp_path, monkeypa
         if getattr(route, "name", "") == "upload_to_input_dir"
     ][-1]
     upload_file = _document_routes.UploadFile(
-        filename="drain.docx", file=BytesIO(b"bytes")
+        filename="drain.docx", file=BytesIO(_real_docx_bytes())
     )
 
     managed: set = set()

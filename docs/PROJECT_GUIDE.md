@@ -200,7 +200,7 @@ src/
 
 ## 4. 运行拓扑与存储分工
 
-### 4.1 十二个服务
+### 4.1 十三个服务
 
 | # | 服务 | 镜像 | 宿主端口 | 容器端口 | 职责 |
 |---|---|---|---|---|---|
@@ -208,16 +208,20 @@ src/
 | 2 | `backend` | easygraph-backend | — | 11450 | Spring Boot 业务壳 |
 | 3 | `llm-service` | easygraph-llm-service | **18000** | 8000 | LLM 网关、BM25、重排 |
 | 4 | `lightrag` | easygraph-lightrag | **19621** | 9621 | 抽取与召回 |
-| 5 | `mysql` | mysql:8.0 | **33308** | 3306 | 业务库 `easygraph` |
-| 6 | `postgres` | pgvector/pgvector:pg16 | **5433** | 5432 | LightRAG KV + DocStatus + 块原文 |
-| 7 | `qdrant` | qdrant/qdrant | **16335 / 16336** | 6333 / 6334 | 向量库 `lightrag-vectors` |
-| 8 | `neo4j` | neo4j:5.26 | **17476 / 17689** | 7474 / 7687 | 图谱 |
-| 9 | `redis` | redis:7-alpine | **6391** | 6379 | 图缓存 + LightRAG 占用锁 |
-| 10 | `rabbitmq` | rabbitmq:3.13-management | **5673 / 15673** | 5672 / 15672 | 抽取任务队列 |
-| 11 | `s3` | easygraph-minio | **19000 / 19001** | 9000 / 9001 | 原始文件，bucket `easygraph` |
-| 12 | `elasticsearch` | elasticsearch:8.15.0 | **19200** | 9200 | 文档全文检索 `lightrag-doc-files` |
+| 5 | `docling` | docling-serve-cu130 | **15001** | 5001 | PDF 版面解析（含 OCR），双份产物 |
+| 6 | `mysql` | mysql:8.0 | **33308** | 3306 | 业务库 `easygraph` |
+| 7 | `postgres` | pgvector/pgvector:pg16 | **5433** | 5432 | LightRAG KV + DocStatus + 块原文 |
+| 8 | `qdrant` | qdrant/qdrant | **16335 / 16336** | 6333 / 6334 | 向量库 `lightrag-vectors` |
+| 9 | `neo4j` | neo4j:5.26 | **17476 / 17689** | 7474 / 7687 | 图谱 |
+| 10 | `redis` | redis:7-alpine | **6391** | 6379 | 图缓存 + LightRAG 占用锁 |
+| 11 | `rabbitmq` | rabbitmq:3.13-management | **5673 / 15673** | 5672 / 15672 | 抽取任务队列 |
+| 12 | `s3` | easygraph-minio | **19000 / 19001** | 9000 / 9001 | 原始文件，bucket `easygraph` |
+| 13 | `elasticsearch` | elasticsearch:8.15.0 | **19200** | 9200 | 文档全文检索 `lightrag-doc-files` |
 
 端口全部避开默认值，目的是与宿主机已有服务"零共享"，新旧两套可以并行跑。
+
+`docling` 是可选依赖：只有 PDF 走版面解析时才需要它。未配置 `DOCLING_ENDPOINT`
+时 LightRAG 的路由会把 PDF 落到 `legacy`，系统照常工作，只是版面信息丢失。
 
 ### 4.2 存储谁写谁读
 
@@ -355,6 +359,60 @@ Controller/Service → LlmServiceClient → llm-service → 模型厂商
 - 换模型、调 prompt、改重排策略不碰 Java；
 - 真实 API Key 只在 llm-service 容器；
 - 提示词版本可以独立演进，Java 只传业务数据。
+
+### 5.6 文档先转结构化，再进图谱
+
+**问题**：LightRAG 的 `legacy` 引擎只做纯文本抽取——标题层级、表格结构、公式
+全部被拍平成一段文字。教辅语料里这三样恰恰是知识点本身（知识点对照表、
+公式推导、章节层次），拍平等于丢掉一半信息，而且丢掉之后**看不出来**：
+图谱里照样有实体，只是归属全乱了。
+
+**做法**：所有文档先经过「准入校验 → 结构化转换 → 保真校验」三道关，才进抽取。
+
+```
+上传 ──▶ ① 准入校验（准入闸门）
+     │      字节探针（magic vs 后缀）
+     │      结构探针（能不能打开 / 有没有文本层 / 几页）
+     │      └─ 不合规 → 400 + 中文原因 + 修复建议
+     ▼
+     ├─▶ ② 结构化转换（按后缀路由，见 LIGHTRAG_PARSER）
+     │      docx/md  → native      （合并单元格 / 图片字节 / OMML 公式全保真）
+     │      pptx/xlsx/html → mdconv （先转 Markdown，再走 native 的切块器）
+     │      pdf     → docling     （版面还原 + OCR，产出 JSON 与 Markdown 双份）
+     │      其它    → legacy      （兜底）
+     ▼
+     └─▶ ③ 保真校验（保真闸门）
+            乱码率（私用区 / U+FFFD / 单字节编码指纹串）
+            覆盖率（转换后字符量 vs 原文文本层）
+            结构差分（表格 cell 数 / 公式数 / 标题数）
+            页完整性（原文页数 vs 产出页集合）
+            └─ 不达标 → 按原因分类 FAILED，不进图
+```
+
+**为什么 DOCX 不走 Markdown 中间层**：native docx 引擎保留得更多——合并单元格是
+结构化数据（不是拍平的 HTML 表）、图片字节在、OMML 公式挂在它所属的段落上。
+走一趟 Markdown 往返反而**丢**信息。mdconv 只服务没有原生解析器的格式。
+
+**为什么判定用确定性指标而不是让 LLM 打分**：LLM 打分不可复现、阈值无法校准、
+成本随文档量线性增长。工业做法是**确定性指标做主门禁**，VLM 只做 5%~10% 抽样
+复核（本系统 `DOC_VLM_AUDIT_RATE`），一次抽检失败绝不拒绝某篇文档。
+
+**关键实现位置**：
+
+| 东西 | 在哪 |
+|---|---|
+| 准入闸门 | `lightrag/parser/validate/gate.py`（`check_admissibility`） |
+| 乱码检测 | `lightrag/parser/validate/textquality.py` |
+| 保真闸门 | `lightrag/parser/validate/fidelity.py`（`check_fidelity`） |
+| Markdown 中间层 | `lightrag/parser/mdconv/`（`converters.py` + `parser.py`） |
+| PDF 双渲染交叉校验 | `lightrag/parser/external/docling/md_twin.py` |
+| VLM 抽样抽检 | `lightrag/parser/validate/vlm_audit.py` |
+| 格式白名单事实源 | `GET /documents/supported_file_types` → `GET /api/docs/supported-formats` |
+
+**一个曾经真实存在的缺陷**：`IngestService.doUpload` 在 multipart 失败时会降级调
+`/documents/text`，而旧代码对**所有**文件都准备了 `new String(content, UTF_8)`
+作为降级载荷——PDF 降级后是一堆乱码，照样进图谱。现在降级载荷只对文本类格式
+准备，二进制格式上传失败直接判失败。
 
 ---
 
@@ -1046,6 +1104,11 @@ curl http://localhost:18000/llm/bm25/status                              # loade
 | 图切片、label | `service/graph/TopicGraphCropService.java` + `client/Neo4jClient.java` |
 | 队列 | `client/RabbitPipelineClient.java` + `RabbitPipelineConfig.java` + `pipeline/PipelineQueueWorker.java` |
 | 文档搜索 | `search/DocIndexService.java` / `DocSearchService.java` |
+| **上传格式白名单** | `service/ingest/SupportedFormatsService.java`（事实源是 LightRAG 的 `supported_file_types`） |
+| **准入校验 / 保真闸门** | `lightrag/lightrag/lightrag/parser/validate/`（`gate.py` / `fidelity.py` / `textquality.py`） |
+| **Markdown 中间层** | `lightrag/lightrag/lightrag/parser/mdconv/`（`converters.py` 转换、`parser.py` 引擎） |
+| **PDF 双渲染交叉校验** | `lightrag/lightrag/lightrag/parser/external/docling/md_twin.py` |
+| **解析路由配置** | `LIGHTRAG_PARSER`（compose `environment`，分号分隔规则） |
 | 表结构 | `resources/db/migration/V*.sql`（新增用 V14，不要改旧文件） |
 | 前端页面 | `frontend/src/views/{领域}/` |
 | 前端路由 | `frontend/src/router.js` |
@@ -1074,6 +1137,12 @@ curl http://localhost:18000/llm/bm25/status                              # loade
 - **子主题视角的检索过滤不完整**：问答链路按主题过滤，但没有按子主题过滤。
 - **单 worker 串行抽取**：吞吐有限，这是为了保护 LLM 额度；要提速应部署多实例 worker，而不是本机线程池。
 - **`exact` 的流式通道仍会生成回答**，与前端标签"不生成"不一致（同步接口符合标签语义）。
+- **准入校验按后缀而非按内容类型判定支持**：`.txt`/`.json` 等纯文本格式在白名单里，但
+  它们没有结构可保真，走的是 `legacy` 纯文本抽取。
+- **保真闸门是统计性的，不是逐字对照**：覆盖率、乱码率、结构差分能发现"少了东西"，
+  发现不了"每个字都对但归属错了"——那属于语义层，由抽检与人工复核兜底。
+- **VLM 抽检只覆盖 PDF**：其它格式没有"渲染后的原页面"可比。抽检比例
+  `DOC_VLM_AUDIT_RATE` 默认 5%，且不阻塞入库。
 
 ### 15.2 已知未完成
 
@@ -1081,6 +1150,10 @@ curl http://localhost:18000/llm/bm25/status                              # loade
 - 日志里的 `tokensIn` / `tokensOut` 恒为空，没有真实 token 计量。
 - `useNeo4j.js` 的 `types()/graph()/node()` 是死代码，指向不存在的端点。
 - `utils/lightrag-config.js` 的旧端口映射已无用。
+- 准入校验的阈值（覆盖率 60%/35%、乱码 5%/20%、结构差分 20%/40%）取自通用实践，
+  **尚未按本项目的中文学科教辅语料校准**；校准方法是标注一批样本 + 人审，
+  再用下游答对率增量验证闸门真的有用。
+- mdconv 目前只服务 pptx/xlsx/html；DOCX 走 native（保真更高），未做 Markdown 往返。
 
 ### 15.3 不适合写进文档的说法
 

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Callable
 from lightrag.constants import (
     PARSER_ENGINE_DOCLING,
     PARSER_ENGINE_LEGACY,
+    PARSER_ENGINE_MDCONV,
     PARSER_ENGINE_MINERU,
     PARSER_ENGINE_NATIVE,
 )
@@ -274,6 +275,21 @@ _REGISTRY: dict[str, ParserSpec] = {
         # Built-in groups are sized by the LightRAG ``max_parallel_parse_*``
         # instance field (supports constructor override), so no spec-level
         # ``concurrency`` here.
+    ),
+    PARSER_ENGINE_MDCONV: ParserSpec(
+        engine_name=PARSER_ENGINE_MDCONV,
+        # Structure-preserving document -> Markdown middle layer.  Converts
+        # the source, runs the fidelity gate, then hands the Markdown to the
+        # native markdown parser — so every format shares one sidecar /
+        # chunking pipeline.
+        impl="lightrag.parser.mdconv.parser:MdConvParser",
+        # Formats with a local, structure-preserving converter.  ``docx`` is
+        # deliberately absent: the native DOCX parser keeps more (merged
+        # cells as structured data, image bytes, OMML equations attached to
+        # their paragraphs), so a Markdown round-trip would lose information
+        # rather than preserve it.
+        suffixes=frozenset({"pptx", "xlsx", "html", "htm"}),
+        queue_group=PARSER_ENGINE_NATIVE,  # shares native pool (local, no network)
     ),
     PARSER_ENGINE_LEGACY: ParserSpec(
         engine_name=PARSER_ENGINE_LEGACY,

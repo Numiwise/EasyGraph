@@ -122,6 +122,7 @@ from lightrag.kg.shared_storage import append_pipeline_history
 from lightrag.utils_pipeline import count_active_documents, read_source_file_basename
 from lightrag.api.admission import adopt_admission_ticket
 from lightrag.api.utils_api import get_combined_auth_dependency
+from lightrag.parser.validate import check_admissibility
 from ..config import global_args
 
 
@@ -258,6 +259,39 @@ def is_valid_file_source(file_source: str | None) -> bool:
     if file_source is None:
         return False
     return normalize_file_path(file_source) != UNKNOWN_FILE_SOURCE
+
+
+def _doc_gate_enabled() -> bool:
+    """Whether the upload admission gate runs.
+
+    On by default; ``DOC_GATE_ENABLED=false`` turns it off for a
+    deployment that must accept files the gate refuses (e.g. a corpus
+    whose PDFs are known to carry broken font tables).  The gate is a
+    quality control, not a security control, so turning it off is safe.
+    """
+    raw = os.getenv("DOC_GATE_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _admission_rejection_detail(report: Any) -> str:
+    """Render an admission rejection as one actionable message.
+
+    The message names the *reason* and the *remedy*, because the caller
+    is a teacher who needs to know what to do next — not an internal
+    error code.  The machine-readable reason list is appended so an API
+    client can branch on it.
+    """
+    parts: list[str] = []
+    for finding in report.findings:
+        if finding.severity.value != "fatal":
+            continue
+        text = finding.message
+        if finding.hint:
+            text = f"{text}。{finding.hint}"
+        parts.append(text)
+    detail = "；".join(parts) or report.summary()
+    codes = ",".join(f.reason.value for f in report.findings)
+    return f"文件校验未通过：{detail}（{codes}）"
 
 
 def sanitize_filename(filename: str, input_dir: Path) -> str:
@@ -5393,6 +5427,37 @@ def create_document_routes(
                     status_code=413,
                     detail=f"File too large. Maximum size: {global_args.max_upload_size / 1024 / 1024:.1f}MB, uploaded: {bytes_written / 1024 / 1024:.1f}MB",
                 )
+
+            # ===== 准入校验（写盘之后、入队之前）=====
+            # The gate reads the file back from disk rather than from the
+            # upload stream: the stream is already consumed, and re-reading
+            # avoids holding a second full copy of the payload in memory.
+            # A rejection removes the file again — nothing is enqueued, so
+            # a refused upload leaves no trace in the input directory.
+            admission_report = None
+            if _doc_gate_enabled():
+                admission_report = await asyncio.to_thread(
+                    check_admissibility, file_path.read_bytes(), safe_filename
+                )
+                if not admission_report.ok:
+                    try:
+                        file_path.unlink()
+                    except OSError as cleanup_error:
+                        logger.error(
+                            f"Error cleaning up rejected file {safe_filename}: "
+                            f"{cleanup_error}"
+                        )
+                    raise HTTPException(
+                        status_code=400,
+                        detail=_admission_rejection_detail(admission_report),
+                    )
+                if admission_report.findings:
+                    logger.info(
+                        "[upload] %s admitted with %d finding(s): %s",
+                        safe_filename,
+                        len(admission_report.findings),
+                        admission_report.summary(),
+                    )
 
             track_id = generate_track_id("upload")
 
