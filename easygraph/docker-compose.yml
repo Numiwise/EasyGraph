@@ -523,8 +523,10 @@ services:
   # 选它的原因：CPU 就能跑（不需要本机的 4GB 显存），自带 RapidOCR 中文
   # 识别，输出的 Markdown 可被 LightRAG 的 native markdown 引擎直接消费。
   docling:
-    # 直接用官方镜像，不本地构建（这是第三方服务，不在本仓改）
-    image: ghcr.io/docling-project/docling-serve-cu130:main
+    # 官方 CPU 版镜像（不拉 CUDA 版：镜像大得多，且多数部署没有足够显存；
+    # 版面还原 + RapidOCR 中文识别在 CPU 上就能跑，代价只是慢一点）
+    # 需要 GPU 时换成 ghcr.io/docling-project/docling-serve-cu130:main
+    image: ghcr.io/docling-project/docling-serve:latest
     # 固定容器名
     container_name: easygraph-docling
     # 自动重启
