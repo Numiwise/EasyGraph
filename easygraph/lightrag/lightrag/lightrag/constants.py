@@ -370,6 +370,10 @@ PARSER_ENGINE_LEGACY = "legacy"
 PARSER_ENGINE_NATIVE = "native"
 PARSER_ENGINE_MINERU = "mineru"
 PARSER_ENGINE_DOCLING = "docling"
+# Cloud document-parsing engine: Baidu PaddleOCR-VL (online API, no local
+# model).  Registered in lightrag.parser.registry; the endpoint gate is the
+# presence of the API key + secret key.
+PARSER_ENGINE_BAIDU = "baidu"
 # Structure-preserving document -> Markdown middle layer.  Registered in
 # lightrag.parser.registry; converts the source, runs the fidelity gate,
 # then hands the Markdown to the native markdown parser.
@@ -446,11 +450,13 @@ DOC_STATUS_CONTENT_SUMMARY_MAX_LENGTH = 255
 PARSED_DIR_SUFFIX = ".parsed"  # spec sidecar layout (every engine)
 MINERU_RAW_DIR_SUFFIX = ".mineru_raw"  # preserved MinerU raw bundle
 DOCLING_RAW_DIR_SUFFIX = ".docling_raw"  # preserved Docling raw bundle
+BAIDU_RAW_DIR_SUFFIX = ".baidu_raw"  # preserved Baidu PaddleOCR-VL raw bundle
 NATIVE_RAW_DIR_SUFFIX = ".native_raw"  # native md downloaded-image cache bundle
 PARSED_ARTIFACT_DIR_SUFFIXES: tuple[str, ...] = (
     PARSED_DIR_SUFFIX,
     MINERU_RAW_DIR_SUFFIX,
     DOCLING_RAW_DIR_SUFFIX,
+    BAIDU_RAW_DIR_SUFFIX,
     NATIVE_RAW_DIR_SUFFIX,
 )
 
@@ -505,9 +511,13 @@ DEFAULT_MAX_PARALLEL_ANALYZE = 5  # Multimodal analysis (VLM) concurrency
 # Per-engine parsing concurrency defaults.  mineru / docling are
 # resource-intensive (GPU/CPU + memory), so they default to a single worker;
 # raise via the MAX_PARALLEL_PARSE_* env vars when you have spare capacity.
+# ``baidu`` is an online API: the local machine only uploads and downloads,
+# but the vendor caps the submit endpoint at 2 QPS, so it stays at one
+# worker by default.
 DEFAULT_MAX_PARALLEL_PARSE_NATIVE = 5
 DEFAULT_MAX_PARALLEL_PARSE_MINERU = 1
 DEFAULT_MAX_PARALLEL_PARSE_DOCLING = 1
+DEFAULT_MAX_PARALLEL_PARSE_BAIDU = 1
 
 # Staged pipeline queue size defaults.
 DEFAULT_QUEUE_SIZE_PARSE = 20

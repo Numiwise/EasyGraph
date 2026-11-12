@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from lightrag.constants import DOCLING_RAW_DIR_SUFFIX, PARSER_ENGINE_DOCLING
 from lightrag.parser.external._base import ExternalParserBase
-from lightrag.utils import logger
 
 if TYPE_CHECKING:
     from lightrag.sidecar.ir import IRDoc
@@ -117,86 +115,14 @@ class DoclingParser(ExternalParserBase):
         """
         self.validate_ir(ir, file_path=file_path, raw_dir=raw_dir)
 
-        await self._run_vlm_audit(ctx, file_path=file_path, markdown=self._ir_body_text(ir))
+        from lightrag.parser.external._audit import run_vlm_audit
 
-    async def _run_vlm_audit(
-        self, ctx: Any, *, file_path: str, markdown: str
-    ) -> None:
-        """Run the VLM sampling audit for this document, if it is sampled.
-
-        Never blocks the document: a failure here is logged and recorded,
-        and the document proceeds.  The audit is a *sampling* quality
-        signal for human review, not a gate.
-        """
-        from lightrag.parser.validate.vlm_audit import (
-            MAX_AUDIT_PAGES,
-            audit_document,
-            audit_sample_rate,
-            render_pdf_page_png,
-            should_sample,
-        )
-
-        rate = audit_sample_rate()
-        if rate <= 0:
-            return
-
-        doc_id = getattr(ctx, "doc_id", "") or ""
-        if not should_sample(doc_id, rate=rate):
-            return
-
-        rag = getattr(ctx, "rag", None)
-        if rag is None:
-            return
-        role_llm_funcs = getattr(rag, "role_llm_funcs", None) or {}
-        vlm_func = role_llm_funcs.get("vlm")
-        if vlm_func is None:
-            # No VLM role configured: the audit cannot run.  Logged once
-            # at debug level — it is a configuration state, not an error.
-            logger.debug(
-                "[docling] VLM 抽检跳过：未配置 vlm role（doc_id=%s）", doc_id
-            )
-            return
-
-        source_path = Path(file_path)
-        if source_path.suffix.lower() != ".pdf":
-            # Only PDFs can be rendered to page images; other formats have
-            # no rendered counterpart to compare against.
-            return
-
-        page_images: list[bytes] = []
-        for page_index in range(MAX_AUDIT_PAGES):
-            payload = await asyncio.to_thread(
-                render_pdf_page_png, str(source_path), page_index
-            )
-            if payload is None:
-                break
-            page_images.append(payload)
-        if not page_images:
-            return
-
-        item = await audit_document(
-            doc_id=doc_id,
+        await run_vlm_audit(
+            ctx,
             file_path=file_path,
-            markdown=markdown,
-            page_images=page_images,
-            vlm_func=vlm_func,
-            judge_model=str(getattr(rag, "llm_model", "") or ""),
+            markdown=self._ir_body_text(ir),
+            engine_name=self.engine_name,
         )
-        if item.verdict in {"fail", "warn"}:
-            logger.warning(
-                "[docling] VLM 抽检 %s：verdict=%s scores=%s note=%s",
-                file_path,
-                item.verdict,
-                item.score,
-                item.note,
-            )
-        else:
-            logger.info(
-                "[docling] VLM 抽检 %s：verdict=%s scores=%s",
-                file_path,
-                item.verdict,
-                item.score,
-            )
 
     @staticmethod
     def _ir_body_text(ir: "IRDoc") -> str:

@@ -80,6 +80,7 @@ from lightrag.constants import (
     DEFAULT_MAX_PARALLEL_PARSE_NATIVE,
     DEFAULT_MAX_PARALLEL_PARSE_MINERU,
     DEFAULT_MAX_PARALLEL_PARSE_DOCLING,
+    DEFAULT_MAX_PARALLEL_PARSE_BAIDU,
     DEFAULT_QUEUE_SIZE_PARSE,
     DEFAULT_QUEUE_SIZE_ANALYZE,
     DEFAULT_QUEUE_SIZE_INSERT,
@@ -991,6 +992,16 @@ class LightRAG(_RoleLLMMixin, _StorageMigrationMixin, _PipelineMixin):
     instructions sent to the LLM. A request opts out with
     `QueryParam.disable_user_prompt_prefix`, but can never read or replace it.
     """
+
+    # Also declared last, for the same reason as `user_prompt_prefix`: a
+    # plain dataclass may be constructed positionally, so a field inserted
+    # earlier would silently rebind every positional argument after it.
+    max_parallel_parse_baidu: int = field(
+        default=get_env_value(
+            "MAX_PARALLEL_PARSE_BAIDU", DEFAULT_MAX_PARALLEL_PARSE_BAIDU, int
+        )
+    )
+    """Worker count for the Baidu (PaddleOCR-VL online API) parse queue."""
 
     def _mark_addon_params_dirty(self) -> None:
         self._addon_params_dirty = True

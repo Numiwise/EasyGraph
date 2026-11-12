@@ -21,15 +21,16 @@ pytestmark = pytest.mark.offline
 _ROUTING = (
     "docx:native-teP;md:native-teP;textpack:native-teP;"
     "pptx:mdconv-teP;xlsx:mdconv-teP;html:mdconv-teP;htm:mdconv-teP;"
-    "pdf:docling-teP;*:legacy-R"
+    "pdf:baidu-teP;*:legacy-R"
 )
 
 
 @pytest.fixture
 def routing_env(monkeypatch):
-    """Configure the deployment routing + a docling endpoint."""
+    """Configure the deployment routing + the Baidu credentials."""
     monkeypatch.setenv("LIGHTRAG_PARSER", _ROUTING)
-    monkeypatch.setenv("DOCLING_ENDPOINT", "http://docling:5001")
+    monkeypatch.setenv("BAIDU_API_KEY", "ak")
+    monkeypatch.setenv("BAIDU_SECRET_KEY", "sk")
     # A clean routing cache between tests.
     import lightrag.parser.routing as routing
 
@@ -47,7 +48,7 @@ def routing_env(monkeypatch):
         ("slides.pptx", "mdconv"),
         ("data.xlsx", "mdconv"),
         ("page.html", "mdconv"),
-        ("paper.pdf", "docling"),
+        ("paper.pdf", "baidu"),
     ],
 )
 def test_structured_formats_route_to_structure_preserving_engines(

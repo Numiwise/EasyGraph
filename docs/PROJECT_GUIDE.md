@@ -200,7 +200,7 @@ src/
 
 ## 4. 运行拓扑与存储分工
 
-### 4.1 十三个服务
+### 4.1 十二个常驻服务 + 一个按需服务
 
 | # | 服务 | 镜像 | 宿主端口 | 容器端口 | 职责 |
 |---|---|---|---|---|---|
@@ -208,20 +208,23 @@ src/
 | 2 | `backend` | easygraph-backend | — | 11450 | Spring Boot 业务壳 |
 | 3 | `llm-service` | easygraph-llm-service | **18000** | 8000 | LLM 网关、BM25、重排 |
 | 4 | `lightrag` | easygraph-lightrag | **19621** | 9621 | 抽取与召回 |
-| 5 | `docling` | docling-serve-cu130 | **15001** | 5001 | PDF 版面解析（含 OCR），双份产物 |
-| 6 | `mysql` | mysql:8.0 | **33308** | 3306 | 业务库 `easygraph` |
-| 7 | `postgres` | pgvector/pgvector:pg16 | **5433** | 5432 | LightRAG KV + DocStatus + 块原文 |
-| 8 | `qdrant` | qdrant/qdrant | **16335 / 16336** | 6333 / 6334 | 向量库 `lightrag-vectors` |
-| 9 | `neo4j` | neo4j:5.26 | **17476 / 17689** | 7474 / 7687 | 图谱 |
-| 10 | `redis` | redis:7-alpine | **6391** | 6379 | 图缓存 + LightRAG 占用锁 |
-| 11 | `rabbitmq` | rabbitmq:3.13-management | **5673 / 15673** | 5672 / 15672 | 抽取任务队列 |
-| 12 | `s3` | easygraph-minio | **19000 / 19001** | 9000 / 9001 | 原始文件，bucket `easygraph` |
-| 13 | `elasticsearch` | elasticsearch:8.15.0 | **19200** | 9200 | 文档全文检索 `lightrag-doc-files` |
+| 5 | `mysql` | mysql:8.0 | **33308** | 3306 | 业务库 `easygraph` |
+| 6 | `postgres` | pgvector/pgvector:pg16 | **5433** | 5432 | LightRAG KV + DocStatus + 块原文 |
+| 7 | `qdrant` | qdrant/qdrant | **16335 / 16336** | 6333 / 6334 | 向量库 `lightrag-vectors` |
+| 8 | `neo4j` | neo4j:5.26 | **17476 / 17689** | 7474 / 7687 | 图谱 |
+| 9 | `redis` | redis:7-alpine | **6391** | 6379 | 图缓存 + LightRAG 占用锁 |
+| 10 | `rabbitmq` | rabbitmq:3.13-management | **5673 / 15673** | 5672 / 15672 | 抽取任务队列 |
+| 11 | `s3` | easygraph-minio | **19000 / 19001** | 9000 / 9001 | 原始文件，bucket `easygraph` |
+| 12 | `elasticsearch` | elasticsearch:8.15.0 | **19200** | 9200 | 文档全文检索 `lightrag-doc-files` |
+| — | `docling` | docling-serve:latest | 15001（启用时） | 5001 | **按需**：本地版面解析兜底，`--profile docling` 才启动 |
 
 端口全部避开默认值，目的是与宿主机已有服务"零共享"，新旧两套可以并行跑。
 
-`docling` 是可选依赖：只有 PDF 走版面解析时才需要它。未配置 `DOCLING_ENDPOINT`
-时 LightRAG 的路由会把 PDF 落到 `legacy`，系统照常工作，只是版面信息丢失。
+PDF 的版面解析默认走**百度 PaddleOCR-VL 在线 API**（不占本机资源，见 §5.6），
+因此 `docling` 服务默认**不启动**——它在 compose 里挂在 `profiles: ["docling"]`
+下，只有需要离线解析或百度配额用尽时才用
+`docker compose --profile docling up -d` 启用。未配置 `BAIDU_API_KEY` +
+`BAIDU_SECRET_KEY` 时，PDF 会落到 `legacy`，系统照常工作，只是版面信息丢失。
 
 ### 4.2 存储谁写谁读
 
@@ -378,7 +381,7 @@ Controller/Service → LlmServiceClient → llm-service → 模型厂商
      ├─▶ ② 结构化转换（按后缀路由，见 LIGHTRAG_PARSER）
      │      docx/md  → native      （合并单元格 / 图片字节 / OMML 公式全保真）
      │      pptx/xlsx/html → mdconv （先转 Markdown，再走 native 的切块器）
-     │      pdf     → docling     （版面还原 + OCR，产出 JSON 与 Markdown 双份）
+     │      pdf     → baidu       （PaddleOCR-VL 在线解析，产出 JSON 与 Markdown 双份）
      │      其它    → legacy      （兜底）
      ▼
      └─▶ ③ 保真校验（保真闸门）
@@ -393,6 +396,19 @@ Controller/Service → LlmServiceClient → llm-service → 模型厂商
 结构化数据（不是拍平的 HTML 表）、图片字节在、OMML 公式挂在它所属的段落上。
 走一趟 Markdown 往返反而**丢**信息。mdconv 只服务没有原生解析器的格式。
 
+**为什么 PDF 走线上 API 而不是本地模型**：本机显卡只有 4GB 显存、云主机 CPU 也不多，
+跑本地版面模型既慢又抢资源。默认用**百度 PaddleOCR-VL 在线 API**——文件传出去，
+换回 Markdown + 结构化 JSON，本机与云主机**不跑任何本地模型**。`docling` 容器
+保留但默认不启动（`profiles: ["docling"]`），只在需要离线解析或百度配额用尽时
+用 `docker compose --profile docling up -d` 启用。
+
+**线上 vs 本地的取舍**：
+
+| 方案 | 优点 | 代价 |
+|---|---|---|
+| 百度 PaddleOCR-VL（默认） | 不占本机资源；24 类版面 + 跨页表格合并 + 标题分级；0.09~0.18 元/页 | 文件出内网（百度声明境内存储、不用于训练）；个人免费 200 页 / 企业 1000 页 |
+| docling 本地容器（兜底） | 文件不出内网 | 要 CPU 跑版面 + OCR 模型；本机 4GB 显存跑不动 CUDA 版 |
+
 **为什么判定用确定性指标而不是让 LLM 打分**：LLM 打分不可复现、阈值无法校准、
 成本随文档量线性增长。工业做法是**确定性指标做主门禁**，VLM 只做 5%~10% 抽样
 复核（本系统 `DOC_VLM_AUDIT_RATE`），一次抽检失败绝不拒绝某篇文档。
@@ -405,8 +421,9 @@ Controller/Service → LlmServiceClient → llm-service → 模型厂商
 | 乱码检测 | `lightrag/parser/validate/textquality.py` |
 | 保真闸门 | `lightrag/parser/validate/fidelity.py`（`check_fidelity`） |
 | Markdown 中间层 | `lightrag/parser/mdconv/`（`converters.py` + `parser.py`） |
-| PDF 双渲染交叉校验 | `lightrag/parser/external/docling/md_twin.py` |
-| VLM 抽样抽检 | `lightrag/parser/validate/vlm_audit.py` |
+| PDF 在线解析引擎 | `lightrag/parser/external/baidu/`（`client.py` 提交+轮询+下载、`ir_builder.py` 转 IR） |
+| 双渲染交叉校验 | `lightrag/parser/external/_md_twin.py`（docling 与 baidu 共用） |
+| VLM 抽样抽检 | `lightrag/parser/validate/vlm_audit.py`（引擎侧入口 `parser/external/_audit.py`） |
 | 格式白名单事实源 | `GET /documents/supported_file_types` → `GET /api/docs/supported-formats` |
 
 **一个曾经真实存在的缺陷**：`IngestService.doUpload` 在 multipart 失败时会降级调
@@ -1107,7 +1124,8 @@ curl http://localhost:18000/llm/bm25/status                              # loade
 | **上传格式白名单** | `service/ingest/SupportedFormatsService.java`（事实源是 LightRAG 的 `supported_file_types`） |
 | **准入校验 / 保真闸门** | `lightrag/lightrag/lightrag/parser/validate/`（`gate.py` / `fidelity.py` / `textquality.py`） |
 | **Markdown 中间层** | `lightrag/lightrag/lightrag/parser/mdconv/`（`converters.py` 转换、`parser.py` 引擎） |
-| **PDF 双渲染交叉校验** | `lightrag/lightrag/lightrag/parser/external/docling/md_twin.py` |
+| **PDF 在线解析引擎** | `lightrag/lightrag/lightrag/parser/external/baidu/`（`client.py` 提交+轮询+下载、`ir_builder.py` 转 IR） |
+| **双渲染交叉校验** | `lightrag/lightrag/lightrag/parser/external/_md_twin.py`（docling 与 baidu 共用） |
 | **解析路由配置** | `LIGHTRAG_PARSER`（compose `environment`，分号分隔规则） |
 | 表结构 | `resources/db/migration/V*.sql`（新增用 V14，不要改旧文件） |
 | 前端页面 | `frontend/src/views/{领域}/` |

@@ -413,6 +413,14 @@ services:
       LIGHTRAG_VECTOR_STORAGE: QdrantVectorDBStorage
       # Qdrant 的 REST 地址，用服务名 qdrant + 容器内网端口 6333
       QDRANT_URL: http://qdrant:6333
+      # ===== HNSW（小世界图）索引参数 =====
+      # 向量检索走 HNSW：m 是每个节点的出边数（越大召回越高、内存越大），
+      # ef_construct 是建索引时的候选队列长度（越大图质量越好、建索引越慢）。
+      # 这两个参数只在 collection 首次创建时生效；改完需重建 collection 才生效。
+      QDRANT_HNSW_M: ${QDRANT_HNSW_M:-16}
+      QDRANT_HNSW_EF_CONSTRUCT: ${QDRANT_HNSW_EF_CONSTRUCT:-100}
+      # 小于该规模的集合直接暴力扫描（精确但慢）；0 = 永远用 HNSW
+      QDRANT_HNSW_FULL_SCAN_THRESHOLD: ${QDRANT_HNSW_FULL_SCAN_THRESHOLD:-10000}
       # 图 → Neo4j
       # 图存储实现类：实体与关系写成 Neo4j 节点和边（真图谱）
       LIGHTRAG_GRAPH_STORAGE: Neo4JStorage
@@ -468,16 +476,23 @@ services:
       #   md:native-teP     → Markdown 走内置解析器（标题层级/表格/公式不再被拍平）
       #   pptx:mdconv-teP   → PPT 先转 Markdown 再抽取
       #   xlsx:mdconv-teP   → Excel 先转 Markdown 再抽取
-      #   pdf:docling-teP   → PDF 走 docling 版面解析（容器内 http://docling:5001）
+      #   pdf:baidu-teP     → PDF 走百度 PaddleOCR-VL 在线解析（含 OCR，扫描件走这里）
       #   *:legacy-R        → 兜底（旧版纯文本抽取）
       # 这条规则是"所有文档先转结构化再抽取"的关键：不配 LIGHTRAG_PARSER
       # 的话所有文件都落到 legacy，标题/表格/公式会全部丢失。
       # 注意：规则之间只能用分号分隔——逗号是规则内部的分隔符，写成
       # "pptx,xlsx:mdconv" 会被拆成两条半截规则导致启动校验失败。
-      LIGHTRAG_PARSER: "docx:native-teP;md:native-teP;textpack:native-teP;pptx:mdconv-teP;xlsx:mdconv-teP;html:mdconv-teP;htm:mdconv-teP;pdf:docling-teP;*:legacy-R"
-      # docling-serve 的内网地址（base URL，客户端自己拼 /v1/convert/file/async）
+      LIGHTRAG_PARSER: "docx:native-teP;md:native-teP;textpack:native-teP;pptx:mdconv-teP;xlsx:mdconv-teP;html:mdconv-teP;htm:mdconv-teP;pdf:baidu-teP;*:legacy-R"
+      # ===== 百度 PaddleOCR-VL 在线解析（不跑本地模型）=====
+      # 密钥在百度智能云控制台创建应用后取得；两项都填上，pdf 才路由到 baidu。
+      # 文件传出去换回 Markdown + 结构化 JSON，本机与云主机都不占显存/CPU。
+      BAIDU_API_KEY: ${BAIDU_API_KEY:-}
+      BAIDU_SECRET_KEY: ${BAIDU_SECRET_KEY:-}
+      # 跨页表格合并 / 标题分级：影响产出结构，因此进缓存签名
+      BAIDU_MERGE_TABLES: "true"
+      BAIDU_RELEVEL_TITLES: "true"
+      # docling 的兜底配置（服务默认不启动，见下方 docling 服务）
       DOCLING_ENDPOINT: http://docling:5001
-      # docling 默认开启 OCR（中文教辅的扫描件靠它），并按中文+英文识别
       DOCLING_DO_OCR: "true"
       DOCLING_OCR_LANG: '["zh", "en"]'
       # 准入校验开关：格式/结构不合规的文件在入队前被拒（默认开）
@@ -517,12 +532,23 @@ services:
       # lightrag 就绪（它的 /llm 会探 LightRAG），加上会形成依赖环。
       # LightRAG 只在"真正抽取/问答"时才访问 llm-service，那时它早已启动。
 
-  # ====== docling：文档版面解析服务（PDF → Markdown）======
+  # ====== docling：文档版面解析服务（本地容器，默认不启动）======
   # docling-serve：把 PDF/Office 的版面结构（标题层级、表格、公式、图片）
   # 还原成结构化文档，并同时输出 JSON 与 Markdown 双份结果。
-  # 选它的原因：CPU 就能跑（不需要本机的 4GB 显存），自带 RapidOCR 中文
-  # 识别，输出的 Markdown 可被 LightRAG 的 native markdown 引擎直接消费。
+  #
+  # 为什么默认不启动：
+  #   它是**本地**服务，要用 CPU 跑版面还原 + RapidOCR 模型。本机显卡只有
+  #   4GB 显存、云主机 CPU 也不多，跑本地模型既慢又抢资源。默认部署改走
+  #   百度 PaddleOCR-VL **在线 API**（见 lightrag 服务的 BAIDU_* 配置），
+  #   文件传出去换回 Markdown + 结构化 JSON，本机与云主机都不跑模型。
+  #
+  # 什么时候启用：
+  #   需要离线解析（不能把文件传出内网）、或百度配额用尽时，用 profile
+  #   启动：docker compose --profile docling up -d，并把 LIGHTRAG_PARSER
+  #   里的 pdf 规则改回 pdf:docling-teP。
   docling:
+    # profile 让这个服务只在显式指定 --profile docling 时才启动
+    profiles: ["docling"]
     # 官方 CPU 版镜像（不拉 CUDA 版：镜像大得多，且多数部署没有足够显存；
     # 版面还原 + RapidOCR 中文识别在 CPU 上就能跑，代价只是慢一点）
     # 需要 GPU 时换成 ghcr.io/docling-project/docling-serve-cu130:main
