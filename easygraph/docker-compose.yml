@@ -500,6 +500,9 @@ services:
       CHUNK_P_SIZE: ${CHUNK_P_SIZE:-2000}
       # V：先用语义定边界，超长才按此上限硬切；太小会把语义组切碎
       CHUNK_V_SIZE: ${CHUNK_V_SIZE:-2000}
+      # V：语义分组的最小字符数。低于该值的碎片会并入下一组，
+      # 避免出现几十 token、无独立语义的小块（实测不设时会产生 65 token 碎片）
+      CHUNK_V_MIN_SIZE: ${CHUNK_V_MIN_SIZE:-400}
       # R：纯文本兜底
       CHUNK_R_SIZE: ${CHUNK_R_SIZE:-1200}
       # 全局默认（未单独指定策略时生效）
