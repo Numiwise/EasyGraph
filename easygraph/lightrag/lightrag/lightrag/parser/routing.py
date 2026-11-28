@@ -573,10 +573,12 @@ def default_chunker_config() -> dict[str, Any]:
             "sentence_split_regex": os.getenv(
                 "CHUNK_V_SENTENCE_SPLIT_REGEX", DEFAULT_SENTENCE_SPLIT_REGEX
             ),
-            # 语义分组的最小字符数下限。SemanticChunker 默认不设下限，
-            # 遇到"标题被切到前一块末尾"这类情况会留下几十 token 的碎片，
-            # 碎片既没有独立语义、又浪费一次抽取与向量化的成本。
-            # 低于该值的分组会并入下一组。None（未配置）= 保持上游默认行为。
+            # Minimum character size for a semantic group. SemanticChunker has
+            # no such floor by default, so a heading left at the tail of the
+            # previous group can surface as a few-dozen-token fragment that
+            # carries no standalone meaning yet costs a full extraction and
+            # embedding round. Groups below this size merge into the next one.
+            # None (unset) keeps upstream's default behavior.
             **(
                 {"min_chunk_size": _chunk_env_int("CHUNK_V_MIN_SIZE", None)}
                 if _chunk_env_int("CHUNK_V_MIN_SIZE", None) is not None

@@ -25,14 +25,28 @@ ENV UV_COMPILE_BYTECODE=1
 
 WORKDIR /app
 
-# Install system deps (Rust is required by some wheels)
+# Use a domestic Debian mirror: deb.debian.org is frequently unreachable or
+# throttled to ~1KB/s from mainland China, which stalls apt-get update for
+# minutes and aborts the build. Covers both the modern .sources format and
+# the legacy sources.list.
+RUN set -e; \
+    for f in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do \
+        if [ -f "$f" ]; then sed -i 's|deb.debian.org|mirrors.aliyun.com|g' "$f"; fi; \
+    done
+
+# Install system deps (Rust is required by some wheels).
+# rustup.rs / static.rust-lang.org are throttled or blocked from mainland
+# China (the installer download stalls indefinitely), so use the rsproxy
+# mirror, which serves the same rustup-init and toolchain distributions.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         curl \
         build-essential \
         pkg-config \
     && rm -rf /var/lib/apt/lists/* \
-    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+    && curl --proto '=https' --tlsv1.2 -sSf https://rsproxy.cn/rustup-init.sh \
+        | RUSTUP_DIST_SERVER=https://rsproxy.cn \
+          RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup sh -s -- -y
 
 ENV PATH="/root/.cargo/bin:/root/.local/bin:${PATH}"
 
@@ -121,6 +135,13 @@ ENV PROMPT_DIR=/var/lightrag/prompts
 # it but svg2png() fails with "no library called cairo-2 was found".
 # chown -R /app MUST run after every data COPY above so the venv (pipmaster
 # installs packages at runtime), data dirs, and the tiktoken cache are writable.
+# Swap in a domestic Debian mirror before installing runtime packages
+# (same rationale as the builder stage).
+RUN set -e; \
+    for f in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do \
+        if [ -f "$f" ]; then sed -i 's|deb.debian.org|mirrors.aliyun.com|g' "$f"; fi; \
+    done
+
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gosu libcairo2 \
     && rm -rf /var/lib/apt/lists/* \

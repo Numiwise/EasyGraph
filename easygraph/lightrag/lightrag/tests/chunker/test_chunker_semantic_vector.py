@@ -230,3 +230,60 @@ def test_semantic_groups_mirror_matches_upstream_split_text():
     for (grp_text, start, end), up in zip(mirror, upstream):
         assert grp_text == text[start:end]  # mirror keeps the verbatim source slice
         assert "".join(grp_text.split()) == "".join(up.split())
+
+
+class _StubSplitter:
+    """Duck-typed SemanticChunker exposing only the private surface that
+    ``_semantic_groups_with_spans`` consumes, with caller-fixed distances
+    so breakpoint placement is deterministic."""
+
+    breakpoint_threshold_type = "percentile"
+    sentence_split_regex = r"(?<=[.!?])\s+"
+    number_of_chunks = None
+    min_chunk_size = 10
+
+    def __init__(self, distances):
+        self._distances = list(distances)
+
+    def _calculate_sentence_distances(self, sentences):
+        return [{"distance_to_next": d} for d in self._distances], [
+            {"sentence": s} for s in sentences
+        ]
+
+    def _calculate_breakpoint_threshold(self, distances):
+        return 0.5, [d["distance_to_next"] for d in distances]
+
+
+@pytest.mark.offline
+def test_min_chunk_size_skips_middle_fragment():
+    """A mid-text group below ``min_chunk_size`` must fold forward into the
+    next group instead of becoming a standalone chunk (no text dropped)."""
+    from lightrag.chunker.semantic_vector import _semantic_groups_with_spans
+
+    # Breaks after sentence 1 and 2, isolating the 3-char "Hi.".
+    text = "Aaa bbb ccc ddd eee. Hi. Fff ggg hhh iii jjj. Kkk lll mmm nnn."
+    chunks = _semantic_groups_with_spans(_StubSplitter([0.9, 0.9, 0.1]), text)
+
+    assert len(chunks) == 2
+    assert "Hi." in chunks[1][0]
+    for grp_text, start, end in chunks:
+        assert grp_text == text[start:end]
+
+
+@pytest.mark.offline
+def test_min_chunk_size_merges_tiny_tail_into_previous_chunk():
+    """A trailing fragment below ``min_chunk_size`` must fold backward into
+    the previous chunk instead of being emitted on its own."""
+    from lightrag.chunker.semantic_vector import _semantic_groups_with_spans
+
+    # Breaks after sentence 1 and 3; the 4-char "Mmm." is left as the tail.
+    text = "Aaa bbb ccc ddd eee. Fff ggg hhh. Iii jjj kkk lll. Mmm."
+    chunks = _semantic_groups_with_spans(_StubSplitter([0.9, 0.1, 0.9]), text)
+
+    assert len(chunks) == 2
+    assert chunks[-1][0].endswith("Mmm.")
+    assert all(len(grp_text) >= _StubSplitter.min_chunk_size for grp_text, _, _ in chunks)
+    for grp_text, start, end in chunks:
+        assert grp_text == text[start:end]
+    # Nothing is lost: concatenating groups reproduces the input words.
+    assert "".join("".join(g.split()) for g, _, _ in chunks) == "".join(text.split())

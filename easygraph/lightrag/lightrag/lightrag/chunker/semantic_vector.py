@@ -190,7 +190,21 @@ def _semantic_groups_with_spans(
     if start_index < len(sentences):
         group = _group(start_index, len(sentences) - 1)
         if group is not None:
-            chunks.append(group)
+            tail_text, _, tail_end = group
+            if (
+                splitter.min_chunk_size is not None
+                and chunks
+                and len(tail_text) < splitter.min_chunk_size
+            ):
+                # Fold a trailing fragment into the previous chunk: sentences
+                # after the last breakpoint never go through the
+                # ``min_chunk_size`` gate, so a short remainder would still be
+                # emitted as a standalone fragment. Extending the previous
+                # chunk's end keeps the slice verbatim (no gap, no dropped text).
+                prev_start = chunks[-1][1]
+                chunks[-1] = (text[prev_start:tail_end], prev_start, tail_end)
+            else:
+                chunks.append(group)
     return chunks
 
 
