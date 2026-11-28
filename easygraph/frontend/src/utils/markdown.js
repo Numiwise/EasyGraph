@@ -559,12 +559,14 @@ export async function hydrateRichContent(root) {
 /**
  * waitingHtml(stage) —— 首字节到达前的占位动画
  *   stage='search'   检索资料（默认）
+ *   stage='thinking' 推理模型思考中（尚未产出正文）
  *   stage='generate' 正在生成回答
  *   stage='finalize' 收尾
  * 配套样式：main.css 的 .typing / .typing-dots / .caret
  */
 export function waitingHtml(stage) {
-  const txt = stage === 'generate' ? '正在生成回答'
+  const txt = stage === 'thinking' ? '模型正在深入思考（推理模型，约需 10~30 秒）…'
+    : stage === 'generate' ? '正在生成回答'
     : stage === 'finalize' ? '正在收尾'
     : '正在检索资料';
   return '<div class="typing" data-stage="' + (stage || 'search') + '">' +

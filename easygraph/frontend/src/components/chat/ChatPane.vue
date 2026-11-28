@@ -34,7 +34,7 @@
             </div>
             <!-- 还没内容：三点等待动画 -->
             <div v-else class="bubble ai"
-              v-html="waitingHtml(m.streaming ? 'generate' : 'search')"></div>
+              v-html="waitingHtml(m.thinking ? 'thinking' : (m.streaming ? 'generate' : 'search'))"></div>
             <!-- 每条回答下面：模式标签（有 mode 时）+ 看 AI 走过的图（有 qaId 时） -->
             <div v-if="m.mode || m.qaId" class="bubble-actions">
               <!-- 模式标签：让用户一眼知道这条回答是用什么检索模式问出来的 -->

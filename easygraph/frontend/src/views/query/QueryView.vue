@@ -618,9 +618,9 @@ const STAGE_STATUS_TEXT = {
   merging: '正在整理资料要点…',
   // 挑选依据
   reranking: '正在挑选重要依据…',
-  // 组织并生成回答
+  // 组织并生成回答（推理模型会先静默思考，正文随后逐字出现）
   building_prompt: '正在组织回答…',
-  generating: '正在生成回答…',
+  generating: '模型正在思考并生成回答…',
   persisting: '正在生成回答…'
 };
 // 本次问答已等待秒数：等待时每秒 +1，让用户知道系统还活着
@@ -1404,6 +1404,9 @@ async function runQuery(preset) {
                   }
                   // 状态栏只用用户语言，不显示后端 label/note 里的内部术语
                   setStatus(true, STAGE_STATUS_TEXT[f.stage] || '正在处理…');
+                  // 进入生成阶段：推理模型会先静默思考一段时间才吐正文，
+                  //   这里先打开"思考中"提示，避免看起来像卡死。
+                  if (f.stage === 'generating') aiMsg.thinking = true;
                 },
                 // 证据帧：右侧子图只画"过滤后真正进 LLM"的实体/关系
                 //   gotEvidence 标记后，稍后不再用 sync 接口的结果覆盖它
@@ -1471,6 +1474,9 @@ async function runQuery(preset) {
     role: 'ai', text: '', html: '',
     // streaming 控制"思考中/光标"动画；refs 预留给这次回答的引用列表
     streaming: true, ts: Date.now(), refs: [],
+    // thinking：已进入生成阶段但还没收到任何正文（推理模型在静默思考）。
+    //   为 true 时气泡显示"模型正在深入思考"，避免用户误以为卡死。
+    thinking: false,
     // 本轮使用的检索模式：气泡下方展示模式标签，随消息一起存档
     mode: mode.value
   });
@@ -1502,6 +1508,8 @@ async function runQuery(preset) {
     const ans = await streamRag(ws.value, q, opt, (delta, full) => {
       // 把累积全文写回响应式字段：Vue 检测到变化就重渲染这一段 markdown
       aiMsg.text = full;
+      // 已经收到正文 → 退出"思考中"提示，切回正常打字机动画
+      if (full) aiMsg.thinking = false;
       // 每来一批 token 重新渲染 markdown（含 [n] 引用角标），实现打字机效果
       aiMsg.html = mdToHtml(full);
       // html 已非空 → 模板自动从 waitingHtml 切到真实 markdown + 闪烁 caret
@@ -1511,6 +1519,16 @@ async function runQuery(preset) {
     // 流结束：去掉闪烁光标，显示最终内容
     // streaming=false 后模板撤掉光标和"思考中"动画，只留干净的 markdown
     aiMsg.streaming = false;
+    // 思考提示必须一并关掉，否则空回答会永远停在"思考中"
+    aiMsg.thinking = false;
+    // 空回答兜底：推理可能把输出预算吃光（finish_reason=length），
+    //   此时一个 delta 都没有，气泡会永远停在等待动画上看起来像卡死。
+    //   这里明确告诉用户发生了什么，并提示重试，而不是留一个无尽转圈。
+    if (!String(aiMsg.text || '').trim()) {
+      aiMsg.text = '⚠️ 模型这次没有返回任何内容：推理过程占满了输出长度上限，正文被截断了。请重试一次；若反复出现，请把「参数 → Top-K」调小或联系管理员调大输出上限。';
+      aiMsg.html = mdToHtml(aiMsg.text);
+      status.ok = false;
+    }
 
     // 这时才等实体/关系那次请求：流式回答通常更慢，等它结束 dataP 基本已经完成
     const data = await dataP;
@@ -1557,6 +1575,8 @@ async function runQuery(preset) {
     aiMsg.html = mdToHtml(aiMsg.text);
     // 关掉 streaming：否则光标会一直闪，看起来像还在生成
     aiMsg.streaming = false;
+    // 失败同样要关掉思考提示，否则气泡永远显示"模型正在深入思考"
+    aiMsg.thinking = false;
     // 顶栏转红：这次问答失败
     status.ok = false;
     // 状态栏只放一句短提示，详细信息在气泡里
