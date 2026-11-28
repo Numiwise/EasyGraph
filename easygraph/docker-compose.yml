@@ -476,7 +476,7 @@ services:
       #   md:native-teP     → Markdown 走内置解析器（标题层级/表格/公式不再被拍平）
       #   pptx:mdconv-teP   → PPT 先转 Markdown 再抽取
       #   xlsx:mdconv-teP   → Excel 先转 Markdown 再抽取
-      #   pdf:legacy-R      → PDF 走本地纯文本抽取（**默认，无需外部凭据**）
+      #   pdf:legacy-V      → PDF 走本地纯文本抽取 + 语义向量分块（**默认**）
       #   pdf:baidu-teP     → PDF 走百度 PaddleOCR-VL 在线解析（含 OCR，扫描件走这里）
       #   *:legacy-R        → 兜底（旧版纯文本抽取）
       # 这条规则是"所有文档先转结构化再抽取"的关键：不配 LIGHTRAG_PARSER
@@ -484,12 +484,27 @@ services:
       # 注意：规则之间只能用分号分隔——逗号是规则内部的分隔符，写成
       # "pptx,xlsx:mdconv" 会被拆成两条半截规则导致启动校验失败。
       #
+      # 引擎后的字母是分块策略（与引擎正交）：F 固定 / R 递归字符 /
+      # V 语义向量 / P 段落语义。docx 用 P（有真实标题层级，免费），
+      # PDF 用 V（纯文本无标题，靠 bge-m3 算句子相似度定边界）。
+      #
       # 默认 pdf 用 legacy 而非 baidu：baidu 引擎需要 BAIDU_API_KEY +
       # BAIDU_SECRET_KEY，缺任意一项 LightRAG 启动期的路由校验就失败
       # （容器起不来 = 抽取与问答全挂）。配好百度密钥后，把下面这行
-      # 的 pdf:legacy-R 换成 pdf:baidu-teP 即可切到在线解析。
+      # 的 pdf:legacy-V 换成 pdf:baidu-teP 即可切到在线解析。
       # 用 ${LIGHTRAG_PARSER:-...} 让 .env 能覆盖（配好百度密钥后只需改 .env 一行）。
-      LIGHTRAG_PARSER: "${LIGHTRAG_PARSER:-docx:native-teP;md:native-teP;textpack:native-teP;pptx:mdconv-teP;xlsx:mdconv-teP;html:mdconv-teP;htm:mdconv-teP;pdf:legacy-R;*:legacy-R}"
+      LIGHTRAG_PARSER: "${LIGHTRAG_PARSER:-docx:native-teP;md:native-teP;textpack:native-teP;pptx:mdconv-teP;xlsx:mdconv-teP;html:mdconv-teP;htm:mdconv-teP;pdf:legacy-V;*:legacy-R}"
+      # ===== 各分块策略的 chunk 大小（token）=====
+      # 全局 CHUNK_SIZE 默认 1200；下面三个按策略单独覆盖。
+      # P：标题对齐的段落合并需要余量，1200 会把同一小节提前切开
+      CHUNK_P_SIZE: ${CHUNK_P_SIZE:-2000}
+      # V：先用语义定边界，超长才按此上限硬切；太小会把语义组切碎
+      CHUNK_V_SIZE: ${CHUNK_V_SIZE:-2000}
+      # R：纯文本兜底
+      CHUNK_R_SIZE: ${CHUNK_R_SIZE:-1200}
+      # 全局默认（未单独指定策略时生效）
+      CHUNK_SIZE: ${CHUNK_SIZE:-1200}
+      CHUNK_OVERLAP_SIZE: ${CHUNK_OVERLAP_SIZE:-100}
       # ===== 百度 PaddleOCR-VL 在线解析（不跑本地模型）=====
       # 密钥在百度智能云控制台创建应用后取得；两项都填上，pdf 才路由到 baidu。
       # 文件传出去换回 Markdown + 结构化 JSON，本机与云主机都不占显存/CPU。
