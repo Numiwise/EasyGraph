@@ -1,14 +1,25 @@
 # EasyGraph - LLM Orchestration Service (Python + langgraph)
 #
 # 多阶段构建：先装依赖，再拷源码。
-# 镜像基于 python:3.11-slim —— 与 pyproject.toml 的 requires-python 一致。
+# 镜像基于 python:3.11-slim-bookworm —— 与 pyproject.toml 的 requires-python 一致。
+# 显式锁 bookworm 而不是裸 slim：裸标签已指向 Debian trixie，而
+# deb.debian.org 上 trixie 的 Packages 索引在部分 CDN 节点返回 404，
+# 会让 apt-get update 直接失败（构建中断）。bookworm 是成熟稳定版，源同步可靠。
 # 入站端口 8000（与 application.yml 的 lightrag.llm-service.base-url 对齐）。
 
 # ============== 阶段 1：builder ==============
-FROM python:3.11-slim AS builder
+FROM python:3.11-slim-bookworm AS builder
 
 # 构建阶段的工作目录：依赖安装与清单文件都放在这里，与运行阶段目录隔离
 WORKDIR /build
+
+# 换国内 Debian 镜像源：deb.debian.org 在国内网络下经常 Connection failed
+# 或只有 ~1KB/s（实测 bookworm/main Packages 拉 7 分钟仍失败）。
+# 兼容新旧两种源文件格式：bookworm+ 用 .sources，旧版用 sources.list。
+RUN set -e; \
+    for f in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do \
+        if [ -f "$f" ]; then sed -i 's|deb.debian.org|mirrors.aliyun.com|g' "$f"; fi; \
+    done
 
 # 仅装构建期需要的（libpq-dev 等）。运行期不装这些能省 200MB+。
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -23,9 +34,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY pyproject.toml ./
 
 # 用 pip 直接装（不强制 poetry/uv，依赖少）
-RUN pip install --no-cache-dir --upgrade pip \
+# -i 指定清华 PyPI 镜像：直连 pypi.org 在国内只有 ~100KB/s，
+#   装 langchain/langgraph 这批包要十几分钟且容易超时中断。
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple --upgrade pip \
     # 先升级 pip 自身再装依赖；--no-cache-dir 不保留下载缓存，镜像更小
-    && pip install --no-cache-dir \
+    && pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
         # Web 框架：对外暴露 REST 接口，供 Java 壳与 LightRAG 调用
         fastapi>=0.110.0 \
         # ASGI 服务器（standard 附带 uvloop 等性能组件），容器启动命令用它跑应用
@@ -51,10 +64,16 @@ RUN pip install --no-cache-dir --upgrade pip \
         structlog>=24.1.0
 
 # ============== 阶段 2：runtime ==============
-FROM python:3.11-slim
+FROM python:3.11-slim-bookworm
 
 # 运行阶段的工作目录 /app，源码与启动入口都相对于它
 WORKDIR /app
+
+# 换国内 Debian 镜像源（理由同 builder 阶段）
+RUN set -e; \
+    for f in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do \
+        if [ -f "$f" ]; then sed -i 's|deb.debian.org|mirrors.aliyun.com|g' "$f"; fi; \
+    done
 
 # 运行时只装 libpq5（postgres 客户端运行时依赖）
 RUN apt-get update && apt-get install -y --no-install-recommends \
