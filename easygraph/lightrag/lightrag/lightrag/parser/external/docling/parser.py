@@ -54,8 +54,86 @@ class DoclingParser(ExternalParserBase):
         )
 
     def validate_ir(self, ir: "IRDoc", *, file_path: str, raw_dir: Path) -> None:
+        """Validate the built IR before it is written as a sidecar.
+
+        Three layers:
+
+        1. **Zero blocks** — the pre-existing check.  A document that
+           produced no blocks carries no knowledge.
+
+        2. **Markdown-twin agreement** — docling-serve is asked for
+           ``to_formats=["json","md"]``, so the bundle carries a second
+           rendering of the same document.  When the two renderings
+           disagree about the document's size or its table / formula
+           counts, one of them dropped content, and the document must not
+           enter the graph on the strength of the JSON alone.
+
+        3. **VLM sampling audit** — a sampled subset of documents is
+           additionally checked against the *rendered source pages* by a
+           vision model.  This is the supplement to the deterministic
+           checks above: it catches what statistics cannot (a cell
+           attached to the wrong label, a paragraph in the wrong order).
+           It never blocks a document — an audit failure is a signal to
+           investigate the batch, not to reject one file.
+
+        The twin is a *cross-check*, not a source of truth: a bundle
+        without a twin (an older deployment, a JSON-only endpoint) is
+        neither accepted nor rejected on this ground — it simply has no
+        second opinion.
+        """
         if not ir.blocks:
             raise ValueError(
                 f"Docling IR builder produced zero blocks for {file_path} "
                 f"(raw_dir={raw_dir})"
             )
+
+        from lightrag.parser.external.docling.md_twin import compare_with_md_twin
+
+        body = self._ir_body_text(ir)
+        comparison = compare_with_md_twin(raw_dir, Path(file_path), body)
+        if comparison.available and not comparison.consistent:
+            raise ValueError(
+                f"Docling Markdown 双渲染结构不一致，拒绝入库：{file_path} "
+                f"(tables json={comparison.json_tables}/md={comparison.md_tables}, "
+                f"formulas json={comparison.json_formulas}/md={comparison.md_formulas}, "
+                f"headings json={comparison.json_headings}/md={comparison.md_headings}) "
+                f"(raw_dir={raw_dir})"
+            )
+
+    async def validate_ir_async(
+        self,
+        ir: "IRDoc",
+        *,
+        file_path: str,
+        raw_dir: Path,
+        ctx: Any,
+    ) -> None:
+        """Async validation: the sync checks plus the VLM sampling audit.
+
+        The audit needs to *call* a vision model, so it cannot live in
+        the synchronous :meth:`validate_ir`.
+        """
+        self.validate_ir(ir, file_path=file_path, raw_dir=raw_dir)
+
+        from lightrag.parser.external._audit import run_vlm_audit
+
+        await run_vlm_audit(
+            ctx,
+            file_path=file_path,
+            markdown=self._ir_body_text(ir),
+            engine_name=self.engine_name,
+        )
+
+    @staticmethod
+    def _ir_body_text(ir: "IRDoc") -> str:
+        """The IR's merged body text, for the twin comparison.
+
+        The blocks' content templates are used verbatim — the comparison
+        is about *scale* (how much content the two renderings carry), so
+        the placeholder tokens (``{{TBL:…}}``) are acceptable stand-ins
+        for the rendered tags.
+        """
+        return "\n\n".join(block.content_template for block in ir.blocks)
+
+
+__all__ = ["DoclingParser"]

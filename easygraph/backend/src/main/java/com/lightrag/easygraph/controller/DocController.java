@@ -159,6 +159,12 @@ public class DocController {
     private final com.lightrag.easygraph.search.DocIndexService docIndexService;
     // 依赖注入：主题业务层，用于上传时兜底创建系统子主题「其他」
     private final com.lightrag.easygraph.service.topic.TopicService topicService;
+    // 依赖注入：格式白名单服务，上传格式校验的唯一事实源（读自 LightRAG 的实际解析能力）
+    private final com.lightrag.easygraph.service.ingest.SupportedFormatsService supportedFormatsService;
+    // 依赖注入：上传失败诊断服务，把 LightRAG 的中文 detail 翻译成结构化诊断包（F7）
+    private final com.lightrag.easygraph.service.ingest.UploadDiagnosticService uploadDiagnosticService;
+    // 依赖注入：主题映射维护服务，改子主题时同步 topic_binding 的归属（问答过滤依据）
+    private final com.lightrag.easygraph.service.topic.TopicBindingService topicBindingService;
 
     // 构造函数，通过依赖注入初始化所有字段
     public DocController(TopicFileMapper topicFileMapper,
@@ -199,7 +205,13 @@ public class DocController {
                          // 续行参数：主题业务层，上传时兜底创建系统子主题
                          com.lightrag.easygraph.service.topic.TopicService topicService,
                          // 续行参数：llm-service 客户端，文档归类等 AI 能力走它
-                         com.lightrag.easygraph.client.LlmServiceClient llmService) {
+                         com.lightrag.easygraph.client.LlmServiceClient llmService,
+                         // 续行参数：格式白名单服务，上传格式校验的唯一事实源
+                         com.lightrag.easygraph.service.ingest.SupportedFormatsService supportedFormats,
+                         // 续行参数：上传失败诊断服务（F7：把上游中文 detail 变成结构化诊断）
+                         com.lightrag.easygraph.service.ingest.UploadDiagnosticService uploadDiagnostic,
+                         // 续行参数：主题映射维护服务（改子主题时同步 topic_binding 归属）
+                         com.lightrag.easygraph.service.topic.TopicBindingService topicBindingService) {
         // 把注入的参数保存到实例字段，供后续方法使用
         this.topicFileMapper = topicFileMapper;
         // 保存文件存储服务句柄
@@ -240,7 +252,45 @@ public class DocController {
         this.topicService = topicService;
         // 保存 llm-service 客户端句柄
         this.llmService = llmService;
+        // 保存格式白名单服务句柄
+        this.supportedFormatsService = supportedFormats;
+        // 保存上传失败诊断服务句柄
+        this.uploadDiagnosticService = uploadDiagnostic;
+        // 保存主题映射维护服务句柄
+        this.topicBindingService = topicBindingService;
     // 构造器结束：全部依赖与配置已固定，实例化后只读使用
+    }
+
+    /**
+     * GET /api/docs/supported-formats —— 当前实际支持的上传格式。
+     *
+     * <p>前端上传弹窗读它来决定"支持哪些后缀"，这样界面上显示的支持范围
+     * 与后端真正的解析能力永远一致——装了 docling 就能上传 PDF，改了路由
+     * 规则界面立刻跟着变。
+     *
+     * <p>响应：{@code {ok:true, extensions:[".docx",".pdf"], engines:{...}}}
+     */
+    // 映射 GET 请求到本方法，完整路径为 /api/docs/supported-formats
+    @org.springframework.web.bind.annotation.GetMapping("/supported-formats")
+    // 返回一个 Map，前端直接读 extensions 字段
+    public Map<String, Object> supportedFormats() {
+    // 方法体开始
+        // 响应体
+        Map<String, Object> resp = new LinkedHashMap<>();
+        // 标记成功
+        resp.put("ok", true);
+        // 取一次不可变快照：后缀与引擎矩阵必然来自同一份数据，
+        // 不会出现"extensions 是新快照、engines 是旧快照"的撕裂读
+        // （此前两次独立调用，缓存恰好在两次之间刷新时就会错位）
+        com.lightrag.easygraph.service.ingest.SupportedFormatsService.Snapshot snap =
+                supportedFormatsService.snapshot();
+        // 受支持的后缀列表（带前导点）
+        resp.put("extensions", snap.exts());
+        // 引擎能力矩阵：引擎名 → 它支持的后缀
+        resp.put("engines", snap.engines());
+        // 返回响应体
+        return resp;
+    // 方法体结束
     }
 
     /**
@@ -854,6 +904,450 @@ public class DocController {
         // catch 块结束
         }
     // download 方法结束：正常时返回 200 + 文件字节流
+    }
+
+    /**
+     * GET /api/docs/{id}/validation —— 读取这篇文档的校验报告（准入 / 保真）。
+     *
+     * <p>背景：LightRAG 侧有两道校验闸门——
+     *   - <b>准入校验（admission）</b>：文件入队前判断"允不允许进流水线"
+     *     （格式是否支持、是否为空、是否加密、是否需要 OCR 分支）；
+     *   - <b>保真校验（fidelity）</b>：转成 Markdown 之后判断"转换过程有没有丢信息"
+     *     （覆盖率、乱码比例、表格/公式/标题结构差异、缺页）。
+     *   两份报告落在 {@code doc_status.metadata["validation_reports"]} 下，
+     *   LightRAG 用 {@code GET /documents/{doc_id}/validation} 原样吐出。
+     *   报告算出来却没人看得见，等于没算——这个端点就是把它接到前端。
+     *
+     * <p>id 是 <b>EasyGraph 的 topic_file.id</b>，不是 LightRAG 的 doc_id：
+     *   前端手上只有 topic_file.id，LightRAG 的 doc_id 要靠台账里的 doc_id 列换。
+     *   台账里 doc_id 为空 = 这篇文档还没被抽取过，自然没有报告。
+     *
+     * <p>响应（camelCase，前端友好）：
+     * <pre>
+     * {
+     *   ok: true,
+     *   docId: "doc-xxx",          // 台账里记录的 LightRAG 文档 id
+     *   hasReports: true,          // 是否存在任一份报告
+     *   status: "PROCESSED",       // LightRAG 侧的文档状态
+     *   parseEngine: "native",     // 解析引擎
+     *   parseFormat: "lightrag",   // 解析格式
+     *   errorMsg: null,            // 失败原因（状态为 FAILED 时有值）
+     *   admission: {...},          // 准入报告（可为 null）
+     *   fidelity: {...},           // 保真报告（可为 null）
+     *   diagnostic: {...},         // 结构化失败诊断（可为 null）
+     *   updatedAt: "..."           // 上游最后更新时间
+     * }
+     * </pre>
+     *
+     * <p>{@code diagnostic} 是 F7 的失败诊断包（阶段 / 原因 / 说明 / 修复建议 /
+     * 证据），由 LightRAG 原样透传：上游有就带上，没有就是 null。它与两份报告
+     * 是互补的两件事——报告说"闸门发现了什么"，诊断说"这次为什么失败、该做什么"。
+     *
+     * <p>降级语义（重要）：
+     *   - LightRAG 不可达 / 超时 → 返回 {@code {ok:true, hasReports:false, degraded:true,
+     *     message:"暂无法获取校验报告，请确认 LightRAG 服务状态"}}，
+     *     <b>不抛 500</b>——前端要能展示"降级态"而不是整页报错；
+     *   - LightRAG 里没有这篇文档（404）→ 同样按"没有报告"处理。
+     */
+    // Spring MVC 注解，映射 GET 请求到本端点
+    @GetMapping("/{id}/validation")
+    // 读取校验报告；不可达时降级返回而不是 500
+    public Map<String, Object> validation(@PathVariable String id) {
+        // 响应容器（保持字段顺序，前端读起来稳定）
+        Map<String, Object> resp = new LinkedHashMap<>();
+        // ok 恒为 true：本端点不失败，只表达"有没有报告"
+        resp.put("ok", true);
+        // 按 id 查询文档台账
+        TopicFile tf = topicFileMapper.selectById(id);
+        // 台账不存在：没有这篇文档，自然也没有报告
+        if (tf == null) {
+            // 没有报告
+            resp.put("hasReports", false);
+            // 文档 id 回传（就是路径里的 id）
+            resp.put("docId", null);
+            // 说明原因
+            resp.put("message", "文档不存在或已被删除");
+            // 返回
+            return resp;
+        // if 块结束：台账存在时继续
+        }
+        // 台账里记录的 LightRAG 文档 id（抽取成功后才会有值）
+        String docId = tf.getDocId();
+        // docId 为空 = 尚未完成抽取，LightRAG 那边还没有这条记录
+        if (docId == null || docId.isBlank()) {
+            // 没有报告（不是错误，是"还没抽完"）
+            resp.put("hasReports", false);
+            // docId 为空
+            resp.put("docId", null);
+            // 台账状态回传，前端可据此显示"处理中"
+            resp.put("status", tf.getStatus());
+            // 友好提示
+            resp.put("message", "该文档尚未完成抽取，暂时没有校验报告");
+            // 返回
+            return resp;
+        // if 块结束：docId 存在时才去问 LightRAG
+        }
+        // 有 docId：回传它，前端可用于跳转/排查
+        resp.put("docId", docId);
+        // try 包住远端调用：LightRAG 挂了不能连带把详情页弄挂
+        try {
+            // 调 LightRAG 的校验报告端点（内部已有 10s 超时与错误翻译）
+            Map<String, Object> raw = lightragClient
+                    .validationReport(lightragClient.baseUrl(), docId)
+                    // 同步取回结果（控制器是同步模型）
+                    .block();
+            // 上游返回空（异常已被 onErrorMap 处理，这里是正常但无内容）
+            if (raw == null || raw.isEmpty()) {
+                // 按"没有报告"处理
+                resp.put("hasReports", false);
+                // 提示
+                resp.put("message", "校验报告暂不可用");
+                // 返回
+                return resp;
+            // if 结束
+            }
+            // 正常路径：把上游字段转成 camelCase 回传
+            // 注意：LightRAG 的 DocumentValidationResponse 没有 ok 字段，
+            // 能走到这里说明上游是 2xx，直接按业务字段取值即可。
+            resp.put("hasReports", Boolean.TRUE.equals(raw.get("has_reports")));
+            // 文档状态（PROCESSED / FAILED / PENDING …）
+            resp.put("status", raw.get("status"));
+            // 解析引擎（native / mineru / docling / legacy）
+            resp.put("parseEngine", raw.get("parse_engine"));
+            // 解析格式（lightrag / raw）
+            resp.put("parseFormat", raw.get("parse_format"));
+            // 错误信息（失败时有值）
+            resp.put("errorMsg", raw.get("error_msg"));
+            // 准入报告（可能是 null）
+            resp.put("admission", raw.get("admission"));
+            // 保真报告（可能是 null）
+            resp.put("fidelity", raw.get("fidelity"));
+            // F7：结构化失败诊断（上游给的原样透传；可能是 null）。
+            // 报告说"哪两道闸门发现了什么"，诊断说"这次为什么失败、怎么办"——
+            // 前端一个请求就能同时拿到两者，不用再调一次接口。
+            resp.put("diagnostic", raw.get("diagnostic"));
+            // F9：解析引擎降级记录（"百度解析失败，已自动改用本地 docling 引擎"）。
+            // 非空说明这篇文档是**降级路径**跑出来的 —— 版面质量与在线解析不同，
+            // 用户需要知道这件事（可能是 null = 一次就成功）。
+            resp.put("fallback", raw.get("fallback"));
+            // 上游最后更新时间
+            resp.put("updatedAt", raw.get("updated_at"));
+            // 没有报告时给一句提示，前端据此展示空态文案
+            if (!Boolean.TRUE.equals(raw.get("has_reports"))) {
+                // 提示语
+                resp.put("message", "该文档没有校验报告，可能尚未完成抽取");
+            // if 结束
+            }
+        // catch 分支：网络不可达 / 超时 / 上游 404 —— 一律不 500
+        } catch (Exception e) {
+            // 上游 404 = LightRAG 里没有这篇文档（还没入库或已被删）：
+            //   这不是"服务不可用"，而是"没有报告"，不该显示成降级态。
+            //   从异常链里找 LightRagUpstreamException 判断状态码。
+            Integer upstreamStatus = upstreamStatusOf(e);
+            // 是 404 且确实拿到了状态码
+            if (upstreamStatus != null && upstreamStatus == 404) {
+                // 没有报告
+                resp.put("hasReports", false);
+                // 不是降级（上游活着，只是没这篇文档）
+                resp.put("degraded", false);
+                // 提示
+                resp.put("message", "该文档没有校验报告，可能尚未完成抽取");
+                // 返回
+                return resp;
+            // if 结束
+            }
+            // 打 warn 便于排查（带 docId 与原因）
+            log.warn("[DocController] validation 降级 docId={}：{}", docId, e.getMessage());
+            // 没有报告
+            resp.put("hasReports", false);
+            // 降级标记：前端据此展示"暂不可用"而不是"没有报告"
+            resp.put("degraded", true);
+            // 友好提示（前端直接展示这句）
+            resp.put("message", "暂无法获取校验报告，请确认 LightRAG 服务状态");
+        // catch 结束
+        }
+        // 返回响应体
+        return resp;
+    // validation 方法结束
+    }
+
+    /**
+     * GET /api/docs/{id}/diagnosis —— 读取这篇文档的**失败诊断包**。
+     *
+     * <p>与 {@code GET /api/docs/{id}/validation} 的分工：
+     *   - validation 端点回答"两道闸门**发现了什么**"（准入 / 保真报告）；
+     *   - 本端点回答"这次**为什么失败、该怎么做**"——失败在哪一层、原因是什么、
+     *     以及**可执行的修复建议**（换文件 / 换引擎 / 改配置）。
+     *
+     * <p>诊断包由 LightRAG 在 FAILED 跃迁时写进
+     * {@code doc_status.metadata["failure_diagnostic"]}，本端点原样透出，
+     * 并把字段名转成 camelCase 供前端直接用。
+     *
+     * <p>响应（camelCase，前端友好）：
+     * <pre>
+     * {
+     *   ok: true,
+     *   available: true,          // 有没有诊断信息（没有则前端展示空态）
+     *   docId: "doc-xxx",
+     *   status: "failed",
+     *   stage: "fidelity",        // 失败层：admission/conversion/fidelity/
+     *   stageLabel: "保真校验",    //            parse/analyze/extract/merge
+     *   reason: "ZERO_OUTPUT",    // 主原因码
+     *   diagnosisMessage: "转换后仅剩原文 21% 的字符量……",
+     *   codes: ["ZERO_OUTPUT"],
+     *   suggestions: ["转换后仅剩原文 21% 的字符量，建议更换文件版本或改用其它解析引擎。"],
+     *   admission: {...},
+     *   fidelity: {...},
+     *   errorMsg: "…",
+     *   createdAt: "…",
+     *   updatedAt: "…"
+     * }
+     * </pre>
+     *
+     * <p>降级语义（与 validation 端点一致）：
+     *   - LightRAG 不可达 / 超时 → 返回 {@code {ok:true, available:false,
+     *     degraded:true, message:"暂无法获取失败诊断，请确认 LightRAG 服务状态"}}，
+     *     <b>不抛 500</b>；
+     *   - LightRAG 里没有这篇文档（404）→ 同样按"没有诊断"处理。
+     */
+    // Spring MVC 注解，映射 GET 请求到本端点
+    @GetMapping("/{id}/diagnosis")
+    // 读取失败诊断；上游不可达时降级返回而不是 500
+    public Map<String, Object> diagnosis(@PathVariable String id) {
+        // 响应容器（保持字段顺序，前端读起来稳定）
+        Map<String, Object> resp = new LinkedHashMap<>();
+        // ok 恒为 true：本端点不失败，只表达"有没有诊断"
+        resp.put("ok", true);
+        // 按 id 查询文档台账
+        TopicFile tf = topicFileMapper.selectById(id);
+        // 台账不存在：没有这篇文档，自然也没有诊断
+        if (tf == null) {
+            // 没有诊断
+            resp.put("available", false);
+            // 文档 id 回传（就是路径里的 id）
+            resp.put("docId", null);
+            // 说明原因
+            resp.put("message", "文档不存在或已被删除");
+            // 返回
+            return resp;
+        // if 块结束：台账存在时继续
+        }
+        // 台账里记录的 LightRAG 文档 id（抽取成功后才会有值）
+        String docId = tf.getDocId();
+        // docId 为空 = 尚未完成抽取，LightRAG 那边还没有这条记录
+        if (docId == null || docId.isBlank()) {
+            // 没有诊断（不是错误，是"还没抽完"）
+            resp.put("available", false);
+            // docId 为空
+            resp.put("docId", null);
+            // 台账状态回传，前端可据此显示"处理中"
+            resp.put("status", tf.getStatus());
+            // 友好提示
+            resp.put("message", "该文档尚未完成抽取，暂时没有失败诊断");
+            // 返回
+            return resp;
+        // if 块结束：docId 存在时才去问 LightRAG
+        }
+        // 有 docId：回传它，前端可用于跳转/排查
+        resp.put("docId", docId);
+        // try 包住远端调用：LightRAG 挂了不能连带把详情页弄挂
+        try {
+            // 调 LightRAG 的诊断端点（内部已有 10s 超时与错误翻译）
+            Map<String, Object> raw = lightragClient
+                    .diagnosisReport(lightragClient.baseUrl(), docId)
+                    // 同步取回结果（控制器是同步模型）
+                    .block();
+            // 上游返回空（异常已被 onErrorMap 处理，这里是正常但无内容）
+            if (raw == null || raw.isEmpty()) {
+                // 按"没有诊断"处理
+                resp.put("available", false);
+                // 提示
+                resp.put("message", "失败诊断暂不可用");
+                // 返回
+                return resp;
+            // if 结束
+            }
+            // 正常路径：把上游字段转成 camelCase 回传
+            // 注意：LightRAG 的 DocumentDiagnosisResponse 没有 ok 字段，
+            // 能走到这里说明上游是 2xx，直接按业务字段取值即可。
+            // 有没有诊断信息（上游用 available 表达）
+            resp.put("available", Boolean.TRUE.equals(raw.get("available")));
+            // 文档状态（PROCESSED / FAILED / PENDING …）
+            resp.put("status", raw.get("status"));
+            // 失败层：机器读 + 中文名
+            resp.put("stage", raw.get("stage"));
+            resp.put("stageLabel", raw.get("stage_label"));
+            // 主原因码 + 全部原因码
+            resp.put("reason", raw.get("reason"));
+            resp.put("codes", raw.get("codes"));
+            // 一句可读的中文说明。
+            // 注意：诊断的说明叫 diagnosisMessage，不占用 message —— message
+            // 是给前端的"整体状态提示"，两者的语义不同，混用会互相覆盖。
+            resp.put("diagnosisMessage", raw.get("message"));
+            // 修复建议列表（可执行的中文行动指引）
+            resp.put("suggestions", raw.get("suggestions"));
+            // 两份校验报告（诊断与报告互补，一起给前端）
+            resp.put("admission", raw.get("admission"));
+            resp.put("fidelity", raw.get("fidelity"));
+            // 错误信息与时间戳
+            resp.put("errorMsg", raw.get("error_msg"));
+            resp.put("filePath", raw.get("file_path"));
+            resp.put("parseEngine", raw.get("parse_engine"));
+            resp.put("parseFormat", raw.get("parse_format"));
+            resp.put("createdAt", raw.get("created_at"));
+            resp.put("updatedAt", raw.get("updated_at"));
+            // 没有诊断时给一句提示，前端据此展示空态文案
+            if (!Boolean.TRUE.equals(raw.get("available"))) {
+                // 提示语
+                resp.put("message", "该文档没有失败诊断，可能尚未完成抽取");
+            // if 结束
+            }
+        // catch 分支：网络不可达 / 超时 / 上游 404 —— 一律不 500
+        } catch (Exception e) {
+            // 上游 404 = LightRAG 里没有这篇文档（还没入库或已被删）：
+            //   这不是"服务不可用"，而是"没有诊断"，不该显示成降级态。
+            //   从异常链里找 LightRagUpstreamException 判断状态码。
+            Integer upstreamStatus = upstreamStatusOf(e);
+            // 是 404 且确实拿到了状态码
+            if (upstreamStatus != null && upstreamStatus == 404) {
+                // 没有诊断
+                resp.put("available", false);
+                // 不是降级（上游活着，只是没这篇文档）
+                resp.put("degraded", false);
+                // 提示
+                resp.put("message", "该文档没有失败诊断，可能尚未完成抽取");
+                // 返回
+                return resp;
+            // if 结束
+            }
+            // 打 warn 便于排查（带 docId 与原因）
+            log.warn("[DocController] diagnosis 降级 docId={}：{}", docId, e.getMessage());
+            // 没有诊断
+            resp.put("available", false);
+            // 降级标记：前端据此展示"暂不可用"而不是"没有诊断"
+            resp.put("degraded", true);
+            // 友好提示（前端直接展示这句）
+            resp.put("message", "暂无法获取失败诊断，请确认 LightRAG 服务状态");
+        // catch 结束
+        }
+        // 返回响应体
+        return resp;
+    // diagnosis 方法结束
+    }
+
+    /**
+     * upstreamStatusOf —— 从异常链里找 LightRAG 上游异常的状态码。
+     *
+     * <p>找不到就返回 null（调用方按"不是上游 404"处理）。
+     * 为什么要沿 cause 链找：Reactor 的 block() 会把异常包一层
+     * （ReactiveException / CompletionException），直接 instanceof 常常判不到。
+     *
+     * @param e 异常
+     * @return 上游 HTTP 状态码；找不到返回 null
+     */
+    // 私有静态方法：从异常链里取上游状态码
+    private static Integer upstreamStatusOf(Throwable e) {
+        // 沿 cause 链逐层解包
+        Throwable t = e;
+        // 层数上限，防止异常链成环导致死循环
+        int guard = 0;
+        // 逐层找
+        while (t != null && guard++ < 6) {
+            // 找到上游拒绝异常就返回它的状态码
+            if (t instanceof com.lightrag.easygraph.client.LightRagUpstreamException) {
+                // 返回状态码
+                return ((com.lightrag.easygraph.client.LightRagUpstreamException) t).getStatusCode();
+            // if 结束
+            }
+            // 继续往下一层
+            t = t.getCause();
+        // while 结束
+        }
+        // 没找到上游异常
+        return null;
+    // upstreamStatusOf 方法结束
+    }
+
+    /**
+     * GET /api/docs/{id}/markdown —— 取这篇文档"转换后的 Markdown 正文"。
+     *
+     * <p>和"原文"页签的区别很重要：
+     *   - 原文页签读的是 <b>用户上传的那个文件</b>（MinIO 里的原件）；
+     *   - 本端点读的是 <b>LightRAG 解析引擎转换后的产物</b>——
+     *     也就是准入/保真校验实际检查的那份正文（full_docs.content）。
+     *   保真校验报告说"表格丢了 30%"，指的就是这份正文；只看原件看不出问题。
+     *
+     * <p>数据来源：LightRAG 的 PG 表 lightrag_doc_full（full_docs）。
+     *   为什么不是 sidecar 目录？sidecar 在 LightRAG 容器自己的文件系统里，
+     *   backend 容器没有挂载它，读不到；而 full_docs 存的就是 sidecar writer
+     *   合并出来的同一份正文，是块切分的实际来源，读它才是"用户真正被抽进去的东西"。
+     *
+     * <p>响应：{ok, docId, available, content, parseFormat, sidecarLocation, message}
+     *   - available=false 表示拿不到（没抽取过 / PG 不可达），message 说明原因。
+     */
+    // Spring MVC 注解，映射 GET 请求到本端点
+    @GetMapping("/{id}/markdown")
+    // 取转换后的 Markdown 正文；取不到时返回 available=false 而不是 500
+    public Map<String, Object> markdown(@PathVariable String id) {
+        // 响应容器
+        Map<String, Object> resp = new LinkedHashMap<>();
+        // 按 id 查询文档台账
+        TopicFile tf = topicFileMapper.selectById(id);
+        // 台账不存在
+        if (tf == null) {
+            // 标记不可用
+            resp.put("ok", false);
+            // 没有内容
+            resp.put("available", false);
+            // 原因说明
+            resp.put("message", "文档不存在或已被删除");
+            // 返回
+            return resp;
+        // if 块结束：台账存在时继续
+        }
+        // LightRAG 文档 id
+        String docId = tf.getDocId();
+        // 还没有 docId = 尚未抽取完成，没有转换产物
+        if (docId == null || docId.isBlank()) {
+            // 标记成功但内容不可用（这是正常状态，不是错误）
+            resp.put("ok", true);
+            // 明确告诉前端没有内容
+            resp.put("available", false);
+            // docId 为空
+            resp.put("docId", null);
+            // 原因说明
+            resp.put("message", "该文档尚未完成抽取，暂无转换后的 Markdown");
+            // 返回
+            return resp;
+        // if 结束：docId 存在时才去读
+        }
+        // 回传 docId
+        resp.put("docId", docId);
+        // 读 LightRAG 的 full_docs（内部已 try 住异常，查不到就返回空 map）
+        Map<String, String> full = lightragPg.getFullDocMarkdown(docId);
+        // 正文（可能为 null —— 表里没有这行，或内容为空）
+        String content = full.get("content");
+        // 正文有内容才算可用
+        boolean available = content != null && !content.isBlank();
+        // 标记成功
+        resp.put("ok", true);
+        // 是否可用
+        resp.put("available", available);
+        // 正文（不可用时给空串，前端不用判 null）
+        resp.put("content", available ? content : "");
+        // 解析格式（lightrag / raw）
+        resp.put("parseFormat", full.getOrDefault("parseFormat", ""));
+        // sidecar 位置（供溯源展示）
+        resp.put("sidecarLocation", full.getOrDefault("sidecarLocation", ""));
+        // 不可用时说明原因
+        if (!available) {
+            // 提示语
+            resp.put("message", "暂未找到该文档转换后的 Markdown（可能尚未完成抽取）");
+        // if 结束
+        }
+        // 返回响应体
+        return resp;
+    // markdown 方法结束
     }
 
     /**
@@ -1551,6 +2045,17 @@ public class DocController {
                 // 记录警告日志
                 log.warn("[DocController] retagDocument 失败 docId={}: {}", docId, e.getMessage());
             // catch 块结束：图打标失败但台账已更新
+            }
+            // 3.1) 同步 topic_binding 的 sub_topic_id：问答按子主题过滤靠这张表，
+            //      不同步的话会读到旧归属（内容留在老子主题、新子主题里又没有）。
+            try {
+                // 调用映射服务改归属（只改表，不动图）
+                topicBindingService.retagDocSubTopic(tf.getTopicId(), docId, newSub);
+            // catch 分支：映射同步失败只告警，不影响本次改归属的成功返回
+            } catch (Exception e) {
+                // 记录警告日志：排查"子主题过滤不准"时先看这里
+                log.warn("[DocController] 同步 topic_binding 归属失败 docId={}: {}", docId, e.getMessage());
+            // catch 块结束
             }
         // else 分支：没有 docId，说明这篇文档还没被 LightRAG 抽取过
         } else {
@@ -2526,18 +3031,175 @@ public class DocController {
     }
 
     /**
+     * POST /api/docs/preview —— 解析结果在线预览（F4，只转换不抽取）。
+     *
+     * <p>教师上传 PDF/PPTX 之后，正式入库（跑 LLM 抽取、消耗额度）之前，
+     * 可以先看看"解析出来的 Markdown 长什么样"，并把明显的 OCR 错字改掉。
+     *
+     * <p>这个端点**只调 LightRAG 的预览端点**（{@code POST /documents/preview}），
+     * 它跑的是与抽取链路同一套转换器与两道闸门，但停在转换结束的位置：
+     * 不跑 LLM、不写图谱、不写 doc_status、不落 sidecar。
+     *
+     * <p>入参（multipart/form-data）：
+     *   file    文件本体（不落对象存储，不进台账）
+     *
+     * <p>响应：{ok, filename, markdown, engine, admission, fidelity, metrics}
+     *   - markdown：转换后的 Markdown，前端在弹窗里渲染 + 可编辑
+     *   - admission / fidelity：两道闸门的报告（准入 / 保真）
+     *   - metrics：转换指标（字符量、表格数、公式数、覆盖率…）
+     *
+     * <p>失败语义：
+     *   - 上游 400：文件本身不合格 / 转换失败 → ok=false + error（含原因码）
+     *   - 上游 503：本部署缺百度密钥等能力 → ok=false + error + skipAllowed=true
+     *     （前端据此让用户"跳过预览直接上传"）
+     */
+    // 映射 POST 请求到本方法，完整路径为 /api/docs/preview
+    @org.springframework.web.bind.annotation.PostMapping("/preview")
+    // 返回一个 Map，前端直接读 markdown / admission / fidelity / metrics
+    public Map<String, Object> preview(
+            // 注解，标记这个参数从请求的 multipart/form-data 中获取
+            @org.springframework.web.bind.annotation.RequestParam("file") org.springframework.web.multipart.MultipartFile file) {
+    // 方法体开始
+        // 响应体
+        Map<String, Object> resp = new LinkedHashMap<>();
+        // 原始文件名：出错的提示里要用它定位是哪份文件
+        String origName = file.getOriginalFilename() == null ? "" : file.getOriginalFilename();
+        // try 包住整条链路：任何异常都转成 ok=false 的 JSON，前端不会白屏
+        try {
+            // 调 LightRAG 的预览端点：只转换不抽取
+            Map<String, Object> r = lightragClient.previewFile(
+                            // LightRAG 根地址
+                            lightragClient.baseUrl(),
+                            // 原始文件名（后缀与 hint 决定用哪个转换器）
+                            origName,
+                            // 文件字节
+                            file.getBytes())
+                    // 预览可能触发百度在线解析，放宽超时（与客户端一致：30s）
+                    .timeout(java.time.Duration.ofSeconds(30))
+                    // 阻塞拿结果（控制器是同步模型）
+                    .block();
+            // 上游没给结果：判失败，不让前端拿空 Markdown 往下走
+            if (r == null || r.isEmpty()) {
+                // 标记失败
+                resp.put("ok", false);
+                // 给出可读原因
+                resp.put("error", "解析预览未返回结果，请稍后重试");
+                // 返回
+                return resp;
+            // if 块结束
+            }
+            // 标记成功
+            resp.put("ok", true);
+            // 回显文件名
+            resp.put("filename", r.get("filename") == null ? origName : r.get("filename"));
+            // 转换后的 Markdown（前端渲染 + 可编辑）
+            resp.put("markdown", r.get("markdown") == null ? "" : r.get("markdown"));
+            // 实际使用的转换器（native / mdconv / baidu / legacy…）
+            resp.put("engine", r.get("engine") == null ? "" : r.get("engine"));
+            // 准入校验报告
+            resp.put("admission", r.get("admission"));
+            // 保真校验报告
+            resp.put("fidelity", r.get("fidelity"));
+            // 转换指标
+            resp.put("metrics", r.get("metrics"));
+        // catch 分支：上游拒绝 / 网络异常统一转结构化错误
+        } catch (Exception e) {
+            // 提取上游的中文 detail（LightRagUpstreamException 里有）
+            String detail = upstreamDetail(e);
+            // 上游是 503：能力缺失（缺百度密钥等），允许用户跳过预览直接上传
+            boolean skipAllowed = upstreamStatus(e) == 503;
+            // 标记失败
+            resp.put("ok", false);
+            // 返回可读原因
+            resp.put("error", detail == null || detail.isBlank() ? ("预览失败：" + e.getMessage()) : detail);
+            // 是否允许跳过预览（前端据此显示"直接上传"按钮）
+            resp.put("skipAllowed", skipAllowed);
+        // catch 块结束
+        }
+        // 返回预览结果
+        return resp;
+    // preview 方法结束
+    }
+
+    /**
+     * upstreamStatus —— 从异常链里取 LightRAG 的 HTTP 状态码。
+     *
+     * <p>找不到时返回 0（表示"不是上游拒绝"，而是网络异常之类）。
+     */
+    // 私有静态方法：取上游状态码
+    private static int upstreamStatus(Exception e) {
+    // 方法体开始
+        // 沿 cause 链找上游异常（包装层可能把它埋了一层）
+        Throwable t = e;
+        // 层数上限，防止异常链成环
+        int guard = 0;
+        // 逐层解包
+        while (t != null && guard++ < 6) {
+            // 找到上游拒绝异常就返回它的状态码
+            if (t instanceof com.lightrag.easygraph.client.LightRagUpstreamException) {
+                // 直接返回状态码
+                return ((com.lightrag.easygraph.client.LightRagUpstreamException) t).getStatusCode();
+            // if 结束
+            }
+            // 继续往下一层找
+            t = t.getCause();
+        // while 结束
+        }
+        // 没找到上游异常：0 表示"不是上游拒绝"
+        return 0;
+    // upstreamStatus 方法结束
+    }
+
+    /**
+     * upstreamDetail —— 从异常链里取 LightRAG 的中文 detail。
+     *
+     * <p>LightRAG 的错误约定是 {@code {"detail": "中文说明"}}，这比
+     * "400 Bad Request" 有用得多（用户能知道到底该换文件还是该换引擎）。
+     */
+    // 私有静态方法：取上游中文 detail
+    private static String upstreamDetail(Exception e) {
+    // 方法体开始
+        // 沿 cause 链找上游异常
+        Throwable t = e;
+        // 层数上限，防止异常链成环
+        int guard = 0;
+        // 逐层解包
+        while (t != null && guard++ < 6) {
+            // 找到上游拒绝异常就取它的 detail
+            if (t instanceof com.lightrag.easygraph.client.LightRagUpstreamException) {
+                // detail 可能为 null：上游有时只给状态码
+                return ((com.lightrag.easygraph.client.LightRagUpstreamException) t).getDetail();
+            // if 结束
+            }
+            // 继续往下一层找
+            t = t.getCause();
+        // while 结束
+        }
+        // 没找到上游异常：返回 null（调用方退回原始异常消息）
+        return null;
+    // upstreamDetail 方法结束
+    }
+
+    /**
      * POST /api/docs/upload —— 新增文档（前端文档管理页的"＋新增文档"用这个端点）。
      *
      * 入参（multipart/form-data）：
      *   file         文件本体（支持 .docx/.pdf/.md/.txt）
      *   topicId      必填：所属主题
      *   subTopicId   可选：所属子主题；**不传 / 传空则自动归到该主题的「其他」子主题**
+     *   markdownOverride 可选：人工订正后的 Markdown（F4）
      *
      * 业务流：
      *   1) 校验主题存在 + 文件后缀在白名单内
      *   2) 存到对象存储并写 topic_file（status=pending）
      *   3) 入队到抽取管线（与 /api/upload 走同一条链路）
      *   4) 抽取完成后由管线统一打 topic_/sub_ 标签、写 ES 索引、回填实体/关系数
+     *
+     * markdownOverride 怎么用（F4）：
+     *   用户在预览弹窗里订正了 Markdown → 把订正后的全文带上 → 后端把它
+     *   单独存成一个 .md 对象，写进 topic_file.markdown_path → 抽取链路
+     *   **改读这一份**（.md 走 LightRAG 的 native 引擎，是最保真的入队路径）。
+     *   原始文件仍然完整保留在 storage_path（下载原文、文档详情都指它）。
      *
      * 为什么不再直接调 LightRAG？
      *   直调 LightRAG 会绕过三件事，导致"文档进去了但图里看不到"：
@@ -2560,9 +3222,13 @@ public class DocController {
             // 注解，标记这个参数从请求参数中获取，可选
             @org.springframework.web.bind.annotation.RequestParam(required = false) String subTopicId,
             // 注解，标记这个参数从请求参数中获取，默认值为 false
-            @org.springframework.web.bind.annotation.RequestParam(defaultValue = "false") boolean autoSubTopic) {
+            @org.springframework.web.bind.annotation.RequestParam(defaultValue = "false") boolean autoSubTopic,
+            // 注解，标记这个参数从请求参数中获取，可选：人工订正后的 Markdown（F4）
+            @org.springframework.web.bind.annotation.RequestParam(required = false) String markdownOverride) {
         // 创建响应对象
         Map<String, Object> resp = new LinkedHashMap<>();
+        // 原始文件名：提到 try 外面，catch 里写诊断日志时还要用它（定位是哪次上传）
+        String origName = file.getOriginalFilename() == null ? "" : file.getOriginalFilename();
         // try 包住整个新增流程：任何异常都转成 ok=false 的 JSON
         try {
             // 1) 校验主题
@@ -2578,17 +3244,15 @@ public class DocController {
             // if 块结束：主题不存在时已提前返回
             }
             // 2) 校验文件后缀
-            String origName = file.getOriginalFilename() == null ? "" : file.getOriginalFilename();
-            // 统一小写做后缀判断
-            String lower = origName.toLowerCase();
-            // 白名单：Word / PDF / Markdown / 纯文本
-            boolean ok = lower.endsWith(".docx") || lower.endsWith(".pdf") || lower.endsWith(".md") || lower.endsWith(".txt");
-            // 不在白名单就拒绝，避免后端解析器抛奇怪的异常
-            if (!ok) {
+            //    白名单来自 LightRAG 的 supported_file_types（服务端实际能力），
+            //    不再在这里硬编码一份——硬编码的清单必然会与解析路由漂移。
+            // 用白名单服务判定后缀是否受支持
+            if (!supportedFormatsService.isSupported(origName)) {
+            // if 体开始
                 // 文件格式不支持
                 resp.put("ok", false);
-                // 列出支持的后缀
-                resp.put("error", "暂不支持的文件格式，仅支持 .docx/.pdf/.md/.txt");
+                // 列出当前实际支持的后缀（读自 LightRAG，附带兜底清单）
+                resp.put("error", "暂不支持的文件格式，当前支持：" + supportedFormatsService.describeSupported());
                 // 结束方法
                 return resp;
             // if 块结束：后缀不在白名单时已提前返回
@@ -2621,6 +3285,22 @@ public class DocController {
             }
             // 存储文件并创建 topic_file 记录
             TopicFile tf = fileStorageService.store(topicId, subId, origName, file.getBytes());
+            // F4：人工订正后的 Markdown 单独存一份 .md 对象，指针写进 topic_file.markdown_path。
+            // 抽取链路（IngestService）在 markdown_path 非空时改读这一份 —— .md 走 LightRAG 的
+            // native 引擎，是最保真的入队路径（标题层级 / 表格 / 公式都还在）。
+            // 原件仍然完整保留在 storage_path（下载原文、文档详情都指它），不覆盖。
+            if (markdownOverride != null && !markdownOverride.isBlank()) {
+                // 存订正稿（只放字节、不插行），返回 object key
+                String mdKey = fileStorageService.storeCorrectedMarkdown(topicId, origName, markdownOverride);
+                // 指针回写台账：只更新 markdown_path 一列
+                TopicFile upd = new TopicFile();
+                upd.setId(tf.getId());
+                upd.setMarkdownPath(mdKey);
+                upd.setUpdatedAt(java.time.Instant.now());
+                topicFileMapper.updateById(upd);
+                // 内存对象也补上：后面的响应与入队都用同一份记录
+                tf.setMarkdownPath(mdKey);
+            }
             // 落盘 + 台账成功
             resp.put("ok", true);
             // 回显最终文件名
@@ -2676,6 +3356,20 @@ public class DocController {
             resp.put("ok", false);
             // 返回异常消息
             resp.put("error", e.getMessage());
+            // F7：如果异常里带得出结构化诊断（原因码 + 中文说明 + 修复建议），
+            //    一并返回给前端直接展示，并落一份进 service_log 供事后复盘。
+            //    拿不到诊断时（磁盘满、DB 断等非上游问题）就跳过，不编造原因。
+            Map<String, Object> diag = uploadDiagnosticService.build(e);
+            // 有诊断才加字段（新增字段是加法，不破坏既有契约）
+            if (diag != null) {
+                // diagnostic 字段：结构化诊断包
+                resp.put("diagnostic", diag);
+                // 把中文说明 + 修复建议拼进 error，前端不改也能直接显示
+                resp.put("error", com.lightrag.easygraph.service.ingest.UploadDiagnosticService.friendly(diag));
+                // 落库：写入 service_log（运维日志中心可见）
+                uploadDiagnosticService.record(diag, topicId, null, origName);
+            // if 结束
+            }
         // catch 块结束
         }
         // 返回受理结果

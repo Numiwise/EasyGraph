@@ -26,6 +26,18 @@
         DELETE FROM topic_binding WHERE topic_id = #{topicId}
     </delete>
 
+    <!--
+      改子主题归属：把这篇文档的映射行同步到新的 sub_topic_id。
+      文档改子主题时图侧的 sub_ label 会重打，这里保证映射表与之一致，
+      否则问答按子主题过滤时会读到过期归属。
+    -->
+    <update id="updateSubTopicByTopicAndDoc">
+        UPDATE topic_binding
+        SET sub_topic_id = #{subTopicId,jdbcType=VARCHAR}
+        WHERE topic_id = #{topicId}
+          AND doc_md5 = #{docMd5}
+    </update>
+
     <!-- 问答过滤：一次取回所选主题下某类型的所有 key -->
     <select id="selectKeysByTopics" resultType="java.lang.String">
         SELECT DISTINCT obj_key
@@ -42,6 +54,33 @@
         SELECT DISTINCT doc_md5
         FROM topic_binding
         WHERE doc_md5 IS NOT NULL
+          AND topic_id IN
+        <foreach collection="topicIds" item="tid" open="(" separator="," close=")">
+            #{tid}
+        </foreach>
+    </select>
+
+    <!--
+      子主题维度过滤：在主题条件之上再叠一层 sub_topic_id。
+      返回的 key 天然是「主题 ∩ 子主题」，可以直接当作主题白名单的收窄子集。
+    -->
+    <select id="selectKeysByTopicsAndSubTopic" resultType="java.lang.String">
+        SELECT DISTINCT obj_key
+        FROM topic_binding
+        WHERE obj_type = #{objType}
+          AND sub_topic_id = #{subTopicId}
+          AND topic_id IN
+        <foreach collection="topicIds" item="tid" open="(" separator="," close=")">
+            #{tid}
+        </foreach>
+    </select>
+
+    <!-- 子主题维度 chunk 过滤：取该子主题涉及的文档 md5 -->
+    <select id="selectDocMd5ByTopicsAndSubTopic" resultType="java.lang.String">
+        SELECT DISTINCT doc_md5
+        FROM topic_binding
+        WHERE doc_md5 IS NOT NULL
+          AND sub_topic_id = #{subTopicId}
           AND topic_id IN
         <foreach collection="topicIds" item="tid" open="(" separator="," close=")">
             #{tid}

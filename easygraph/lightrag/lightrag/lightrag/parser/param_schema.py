@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lightrag.constants import (
+    PARSER_ENGINE_BAIDU,
     PARSER_ENGINE_DOCLING,
     PARSER_ENGINE_MINERU,
     PARSER_ENGINE_NATIVE,
@@ -375,6 +376,27 @@ _ENGINE_PARAM_SPECS: dict[str, tuple[EngineParamSpec, ...]] = {
     ),
     PARSER_ENGINE_DOCLING: (
         EngineParamSpec(canonical="force_ocr", aliases=frozenset({"ocr"}), kind="bool"),
+    ),
+    PARSER_ENGINE_BAIDU: (
+        # Cross-page table merging: a table split across two pages is
+        # emitted as one table with a merge marker.
+        EngineParamSpec(
+            canonical="merge_tables", aliases=frozenset({"mt"}), kind="bool"
+        ),
+        # Title-level re-grading: the service then reports each paragraph
+        # title's level, which the IR builder turns into a heading depth.
+        EngineParamSpec(
+            canonical="relevel_titles", aliases=frozenset({"rt"}), kind="bool"
+        ),
+        EngineParamSpec(
+            canonical="recognize_seal", aliases=frozenset({"seal"}), kind="bool"
+        ),
+        EngineParamSpec(
+            canonical="analysis_chart", aliases=frozenset({"chart"}), kind="bool"
+        ),
+        EngineParamSpec(
+            canonical="return_span_boxes", aliases=frozenset({"span"}), kind="bool"
+        ),
     ),
     PARSER_ENGINE_NATIVE: (
         # Opt-in smart heading discovery for docx (LLM-assisted; the markdown

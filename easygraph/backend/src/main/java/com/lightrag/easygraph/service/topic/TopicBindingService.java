@@ -263,6 +263,45 @@ public class TopicBindingService {
     }
 
     /**
+     * 改一篇文档的子主题归属（只改映射表，不动图）。
+     *
+     * 为什么需要：文档改子主题时（DocController 的 PATCH /api/docs/{id}/subtopic）
+     * 图侧的 sub_ label 会被重打（Neo4jClient.retagDocument），但 topic_binding 里的
+     * sub_topic_id 还是旧值 —— 问答按子主题过滤时读到过期归属，
+     * 会把内容放错子主题（老子主题里还留着，新子主题里又没有）。
+     *
+     * @param topicId    主题 id
+     * @param docId      LightRAG 文档 id（doc-<md5> 或裸 md5）
+     * @param subTopicId 新的子主题 id（空 = 主题级）
+     * @return 受影响行数；失败返回 -1
+     */
+    // 单文档改归属入口：与图侧 retagDocument 配对调用
+    public int retagDocSubTopic(String topicId, String docId, String subTopicId) {
+        // 参数缺失：主题与文档 id 必须有
+        if (topicId == null || topicId.isBlank() || docId == null || docId.isBlank()) return -1;
+        // 统一取裸 md5（映射表里存的是裸 md5）
+        String md5 = md5Of(docId);
+        try {
+            // 子主题为空时写成 NULL（= 主题级），与写入侧保持同一语义
+            int n = bindingMapper.updateSubTopicByTopicAndDoc(topicId, md5,
+                    (subTopicId == null || subTopicId.isBlank()) ? null : subTopicId);
+            // 记录一行：改了多少行，便于核对
+            log.info("[TopicBinding] 改子主题归属 topic={} doc={} sub={} 影响 {} 行",
+                    // 日志参数：主题、md5、新子主题、受影响行数
+                    topicId, md5, subTopicId, n);
+            // 返回受影响行数
+            return n;
+        // 写库失败不能拖垮"改子主题"这个主流程，只告警
+        } catch (Exception ex) {
+            log.warn("[TopicBinding] 改子主题归属失败 topic={} doc={}: {}", topicId, md5, ex.getMessage());
+            // -1 表示本次没改成
+            return -1;
+        // catch 分支结束
+        }
+    // retagDocSubTopic 方法结束
+    }
+
+    /**
      * 重建某主题的全部映射（历史数据回填）。
      *
      * 用途：V13 上线前已经抽取过的文档没有映射；第一次问答发现缺失时调用本方法，

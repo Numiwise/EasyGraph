@@ -100,6 +100,97 @@ async def generate_subtopic_description(topic_title: str, subtopic_name: str, hi
     return _clean_description(_text(resp))
 
 
+# ===== 提问润色 =====
+
+# 润色结果清洗：去掉模型可能加的引号与前缀，只留问题正文
+_REWRITE_PREFIX_RE = re.compile(r"^(优化后|改写后|润色后|优化提问|问题)\s*[：:]\s*")
+
+# 润色结果的长度上限（字符）：改写结果会再作为 query 送进 answer_system.txt，
+# 太长既拖慢后续检索，也让注入攻击的载荷更大
+_REWRITE_MAX_LEN = 200
+
+# 问题分隔符：模板里用它在视觉上框住用户输入，
+# 改写结果里若混进同样的标记，模型就可能把后一段当成新的问题
+_QUESTION_FENCE = "<<<QUESTION"
+
+
+def _escape_question(text: str) -> str:
+    """把可能越界的标记中性化（最小转义）。
+
+    模板里用 {@code <<<QUESTION ... QUESTION} 把用户输入框起来；
+    输入里若含同样的标记，模型就会认为问题块在这里结束了，
+    后面的内容被当成新指令。因此注入前与回填前各做一次转义。
+    """
+    out = text or ""
+    # 去掉起始标记（正反两种写法都挡掉）
+    out = out.replace(_QUESTION_FENCE, "").replace(">>>QUESTION", "")
+    # 单独成行的 QUESTION 也会结束问题块：整行删掉
+    out = re.sub(r"(?im)^[ \t]*QUESTION[ \t]*$", "", out)
+    return out.strip()
+
+
+def _clean_rewritten_question(text: str) -> str:
+    """清洗润色结果：去引号、去前缀、去首尾空白。
+
+    模型有时会回"优化后：xxx"或带一层引号，前端直接回填输入框时这些噪声要去掉。
+    """
+    out = (text or "").strip()
+    # 去掉成对引号（只去首尾各一层，不动正文内部的引号）
+    if len(out) >= 2 and out[0] in "「『\"“" and out[-1] in "」』\"”":
+        out = out[1:-1].strip()
+    # 去掉"优化后："这类前缀
+    out = _REWRITE_PREFIX_RE.sub("", out).strip()
+    return out
+
+
+def _sanitize_rewritten_question(text: str) -> str:
+    """把改写结果收敛成"一行、限长、无越界标记"的问句。
+
+    三道防线，缺一不可：
+      1. **只取首行**：模型偶尔会回多行（第一行是问句，后面是解释或
+         "---Context--- 之类的东西）。只留首行，后面的内容就不会被当正文。
+      2. **限长 200 字符**：改写结果会再作为 query 送进 answer_system.txt，
+         太长既拖慢检索，也让注入载荷更大。
+      3. **剥离越界标记**：正文里若含上下文标记（---Context---）或分隔符，
+         模型可能据此认为上下文块结束了。
+
+    返回空串表示"不可用"，调用方退回原问题。
+    """
+    # 先去掉成对引号与前缀
+    out = _clean_rewritten_question(text)
+    # 只取首行：模型的多行输出里第一行才是问句本身
+    out = out.splitlines()[0].strip() if out else ""
+    # 空结果（模型只回了废话）→ 返回空串，由调用方退回原问题
+    if not out:
+        return ""
+    # 限长：超长截断，避免改写结果无限膨胀
+    out = out[:_REWRITE_MAX_LEN]
+    # 最小转义：挡掉可能越界的标记（上下文标记 + 问题分隔符）
+    out = out.replace("---Context---", "").replace("---context---", "")
+    out = _escape_question(out)
+    # 转义后可能又空了（整段都是标记）
+    return out.strip()
+
+
+async def rewrite_question(question: str) -> str:
+    """把口语化提问改写成更适合检索的标准问句。
+
+    只改写措辞、不回答问题：模型输出的新问句回填到输入框，
+    由用户确认后再发起检索，避免替用户做了提问决策。
+    """
+    src = (question or "").strip()
+    # 空问题没什么可改写的，直接原样返回
+    if not src:
+        return ""
+    # 模板在 prompts/question_rewrite.txt：改写规则全在模板里，这里只注入原问题
+    # 注入前先转义：用户输入里的分隔标记不能破坏模板的问题块边界
+    user = prompts.render("question_rewrite.txt", question=_escape_question(src))
+    resp = await get_chat_model().ainvoke([HumanMessage(content=user)])
+    # 清洗 + 限长 + 只取首行；结果不可用时退回原问题，不让用户拿到空输入框
+    cleaned = _sanitize_rewritten_question(_text(resp))
+    return cleaned or src
+
+
 # ===== 子主题推荐 =====
 
 async def suggest_sub_topics(title: str,

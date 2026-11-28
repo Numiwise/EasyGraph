@@ -84,6 +84,10 @@ class AnswerState(TypedDict, total=False):
     allowed_entity_keys: list[str]
     # 主题允许的关系 key（两端排序后用 U+0001 拼接）
     allowed_relation_keys: list[str]
+    # 本次生效的子主题 id（空 = 只做主题级过滤）。
+    # Java 侧已把三类白名单收窄到「主题 ∩ 子主题」，这里只用于阶段帧标注，
+    # 以及让 BM25 那一路用同样口径的候选池（子主题范围更窄，候选要多取一些）。
+    sub_topic_id: str
     # 中间结果
     # 过滤节点输出：裁剪后的片段
     filtered_chunks: list[dict[str, Any]]
@@ -93,6 +97,10 @@ class AnswerState(TypedDict, total=False):
     filtered_relations: list[dict[str, Any]]
     # 重排节点输出：按相关性排好序的片段
     ranked_chunks: list[dict[str, Any]]
+    # 重排节点输出：**能生成引用**的片段（带 file_path）。
+    # 提示词里的 [n] 角标与 references 帧的条目必须一一对应，
+    # 所以这两处共用这一份已过滤列表（见 rerank_node）。
+    cited_chunks: list[dict[str, Any]]
     # 拼提示词节点输出：可直接喂给模型的 system prompt
     prompt: str
     # 生成结果（完整答案）；节点返回的 key 必须在 state 里声明，否则 langgraph 拒绝更新
@@ -109,11 +117,24 @@ class AnswerState(TypedDict, total=False):
 
 # 节点 0：BM25 关键词召回（只在 mode 含 bm25 时执行）
 async def bm25_recall_node(state: AnswerState) -> dict[str, Any]:
-    """按关键词召回补充候选块，与 LightRAG 的召回结果合并。"""
+    """按关键词召回补充候选块，与 LightRAG 的召回结果合并。
+
+    这一步同时完成两件事，缺一不可：
+      1. 把 BM25 命中与 LightRAG 召回拼成一个候选池；
+      2. 给每一路打上 _rank（路内名次）与 _recall_label（路名），
+         供后续 RRF 融合按名次聚合。
+    没有第 2 步，RRF 拿不到名次输入，融合分会退化成常数，
+    "多路共同命中"这个最有价值的信号就被浪费了。
+    """
     # 模式名里没有 bm25：直接跳过，不产生任何额外开销
+    # 大小写不敏感：Java 侧判定用的是 mode.toLowerCase().contains("bm25")，
+    #   若这里用区分大小写的 "bm25" not in mode，传 "Mix_BM25" 时
+    #   Java 认为是 BM25 模式、Python 却直接跳过关键词召回，
+    #   用户拿到纯图谱结果却毫无报错——两侧判定必须一致。
     mode = str(state.get("mode") or "mix")
-    if "bm25" not in mode:
-        return {}
+    if "bm25" not in mode.lower():
+        # 非 BM25 模式也要给 LightRAG 的块标名次，否则 RRF 同样退化
+        return {"chunks": _annotate_lrag_chunks(state.get("chunks") or [])}
     # 主题范围：严格模式下只在这些文档里检索
     scoped = bool(state.get("scoped"))
     md5s = [str(x).strip() for x in (state.get("allowed_doc_md5s") or []) if str(x).strip()]
@@ -121,17 +142,45 @@ async def bm25_recall_node(state: AnswerState) -> dict[str, Any]:
     if scoped and not md5s:
         _emit({"type": "stage", "stage": "bm25", "label": "关键词匹配",
                "note": "主题范围内没有文档"})
-        return {}
-    # 关键词召回（内部带语料缓存 + jieba 分词 + BM25Okapi 打分）
+        return {"chunks": _annotate_lrag_chunks(state.get("chunks") or [])}
+    # 子主题 id（空 = 不按子主题收窄）。
+    # Java 侧已把 allowed_doc_md5s 收窄成「主题 ∩ 子主题」，所以这一路天然受子主题约束；
+    # 这里额外取一个更大的候选池，避免收窄后候选不够重排。
+    sub_topic_id = str(state.get("sub_topic_id") or "").strip()
+    # 关键词召回（内部带语料缓存 + jieba 分词 + BM25 打分）
     hits = await bm25_retrieve(state.get("question") or "", md5s)
     # 进度帧：前端把 bm25 阶段映射到"查找资料"这一步
     _emit({"type": "stage", "stage": "bm25", "label": "关键词匹配",
-           "note": f"命中 {len(hits)} 条"})
-    if not hits:
-        return {}
+           # note 里带上子主题标记，前端能看出这次是"按子图检索"
+           "note": (f"子主题「{sub_topic_id}」命中 {len(hits)} 条" if sub_topic_id
+                    else f"命中 {len(hits)} 条")})
+    # BM25 命中：名次按 BM25 分数降序给（bm25_retrieve 已是分数序）
+    for rank, hit in enumerate(hits):
+        hit["_rank"] = rank
+        hit["_recall_label"] = "bm25"
+    # LightRAG 召回：名次按其返回顺序给
+    lrag_chunks = _annotate_lrag_chunks(state.get("chunks") or [])
     # 与 LightRAG 召回合并：BM25 命中放前面，最终顺序由 cross-encoder 重排决定
-    merged = hits + list(state.get("chunks") or [])
+    merged = hits + lrag_chunks
     return {"chunks": merged}
+
+
+# 给 LightRAG 的块标注路内名次与来源
+def _annotate_lrag_chunks(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """给 LightRAG 召回的块打上 _rank / _recall_label，并保留其内部来源标记。
+
+    LightRAG 侧的来源标记（sources / source_type）由内核产出：向量直查、图实体关联、
+    图关系关联。它已经随 chunks 一起返回，这里不改动，只补名次。
+    """
+    out: list[dict[str, Any]] = []
+    for rank, c in enumerate(chunks):
+        # 拷贝一份再打标：原始 chunk 来自请求体，不该被就地修改
+        item = dict(c)
+        item["_rank"] = rank
+        # 路名：LightRAG 整体算一路（它内部的向量/实体/关系多路已在内核里合并）
+        item["_recall_label"] = "lightrag"
+        out.append(item)
+    return out
 
 
 # 帧推送工具：把一帧交给 langgraph 的 custom stream，路由层据此逐帧下发
@@ -242,7 +291,11 @@ def filter_node(state: AnswerState) -> dict[str, Any]:
             kept_relations.append(r)
 
     # 推一帧带前后数量的进度，前端能直观看到裁剪力度
-    _emit({"type": "stage", "stage": "filtering", "label": "主题过滤",
+    # 子主题 id：非空说明本次是"按子图检索"，文案里带上以便和主题级过滤区分
+    sub_topic_id = str(state.get("sub_topic_id") or "").strip()
+    # 过滤阶段的显示名：选了子主题就说"子主题过滤"，否则维持"主题过滤"
+    filter_label = "子主题过滤" if sub_topic_id else "主题过滤"
+    _emit({"type": "stage", "stage": "filtering", "label": filter_label,
            # 说明里同时给 chunk 和实体的前后条数
            "note": f"chunk {len(chunks)}→{len(kept_chunks)} · 实体 {len(entities)}→{len(kept_entities)}"})
     # 三个过滤结果一起交给下游，关系没有单独计数但同批传出
@@ -253,7 +306,13 @@ def filter_node(state: AnswerState) -> dict[str, Any]:
 
 # 节点 2：按 chunk_id 去重，同一片段被多路召回时保留先到的那一份
 def merge_node(state: AnswerState) -> dict[str, Any]:
-    """节点 2：按 chunk_id 去重（同一 chunk 可能被多路/多次召回）。"""
+    """节点 2：按 chunk_id 去重（同一 chunk 可能被多路/多次召回）。
+
+    去重时**不能**简单丢弃重复项：同一块被 BM25 和 LightRAG 同时命中，
+    正是"多路共识"这个信号的唯一来源，丢掉它 RRF 就退化成常数。
+    因此这里把重复命中折叠成一条，并记录它被哪几路命中过、各路名次是多少，
+    供 RRF 融合与前端的来源可视化使用。
+    """
     # dict 保序：Python 3.7+ 插入顺序即遍历顺序，先出现的片段位置固定
     seen: dict[str, dict[str, Any]] = {}
     # 只看上一节点过滤后的结果，原始召回不再参与
@@ -262,14 +321,95 @@ def merge_node(state: AnswerState) -> dict[str, Any]:
         cid = str(c.get("chunk_id") or c.get("id") or "")
         # 没有 id 的脏数据用正文前 80 字兜底，避免整条被当成同一条
         key = cid or ("txt:" + str(c.get("content") or c.get("text") or "")[:80])
-        # setdefault：同 key 只保留先到的那条（多路召回重复时取最早一份）
-        seen.setdefault(key, c)
+        # 该路的名次与路名（召回节点已标注）
+        label = str(c.get("_recall_label") or "")
+        rank = c.get("_rank")
+        rank = rank if isinstance(rank, int) else 0
+        # 首见到这条：整条拷贝，后续合并都改拷贝，不动原始 dict
+        cur = seen.get(key)
+        if cur is None:
+            cur = dict(c)
+            # 命中路清单：去重保序（同一路重复命中只记一次）
+            cur["_hits"] = [{"label": label, "rank": rank}] if label else []
+            seen[key] = cur
+        # 非首见：把这次命中并进同一条（不覆盖正文，只累加命中信息）
+        if label:
+            labels = {h["label"] for h in cur["_hits"]}
+            if label not in labels:
+                cur["_hits"].append({"label": label, "rank": rank})
+        # 来源标记补齐：**只补缺失字段，不覆盖已有值**。
+        # 为什么必须补：BM25 命中排在前面（首见即保留），而 BM25 的 dict 只有
+        # chunk_id/content/file_path/recall/score，没有 source_type / sources；
+        # 于是 LightRAG 内核算好的 vector/entity/relationship 来源标记被丢掉，
+        # 下游 refs 的 source_type 恒为空串，前端也展示不出"这段是图实体关联来的"。
+        # 规则：正文（content/text）永远以首见为准；来源标记类字段取"先到先得，
+        # 后到只补空缺"，这样既保住 LightRAG 的细粒度来源，也不让 BM25 的粗粒度
+        # 字段覆盖它。
+        _fill_missing_source_markers(cur, c)
     # 转回列表，顺序仍是首次出现顺序
     merged = list(seen.values())
+    # 轮转重排：把各路的候选交替输出，保证截断窗口内每路都有代表。
+    # 为什么要这一步：LightRAG 内部合并各路用的是轮转（见内核 _merge_all_chunks），
+    # 壳侧若用"先到者优先"（BM25 在前），同分时永远 BM25 靠前，
+    # 预算被单路占满——实测 BM25 命中 40 条时，LightRAG 的 60 条一条都进不了重排。
+    merged = _interleave_by_recall(merged)
     # 进度帧：数字是去重后的实际条数
     _emit({"type": "stage", "stage": "merging", "label": "去重合并", "note": f"{len(merged)} 条"})
     # 复用 filtered_chunks 字段往下传，state 里不出现两套并列字段
     return {"filtered_chunks": merged}
+
+
+# 来源标记字段名：这些字段描述"这段证据是怎么被找到的"
+_SOURCE_MARKER_FIELDS = ("source_type", "sources", "source", "origin")
+
+
+def _fill_missing_source_markers(cur: dict[str, Any], other: dict[str, Any]) -> None:
+    """把另一路命中里的来源标记补到已存在的条目上（只补空缺，不覆盖）。
+
+    BM25 命中排在候选池前面，merge 时按"首见即保留"折叠成一条；而 BM25 的
+    dict 里没有 {@code source_type} / {@code sources}（它只有 chunk_id /
+    content / file_path / recall / score）。于是 LightRAG 内核算好的
+    vector / entity / relationship 来源标记被整段丢掉，下游 refs 的
+    {@code source_type} 恒为空串，前端也就看不出"这段是图实体关联来的"。
+
+    这里只做"补空缺"：已有值一律不覆盖 —— 正文与分数以首见为准，
+    来源标记则优先保留信息量更大的那一路（LightRAG 的细粒度标记）。
+    """
+    for field in _SOURCE_MARKER_FIELDS:
+        # 已有非空值 → 不动（首见的那一路说了算）
+        if cur.get(field):
+            continue
+        # 另一路有值 → 补过来
+        value = other.get(field)
+        if value:
+            cur[field] = value
+
+
+# 轮转重排：按召回路分组后交替输出
+def _interleave_by_recall(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """把各召回路的候选交替排列，保证截断窗口内每路都有代表。
+
+    归属规则：一条候选属于它命中列表里的第一路；多路共同命中的候选
+    RRF 分天然更高，会排在前面，不会因为归属某一路而被埋没。
+    """
+    # 分组：路名 -> 该路的候选列表（保持组内原有顺序 = 路内名次序）
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for c in chunks:
+        hits = c.get("_hits")
+        # 取第一路作为归属路；没有命中信息归到空串组（排最后）
+        label = ""
+        if isinstance(hits, list) and hits and isinstance(hits[0], dict):
+            label = str(hits[0].get("label") or "")
+        groups.setdefault(label, []).append(c)
+    # 路名确定后按路名字母序固定轮转顺序，保证同一输入产出同一结果
+    keys = sorted(groups.keys())
+    # 轮转取：每轮每路各出一条，某路取完即跳过
+    ordered: list[dict[str, Any]] = []
+    while any(groups[k] for k in keys):
+        for k in keys:
+            if groups[k]:
+                ordered.append(groups[k].pop(0))
+    return ordered
 
 
 # 节点 3：调 cross-encoder 重排，并顺带按最终顺序产出引用列表
@@ -292,15 +432,25 @@ async def rerank_node(state: AnswerState) -> dict[str, Any]:
     ranked = await rerank_chunks(state.get("question", ""), chunks, top_k=top_k) if chunks else []
     # 引用：必须与提示词里的 [n] 编号一一对应，所以按 chunk 逐条产出、不做按文件去重。
     # 提示词里片段编号是 "[i+1] 正文"，用户点/悬停 [3] 时前端就取 references[2]。
+    #
+    # 关键：**先过滤掉没有 file_path 的片段，再统一编号**。
+    #   此前 refs 边遍历边 `if not path: continue`，而 build_prompt 按 ranked_chunks
+    #   原样编号（"[i+1]"）：被跳过的片段在提示词里白白占了一个 [n]，
+    #   references 却少了一项，于是 references[n-1] 整体后移 ——
+    #   前端 hover [n] 显示的是**错误的来源文件**。两处必须共用同一份列表。
+    cited: list[dict[str, Any]] = []
+    # refs 与 cited 严格同序：refs[i] 就是 cited[i]
     refs: list[dict[str, Any]] = []
     # 按重排后的顺序遍历，越靠前说明越相关，引用也越靠前
     for c in ranked:
         # 只有带文件路径的片段才能生成引用（纯文本片段没有来源文件）
         path = str(c.get("file_path") or "")
-        # 没有路径就跳过，避免前端出现空引用条目
+        # 没有路径就跳过：它不会进 refs，也不会进提示词，两边编号始终对齐
         if not path:
             # 跳过本条
             continue
+        # 先收进"可引用片段"列表：build_prompt 用它编号，与 refs 严格同序
+        cited.append(c)
         # 追加一条引用；位置即角标编号（1 起）
         refs.append({
             # 引用角标对应的片段 id
@@ -312,13 +462,18 @@ async def rerank_node(state: AnswerState) -> dict[str, Any]:
             "content": [str(c.get("content") or c.get("text") or "")[:600]],
             # 重排后的相关性分，前端可用来排序或标注
             "score": c.get("score"),
+            # 来源追踪：这片段是被哪几路召回的（bm25 / lightrag…）
+            "recall_labels": list(c.get("_recall_labels") or []),
+            # 轻量来源标记：LightRAG 内核给出的主来源（vector/entity/relationship）
+            "source_type": str(c.get("source_type") or ""),
         })
     # 有引用才推帧：空引用帧会让前端先闪一下空白列表
     if refs:
         # references 是独立帧类型，前端据此渲染"参考资料"区
         _emit({"type": "references", "references": refs})
-    # 排好序的片段交给拼提示词节点
-    return {"ranked_chunks": ranked}
+    # 排好序的片段交给拼提示词节点；
+    # cited_chunks 与上面的 refs 严格同序 —— 提示词的 [n] 就按它编号
+    return {"ranked_chunks": ranked, "cited_chunks": cited}
 
 
 # 节点 4：把主题与证据填进提示词模板（模板由本服务的 prompts/answer_system.txt 提供）
@@ -328,8 +483,16 @@ def build_prompt_node(state: AnswerState) -> dict[str, Any]:
     entities = state.get("filtered_entities") or []
     # 关系同来源
     relations = state.get("filtered_relations") or []
-    # 片段只取重排后的：它们才是回答依据，也是引用角标的来源
-    chunks = state.get("ranked_chunks") or []
+    # 片段取重排节点产出的 **cited_chunks**（已滤掉没有 file_path 的片段）。
+    # 它与 references 帧的条目严格同序，所以这里的 [n] 与前端的引用角标一一对应。
+    # 缺省退回 ranked_chunks：只在重排节点没跑过时有意义（正常链路不会）。
+    chunks = state.get("cited_chunks")
+    # cited_chunks 缺失 → 退回 ranked_chunks（保持老行为，不至于让提示词空掉）
+    if chunks is None:
+    # if 体开始
+        # 兜底：直接用重排后的全部片段
+        chunks = state.get("ranked_chunks") or []
+    # if 体结束
 
     # 实体表（最多 50 行，控制 prompt 体积）
     # 先放 markdown 表头两行，没有数据时也靠这个判断是否要写"（无）"

@@ -108,6 +108,17 @@ public class IngestService {
     // 依赖：llm-service 客户端——抽取完成后触发 BM25 倒排索引重建（异步，失败不影响抽取）
     private final com.lightrag.easygraph.client.LlmServiceClient llmServiceClient;
     // 字段声明结束
+    // 依赖：上传失败诊断服务——把 LightRAG 的中文 detail 翻译成结构化诊断包（F7）
+    //   为什么放在这里：真正调 LightRAG /documents/upload 的就是本类（后台 worker 线程），
+    //   准入校验被拒（400）也是在这里发生的；DocController 的同步上传端点只负责入队，
+    //   它自己碰不到上游拒绝。诊断必须落在真正失败的那一层才抓得到。
+    private final UploadDiagnosticService uploadDiagnosticService;
+    // 字段声明结束
+    // 依赖：格式白名单服务 —— 后缀规则的唯一事实源。
+    //   降级判据（"这个文件能不能按纯文本降级"）必须与上传准入白名单同源，
+    //   否则两处各写一份清单必然漂移（本功能要消灭的正是这类漂移）。
+    private final SupportedFormatsService supportedFormatsService;
+    // 字段声明结束
 
     /**
      * baseLabel —— LightRAG 写 Neo4j 时用的主 label（容器 WORKSPACE=all_topics）。
@@ -139,8 +150,12 @@ public class IngestService {
                          com.lightrag.easygraph.service.topic.TopicBindingService topicBindingService,
     // 参数 11：llm-service 客户端（抽取完成后触发 BM25 索引重建）
                          com.lightrag.easygraph.client.LlmServiceClient llmServiceClient,
-    // 参数 12：从配置读 baseLabel，缺省 all_topics
-                         @org.springframework.beans.factory.annotation.Value("${lightrag.base-label:all_topics}") String baseLabel) {
+    // 参数 12：上传失败诊断服务（F7）
+                         UploadDiagnosticService uploadDiagnosticService,
+    // 参数 13：从配置读 baseLabel，缺省 all_topics
+                         @org.springframework.beans.factory.annotation.Value("${lightrag.base-label:all_topics}") String baseLabel,
+    // 参数 14：格式白名单服务（后缀规则唯一事实源）
+                         SupportedFormatsService supportedFormatsService) {
     // 参数列表结束，方法体开始
         // 保存 LightRagClient 引用
         this.lightRagClient = lightRagClient;
@@ -162,6 +177,10 @@ public class IngestService {
         this.topicBindingService = topicBindingService;
         // 保存 llm-service 客户端（抽取完成后触发 BM25 索引重建）
         this.llmServiceClient = llmServiceClient;
+        // 保存上传失败诊断服务引用（F7）
+        this.uploadDiagnosticService = uploadDiagnosticService;
+        // 保存格式白名单服务引用（后缀规则唯一事实源）
+        this.supportedFormatsService = supportedFormatsService;
         // 防御：baseLabel 为空时回退到默认 all_topics
         this.baseLabel = (baseLabel == null || baseLabel.isBlank()) ? "all_topics" : baseLabel;
     // 构造器方法体结束
@@ -276,8 +295,18 @@ public class IngestService {
             // 上报"读取文件"阶段（30%）
             tracker.stage(trackId, "reading", 30, "读取后端磁盘文件");
             // 阶段上报语句结束
-            // 从存储服务按路径读出文件全部字节
-            byte[] content = fileStorageService.read(tf.getStoragePath());
+            // F4：人工订正稿优先。
+            //   markdown_path 非空 = 教师在预览弹窗里订正过内容（DocController.upload
+            //   存的那份 .md）。这时**真正进抽取的是订正稿**，不是原件 —— 原件仍留在
+            //   storage_path（下载原文 / 文档详情都指它），不被覆盖。
+            //   走 /documents/text 入库而不是再传原件：原件是 PDF，再传一次会重新
+            //   触发一次在线版面解析（费额度），而订正稿已经是结构化 Markdown，
+            //   直接当正文提交即可。
+            String correctedPath = tf.getMarkdownPath();
+            // 是否走订正稿路径
+            boolean useCorrected = correctedPath != null && !correctedPath.isBlank();
+            // 从存储服务按路径读出文件全部字节（订正稿优先）
+            byte[] content = fileStorageService.read(useCorrected ? correctedPath : tf.getStoragePath());
             // 变量声明结束
             // 空内容直接判失败：LightRAG 没法抽空文档
             if (content == null || content.length == 0) {
@@ -293,9 +322,52 @@ public class IngestService {
             // return 语句结束
             }
             // if 语句结束
-            // 抽前 800 字符给 LLM 抽实体（LightRAG 容器自己会做完整抽取，这里不需要）
-            // 把字节按 UTF-8 解码为文本（text 端点降级上传时用）
-            String text = new String(content, StandardCharsets.UTF_8);
+            // 订正稿路径：正文就是这份 Markdown（UTF-8），后面直接走 /documents/text
+            if (useCorrected) {
+            // if 体开始
+                // 打日志说明走的是订正稿（运维能对上"图里那篇是订正后的"）
+                log.info("[IngestService] {} 使用人工订正稿入库（原始文件仍保留在 storage_path）", tf.getFilename());
+                // 日志语句结束
+                // 上报阶段说明，让前端进度条能看出走的是订正稿
+                tracker.stage(trackId, "reading", 30, "读取人工订正后的 Markdown");
+                // 阶段上报语句结束
+            // if 体结束
+            }
+            // ===== stage 2.6：纯文本降级载荷（只对文本类文件准备）=====
+            // 为什么不能对所有文件都做这个降级？
+            //   multipart 上传失败时，doUpload 会降级调 /documents/text（纯文本入口）。
+            //   但 /documents/text 只能接受 UTF-8 文本——把 PDF/Word 的字节直接
+            //   按 UTF-8 解码，得到的不是"文本稍差"，而是一堆替换字符与乱码，
+            //   照样进图谱污染召回。实测这正是旧版的行为。
+            // 所以降级载荷只对**本来就是文本**的文件准备；二进制格式
+            // （pdf/docx/pptx/xlsx）上传失败就直接判失败，不降级。
+            //
+            // 判据分两层（缺一不可）：
+            //   1) 后缀判据 —— 走 SupportedFormatsService（后缀规则唯一事实源），
+            //      与上传准入白名单同源，避免两处各写一份清单导致漂移；
+            //   2) 内容嗅探 —— 后缀可以骗人：把 PDF 改名成 .md 仍会被后缀判据放行，
+            //      于是构造出一份乱码降级载荷。这里再嗅探一次字节内容，
+            //      确认它确实是 UTF-8 文本才允许降级。
+            String text = null;
+            // 变量声明结束
+            if (useCorrected) {
+            // if 体开始
+                // 订正稿本身就是 UTF-8 编码的 Markdown，直接作为正文提交。
+                // 注意：这里不能用 isTextualFormat 判 —— 原件后缀可能是 .pdf，
+                // 但**进抽取的内容**是订正后的 Markdown，它本来就是文本。
+                text = new String(content, StandardCharsets.UTF_8);
+            // if 体结束
+            } else if (isTextualFormat(tf.getFilename(), content)) {
+            // if 体开始
+                // 文本类文件：按 UTF-8 解码，作为 text 端点的降级载荷
+                text = new String(content, StandardCharsets.UTF_8);
+            // if 体结束
+                // 打日志说明二进制文件不走降级
+                log.info("[IngestService] {} 是二进制格式（或内容与后缀不符），multipart 失败时不做文本降级（避免乱码入库）",
+                // 日志参数换行
+                        tf.getFilename());
+            // if 体结束
+            }
             // 变量声明结束
 
             // ===== stage 2.5：激活本主题的抽取提示词（关键步骤） =====
@@ -353,7 +425,9 @@ public class IngestService {
             //   或"同内容已在 doc_status 里"。重抽取时前置删除是异步的，可能还没落库；
             //   这里在 409 时再删一次、等一会儿、重传一次，最多一次，避免死循环。
             // 执行上传（内置 409 冲突兜底重试）
-            Map<String, Object> resp = uploadWithConflictRetry(trackId, baseUrl, workspace, tf, content, text);
+            // F4：有订正稿时直接走 /documents/text（订正稿已经是结构化 Markdown，
+            //     再传一次原件只会重复触发一次在线版面解析、白费额度）。
+            Map<String, Object> resp = uploadWithConflictRetry(trackId, baseUrl, workspace, tf, content, text, useCorrected);
             // 变量声明结束
             // lightrag 响应只有 track_id（doc_id 是后台异步生成）
             // 通过 track_id 轮询 track_status 拿到 doc_id，用来后续给 Neo4j 节点打 topic_/sub_topic 额外 label
@@ -364,22 +438,62 @@ public class IngestService {
             // 取 LightRAG 返回的 doc_id（同步返回时可能直接有）
             String docId = resp == null ? null : (String) resp.getOrDefault("doc_id", null);
             // 变量声明结束
+            // LightRAG 侧的终态（processed / failed）；轮询拿到后才知道这篇文档到底抽成了没有
+            String lrStatus = "";
             // doc_id 缺失但有 track_id 时需要轮询换取 doc_id
             if ((docId == null || docId.isBlank()) && lrTrackId != null && !lrTrackId.isBlank()) {
             // if 体开始
                 // 300 次 × 2s = 10 分钟：必须等到抽取终态（processed/failed），
                 // 提前拿到 docId 会让后面打 label / 统计全部落空
-                // 按 track_id 轮询 LightRAG 直到拿到 doc_id（最多 300 次）
-                docId = lightRagClient.awaitDocIdByTrackId(workspace, lrTrackId, 300);
+                // 按 track_id 轮询 LightRAG 直到拿到终态（最多 300 次）
+                Map<String, Object> terminal = lightRagClient.awaitDocTerminalState(workspace, lrTrackId, 300);
+                // 取 doc_id
+                docId = String.valueOf(terminal.get("id"));
+                // 取终态状态
+                lrStatus = String.valueOf(terminal.get("status"));
             // if 体结束
             }
             // if 语句结束
             // 打日志记录抽取终态的关键信息
-            log.info("[IngestService] LightRAG 抽完 docId={} lrTrackId={} workspace={} sub_topic={}",
+            log.info("[IngestService] LightRAG 抽完 docId={} lrTrackId={} workspace={} sub_topic={} status={}",
             // 日志参数换行续写
-                    docId, lrTrackId, workspace, subTopicId.isEmpty() ? "<none>" : subTopicId);
+                    docId, lrTrackId, workspace, subTopicId.isEmpty() ? "<none>" : subTopicId, lrStatus);
                     // 三目显示空子主题占位符
             // 日志语句结束
+
+            // ===== F7：抽取失败（LightRAG 侧终态是 failed）=====
+            // 为什么在这里判：LightRAG 的抽取是异步的，HTTP 200 只代表"文件已入队"。
+            // 真正的失败（转换 / 保真 / 解析 / 抽取 / 合并）发生在后台，壳只能从
+            // track_status 的终态看到。之前壳不看终态，失败也一路走到 finishIngest
+            // 把状态置成 extracted —— 用户看到"抽取成功"却查不到任何实体。
+            //
+            // 现在：拿到 failed 就去 LightRAG 取结构化诊断包（失败在哪一层 / 为什么 /
+            // 怎么办），落一条 service_log，并把 topic_file 置 failed。
+            if ("failed".equalsIgnoreCase(lrStatus)) {
+            // if 体开始：抽取失败
+                // 向 LightRAG 取这篇文档的失败诊断包（可能为 null：文档没进 doc_status）
+                Map<String, Object> diag = lightRagClient.failureDiagnostic(baseUrl, docId);
+                // 有诊断时落库（service_log → 运维日志中心可见）
+                if (diag != null) {
+                // if 体开始
+                    // 写一条 ERROR 级抽取失败诊断（module=extract / event=parse_failed）
+                    uploadDiagnosticService.recordFailure(diag, tf.getTopicId(), docId, tf.getFilename());
+                // if 结束
+                }
+                // 组装给用户看的一句话：有诊断用诊断的中文说明，否则用兜底文案
+                String failNote = diag != null
+                        ? UploadDiagnosticService.friendly(diag)
+                        : "LightRAG 抽取失败（未取到详细诊断，请查看运行日志）";
+                // 上报任务失败
+                tracker.fail(trackId, failNote);
+                // 失败上报语句结束
+                // 数据库状态同步置 failed
+                updateStatus(tf.getId(), "failed");
+                // 状态更新语句结束
+                // 提前结束流水线：失败文档不该去打 label / 统计 / 写 topic_binding
+                return;
+            // if 体结束
+            }
 
             // ===== stage 3.5：抽取后给节点打"主题/子主题"额外 label =====
             // LightRAG 自己只用单一 workspace（all_topics），不认识"主题/子主题"概念。
@@ -521,8 +635,21 @@ public class IngestService {
             // 打错误日志（带完整堆栈）
             log.error("[IngestService] pipeline 异常", e);
             // 日志语句结束
-            // 上报任务失败（把 Key 失效/额度不足翻译成可执行的提示，而不是裸 401 文本）
-            tracker.fail(trackId, friendlyLlmError(e));
+            // F7：把上游拒绝（准入校验被拒等）翻译成结构化诊断包并落库。
+            //     没有诊断包时（磁盘满 / DB 断等非上游问题）走下面的友好文案兜底。
+            Map<String, Object> diag = uploadDiagnosticService.build(e);
+            // 有诊断时用诊断的中文说明（比裸异常消息有用得多）
+            String failNote = diag != null
+                    ? UploadDiagnosticService.friendly(diag)
+                    : friendlyLlmError(e);
+            // 有诊断时落库（service_log → 运维日志中心可见）
+            if (diag != null) {
+                // 写一条 ERROR 级诊断日志
+                uploadDiagnosticService.record(diag, tf.getTopicId(), null, tf.getFilename());
+            // if 结束
+            }
+            // 上报任务失败（把 Key 失效/额度不足/准入拒绝翻译成可执行的提示，而不是裸 401 文本）
+            tracker.fail(trackId, failNote);
             // 失败上报语句结束
             // 数据库状态同步置 failed
             updateStatus(tf.getId(), "failed");
@@ -709,17 +836,20 @@ public class IngestService {
      * 流程：
      *   1) 先 multipart 上传，失败（含 409）降级 /documents/text
      *   2) 若两次都失败且错误信息含 409/Conflict：重新定位旧 docId → 删 → 等 → 再传一次
+     *
+     * @param useCorrected true = 有 F4 人工订正稿，直接走 /documents/text（不传原件）
      */
     // 私有方法：上传 + 409 冲突兜底（最多重试一次）
     private Map<String, Object> uploadWithConflictRetry(String trackId, String baseUrl, String workspace,
     // 方法签名过长换行续写
-                                                        TopicFile tf, byte[] content, String text) {
+                                                        TopicFile tf, byte[] content, String text,
+                                                        boolean useCorrected) {
     // 参数列表结束，方法体开始
         // try 块：首次上传
         try {
         // try 体开始
             // 直接执行上传（multipart，失败降级 text）
-            return doUpload(baseUrl, workspace, tf, content, text);
+            return doUpload(baseUrl, workspace, tf, content, text, useCorrected);
         // try 体结束
         } catch (Exception first) {
         // catch 体开始：首次上传异常
@@ -757,7 +887,7 @@ public class IngestService {
             tracker.stage(trackId, "uploading_to_lightrag", 70, "重传 LightRAG workspace=" + workspace);
             // 阶段上报语句结束
             // 重试一次上传（再失败就真抛出去）
-            return doUpload(baseUrl, workspace, tf, content, text);
+            return doUpload(baseUrl, workspace, tf, content, text, useCorrected);
         // catch 体结束
         }
         // try-catch 语句结束
@@ -768,8 +898,17 @@ public class IngestService {
     // 私有方法：单次上传（multipart 优先，异常时降级 text 端点）
     private Map<String, Object> doUpload(String baseUrl, String workspace, TopicFile tf,
     // 方法签名过长换行续写
-                                         byte[] content, String text) {
+                                         byte[] content, String text, boolean useCorrected) {
     // 参数列表结束，方法体开始
+        // F4：有订正稿 → 直接走 /documents/text。
+        //   订正稿是已经结构化好的 Markdown（标题层级 / 表格 / 公式都在），
+        //   再传一次原件只会重复触发一次在线版面解析（费额度、也更容易失败）。
+        if (useCorrected && text != null) {
+        // if 体开始
+            // 调 LightRagClient 的纯文本上传并阻塞等待结果
+            return lightRagClient.uploadText(baseUrl, workspace, tf.getFilename(), text).block();
+        // if 体结束
+        }
         // try 块：multipart 上传
         try {
         // try 体开始
@@ -785,16 +924,100 @@ public class IngestService {
             // 冲突错误直接上抛交由兜底流程处理
             if (msg.contains("409") || msg.toLowerCase().contains("conflict")) throw e;
             // 上抛语句结束
+            // 4xx 的其它"明确拒绝"也不降级：上游已经做出了裁决（格式不支持 /
+            // 准入校验未通过 / 文件过大），再降级成 text 上传等于绕过这道闸门，
+            // 把一份乱码当正文写进图谱——比明确失败糟得多。
+            // 这些异常带着上游的中文 detail，上抛后诊断层才能给出"为什么 + 怎么改"。
+            if (isExplicitRejection(e)) throw e;
+            // 二进制格式没有可用的文本降级载荷：直接上抛，让这篇文档判失败。
+            // 降级上传一份乱码进图谱，比明确失败糟得多——它会污染召回，
+            // 而且从图谱上看不出问题来源。
+            if (text == null) {
+            // if 体开始
+                // 打错误日志说明为什么不降级
+                log.error("[IngestService] uploadFile 失败且该格式无文本降级路径，直接判失败: {}", msg);
+                // 日志语句结束
+                // 上抛原异常，交由上层标记 failed 并写入失败原因
+                throw e;
+            // if 体结束
+            }
             // 非冲突错误打警告日志
             log.warn("[IngestService] uploadFile 失败 fallback text: {}", msg);
             // 日志语句结束
-            // 降级为 /documents/text 纯文本上传
+            // 降级为 /documents/text 纯文本上传（仅文本类格式走到这里）
             return lightRagClient.uploadText(baseUrl, workspace, tf.getFilename(), text).block();
         // catch 体结束
         }
         // try-catch 语句结束
     }
     // 方法体结束
+
+    /**
+     * isExplicitRejection —— 这个异常是不是"上游明确拒绝"（4xx）。
+     *
+     * <p>用于判断能不能走"降级成纯文本上传"这条路：
+     * 4xx 是上游对这份文件的明确裁决（不支持 / 校验未通过 / 太大），
+     * 降级会绕过它的准入闸门；5xx 与网络故障才是"换个方式再试"的情形。
+     */
+    // 私有静态方法：是否 4xx 明确拒绝
+    private static boolean isExplicitRejection(Exception e) {
+        // 沿 cause 链找上游异常（包装层可能把它埋了一层）
+        Throwable t = e;
+        // 层数上限，防止异常链成环
+        int guard = 0;
+        // 逐层解包
+        while (t != null && guard++ < 6) {
+            // 找到上游拒绝异常就按状态码判断
+            if (t instanceof com.lightrag.easygraph.client.LightRagUpstreamException) {
+                // 状态码在 400~499 之间 = 明确拒绝
+                int code = ((com.lightrag.easygraph.client.LightRagUpstreamException) t).getStatusCode();
+                return code >= 400 && code < 500;
+            // if 结束
+            }
+            // 继续往下一层找
+            t = t.getCause();
+        // while 结束
+        }
+        // 没找到上游异常：不是明确拒绝（老异常类型，保留原有降级行为）
+        return false;
+    // 方法体结束
+    }
+
+    /**
+     * 判断这个文件能不能按纯文本降级到 {@code /documents/text}。
+     *
+     * <p>两层判据，缺一不可：
+     * <ol>
+     *   <li><b>后缀判据</b>：委托 {@link SupportedFormatsService#isTextualFormat(String)}。
+     *       那里是后缀规则的唯一事实源（与上传准入白名单同源），
+     *       本类不再另写一份 {@code endsWith} 清单——两处各写一份必然漂移。</li>
+     *   <li><b>内容嗅探</b>：委托 {@link SupportedFormatsService#looksTextualContent(byte[])}。
+     *       后缀可以骗人：把 PDF 改名成 {@code .md} 仍会被后缀判据放行，
+     *       于是就会构造出一份乱码降级载荷塞进图谱。嗅探确认字节确实是
+     *       UTF-8 文本后才允许降级。</li>
+     * </ol>
+     *
+     * <p>两层都通过才返回 true：任一层不通过都按二进制处理（宁可不降级，
+     * 也不把乱码写进图谱）。
+     *
+     * @param filename 文件名（可含路径）
+     * @param content  文件字节（用于内容嗅探）
+     * @return true 表示可以按纯文本降级
+     */
+    // 实例方法：需要访问 supportedFormatsService（后缀事实源 + 嗅探实现）
+    private boolean isTextualFormat(String filename, byte[] content) {
+    // 方法体开始
+        // 第一层：后缀判据（后缀规则来自唯一事实源）
+        if (!supportedFormatsService.isTextualFormat(filename)) {
+        // if 体开始
+            // 后缀就不是文本类，直接判否
+            return false;
+        // if 体结束
+        }
+        // 第二层：内容嗅探（确认字节确实是文本，防止"改后缀的二进制"混进来）
+        return supportedFormatsService.looksTextualContent(content);
+    // 方法体结束
+    }
 
     /**
      * 把抽取链路的异常翻译成"能直接照做"的失败原因。

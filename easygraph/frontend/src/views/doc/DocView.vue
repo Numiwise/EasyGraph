@@ -29,6 +29,8 @@
 <!-- <span class="source-badge" :class="'src-' + lastSource">{{ lastSourceLabel }}</span> -->
       <el-button size="default" type="primary" plain @click="openUpload">＋ 新增文档</el-button>
       <el-button size="small" @click="goPipeline">⚙️ 管线监控</el-button>
+      <!-- 解析能力矩阵：看当前部署到底支持哪些格式、这些格式走哪条解析链路 -->
+      <el-button size="small" @click="goParserCapability">🧩 解析能力</el-button>
       <el-button size="small" type="primary" @click="refresh">🔄 刷新</el-button>
     </div>
 
@@ -103,6 +105,22 @@
     <!-- 单文档"概览"弹窗：抽成共享组件 DocInfoDialog（文档管理页 / 洞察页共用同一份美术） -->
     <DocInfoDialog v-model="infoDialogOpen" :doc-id="infoDocId" />
 
+    <!--
+      解析预览与人工订正弹窗（F4）
+      ------------------------------------------------------------
+      上传文件后先调 /api/docs/preview（只转换、不抽取），把转换后的 Markdown
+      给教师看并允许订正；确认后才真正调 /api/docs/upload（带 markdownOverride）。
+    -->
+    <DocPreviewDialog
+      v-model:visible="previewOpen"
+      :markdown="previewMarkdown"
+      :reports="previewReports"
+      :loading="previewLoading"
+      :error="previewError"
+      @confirm="onPreviewConfirm"
+      @cancel="onPreviewCancel"
+    />
+
     <!-- 上传文档弹窗（用户要求："应该加个新增文档按钮"） -->
     <el-dialog v-model="uploadOpen" title="新增文档" width="540px" :close-on-click-modal="false">
       <div class="upload-form">
@@ -131,11 +149,13 @@
         </div>
         <!-- 拖拽上传区 -->
         <div class="up-drop" @click="$refs.fileInput.click()" @drop="onDrop" @dragover="onDragOver">
-          <input ref="fileInput" type="file" style="display:none" @change="onFileChange" />
+          <!-- accept 绑后端白名单：文件选择器直接过滤掉不支持的格式 -->
+          <input ref="fileInput" type="file" style="display:none" :accept="supportedFormatsAccept" @change="onFileChange" />
           <div v-if="!uploadFile" class="up-empty">
             <div class="up-icon">📤</div>
             <div class="up-tip">拖拽文件到此处 或 点击选择</div>
-            <div class="up-sub">支持 .docx / .pdf / .md / .txt</div>
+            <!-- 支持范围读自后端（=LightRAG 实际解析能力），不再写死一份清单 -->
+            <div class="up-sub">支持 {{ supportedFormatsText }}</div>
           </div>
           <div v-else class="up-file">
             <div class="up-file-name">{{ uploadFile.name }}</div>
@@ -145,6 +165,24 @@
         </div>
         <!-- AI 推荐提示 -->
         <div v-if="uploadHint" class="up-hint">{{ uploadHint }}</div>
+        <!--
+          上传失败的诊断包（F7）
+          ------------------------------------------------------------
+          后端在响应里带 diagnostic 字段（结构化：reason/codes/message/hint），
+          这里把它渲染成"原因 + 怎么改"两块，用户不用猜到底哪里出了问题。
+          没有 diagnostic 时不显示这一块（普通错误走上面的 uploadHint）。
+        -->
+        <div v-if="uploadDiagnostic" class="up-diag">
+          <div class="up-diag-title">
+            <span class="up-diag-code">{{ uploadDiagnostic.reason || 'UNKNOWN' }}</span>
+            <span class="up-diag-msg">{{ uploadDiagnostic.message }}</span>
+          </div>
+          <div v-if="uploadDiagnostic.hint" class="up-diag-hint">💡 {{ uploadDiagnostic.hint }}</div>
+          <!-- 原因码列表：多个码说明不止一个问题 -->
+          <div v-if="(uploadDiagnostic.codes || []).length > 1" class="up-diag-codes">
+            全部原因码：{{ uploadDiagnostic.codes.join(' / ') }}
+          </div>
+        </div>
       </div>
       <template #footer>
         <el-button size="small" @click="uploadOpen = false">取消</el-button>
@@ -165,6 +203,8 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { listTopics, listSubTopics } from '../../composables/useTopics.js';
 // 共享"概览"弹窗组件（文档管理页 / 洞察页共用同一份美术与逻辑）
 import DocInfoDialog from '../../components/doc/DocInfoDialog.vue';
+// F4：解析预览与人工订正弹窗（跨页面复用件，放在 components/doc/）
+import DocPreviewDialog from '../../components/doc/DocPreviewDialog.vue';
 // 共享文档表格（el-table + el-pagination，洞察页文档 tab 也用它）
 import DocTable from '../../components/doc/DocTable.vue';
 // 抽取管线进度组件：上传成功后按 runId 轮询阶段，把"解析 → 抽取 → 入图"的进度画出来
@@ -279,6 +319,78 @@ const uploadHint = ref('');
 const uploadSuggestLoading = ref(false);
 // "开始上传"按钮的 loading：true 时按钮转圈，防止双击造成同一文件被重复入队两次
 const uploadSubmitting = ref(false);
+// 上传失败时的结构化诊断包（F7）：{reason, codes, message, hint}
+// 后端在失败响应里带 diagnostic 字段；没有它说明失败不是上游拒绝（磁盘满等），
+// 那时只显示 uploadHint 就够了。
+const uploadDiagnostic = ref(null);
+
+// ===== F4：解析预览与人工订正 =====
+// 预览弹窗开关
+const previewOpen = ref(false);
+// 预览请求进行中（弹窗内显示"正在解析预览…"并禁用按钮）
+const previewLoading = ref(false);
+// 预览返回的 Markdown（弹窗左侧预览 / 右侧编辑的初值）
+const previewMarkdown = ref('');
+// 预览返回的两道闸门报告：{ admission, fidelity, metrics, engine }
+const previewReports = ref(null);
+// 预览失败原因（红条展示；**不阻断上传** —— 预览只是可选的辅助步骤）
+const previewError = ref('');
+// 教师在弹窗里确认入库时带回来的订正稿（随后随 upload 提交为 markdownOverride）
+const confirmedMarkdown = ref('');
+// 上传时是否带上订正稿（false = 走原件直传路径）
+const useConfirmedMarkdown = ref(false);
+
+// 受支持的后缀白名单（带前导点，如 ['.docx', '.pdf']）
+//
+// 这份清单**不写死在前端**：后端从 LightRAG 的 /documents/supported_file_types
+// 取实际解析能力（受装了哪些解析引擎、什么 LIGHTRAG_PARSER 路由影响），
+// 前端只负责展示与预检。以前这里硬编码 '.docx/.pdf/.md/.txt'，
+// 装了 docling 之后界面还在说"暂不支持"，就是这个漂移。
+//
+// 取不到时用 null 表示"还不知道"，此时不做后缀预检（让后端裁决），
+// 而不是用一份可能过期的本地清单把合法的文件挡在门外。
+const supportedExtensions = ref(null);
+
+/**
+ * 支持格式的展示文案。
+ * 白名单还没拉到时显示一句中性提示。
+ * 注意：这里**不能**再写一份本地兜底清单（如 '.pdf / .docx / .md / .txt'）——
+ * 那正是本次改动要消灭的那份"可能过期的清单"：装了解析引擎后界面仍在说旧格式，
+ * 用户会以为不支持而放弃。拿不到就说"以后端为准"，让后端裁决。
+ */
+const supportedFormatsText = computed(() => {
+  if (!supportedExtensions.value || !supportedExtensions.value.length) {
+    return '范围以后端为准';
+  }
+  return supportedExtensions.value.join(' / ');
+});
+
+/**
+ * 文件选择器的 accept 属性值。
+ * 白名单未拉到时不设 accept（不过滤），让后端裁决。
+ */
+const supportedFormatsAccept = computed(() => {
+  if (!supportedExtensions.value || !supportedExtensions.value.length) return '';
+  return supportedExtensions.value.join(',');
+});
+
+/**
+ * 拉取后端的白名单。
+ * @returns {Promise<void>} 无返回值，失败时保持 null（跳过前端预检）
+ */
+async function loadSupportedExtensions() {
+  try {
+    const r = await fetch('/api/docs/supported-formats');
+    const j = await r.json();
+    // 后端返回 {ok, extensions:[...], engines:{...}}
+    if (j && j.ok && Array.isArray(j.extensions) && j.extensions.length) {
+      // 统一小写并保留后端给的顺序
+      supportedExtensions.value = j.extensions.map((e) => String(e).toLowerCase());
+    }
+  } catch (_) {
+    // 拉取失败：保持 null，预检跳过（后端仍会校验）
+  }
+}
 
 // 管线进度（上传后展示抽取阶段）
 // 后端 /api/upload 返回 runIds，这里取第一个展示。
@@ -292,6 +404,12 @@ function goBack() { router.push('/'); }
 
 /** 跳到日志中心 · 管线监控（运维视角：队列积压 + 全部任务进度）。 */
 function goPipeline() { router.push('/logs/pipeline'); }
+
+/**
+ * 跳到解析能力矩阵页（当前部署实际支持哪些后缀、各走哪条解析链路）。
+ * 新开页签：它是"查资料"的页面，不该把当前正在筛选的文档列表冲掉。
+ */
+function goParserCapability() { openTab('/parser/capability'); }
 
 // 打开文档详情页（新页签；用户要求"点击某个文件，可以跳转到详情"）
 // tab 可选：点击实体/关系/段落数字时带对应页签（DocDetailView ?tab= 约定）
@@ -524,6 +642,8 @@ async function openUpload() {
   uploadSuggest.value = '';
   // 清掉上一次的提示文案（成功/失败提示都不该跨次残留）
   uploadHint.value = '';
+  // 清掉上一次的失败诊断包（F7）：新一次上传不该看到旧文件的诊断
+  uploadDiagnostic.value = null;
   // 拉子主题列表
   uploadSubs.value = [];
   // 只有已知主题才值得拉子主题（无主题时下拉本来就是 disabled）
@@ -661,26 +781,178 @@ async function aiSuggestSubTopic() {
 
 /*
  * confirmUpload —— 上传主流程（弹窗"开始上传"）。
- * 顺序：必填校验 → 后缀白名单 → FormData 组装 → POST multipart → 展示管线 → 重拉列表。
+ * 顺序（F4）：必填校验 → 后缀白名单 → **解析预览** → FormData 组装 → POST multipart
+ *             → 展示管线 → 重拉列表。
  * 关键：任何一步失败都要把提示写在弹窗内（uploadHint），并把 uploadSubmitting 复位，
  * 否则按钮会永久禁用、用户只能刷新页面。
+ *
+ * F4 的预览步骤是**可选的**：预览失败（PDF 未配百度 Key、某格式不支持预览、
+ * 网络超时）时**不阻断上传** —— 只提示"预览不可用，是否仍直接上传？"，
+ * 用户确认后照常走原件上传路径。
  */
 async function confirmUpload() {
   // 主题/文件是必填，缺了直接在弹窗内提示（不 ElMessage，保持在弹窗上下文里）
   if (!uploadTopic.value) { uploadHint.value = '请选择主题'; return; }
   // 没选文件就提交会得到一个空 multipart，后端直接报错，不如前端先拦
   if (!uploadFile.value) { uploadHint.value = '请选择文件'; return; }
-  // 格式校验：后端解析器只认这四种，前端先拦一道省一次无效上传
+  // 格式校验：白名单读自后端（=LightRAG 实际解析能力），前端先拦一道省一次无效上传。
+  // 白名单还没拉到时跳过这一步——让后端裁决，而不是用一份可能过期的本地清单
+  // 把合法文件挡在门外。
   const name = uploadFile.value.name.toLowerCase();
-  // 转小写再比对后缀，避免 .PDF / .Docx 因大小写被误判为不支持
-  if (!name.endsWith('.docx') && !name.endsWith('.pdf') && !name.endsWith('.md') && !name.endsWith('.txt')) {
-    // 明确告知支持范围，减少用户反复试错
-    uploadHint.value = '暂不支持的格式，仅支持 .docx/.pdf/.md/.txt';
-    // 直接结束，不发起请求
-    return;
+  if (supportedExtensions.value && supportedExtensions.value.length) {
+    // 取最后一个点之后的后缀（含点）；没有点则视为无后缀
+    const dot = name.lastIndexOf('.');
+    const suffix = dot >= 0 ? name.slice(dot) : '';
+    // 后缀不在白名单就拦下
+    if (!supportedExtensions.value.includes(suffix)) {
+      // 明确告知当前支持范围，减少用户反复试错
+      uploadHint.value = '暂不支持的格式，当前支持：' + supportedFormatsText.value;
+      // 直接结束，不发起请求
+      return;
+    }
   }
+  // ===== F4 第 1 步：解析预览（只转换、不抽取）=====
+  // 预览成功 → 打开预览弹窗，等教师确认后才真正上传；
+  // 预览失败 → 问用户"仍直接上传吗？"，不阻断上传。
+  const previewOk = await runPreview();
+  // 预览失败且用户不坚持 → 回到上传弹窗，用户可以重试或换文件
+  if (!previewOk) return;
+  // 预览成功但教师还没确认（弹窗还开着）→ 先不上传，等确认事件回来
+  if (previewOpen.value) return;
+  // 走到这里说明：预览失败但用户选择直接上传，或预览已被取消
+  await doUpload();
+}
+
+/*
+ * runPreview —— 调 /api/docs/preview 拿转换后的 Markdown 与两份校验报告。
+ *
+ * 返回值语义：
+ *   true  —— 预览成功，弹窗已打开（此时 previewOpen=true，等教师确认）
+ *   false —— 预览失败，且用户**没有**选择直接上传（流程中止）
+ *
+ * 失败不阻断上传：PDF 未配百度 Key、某格式不支持预览、网络超时都会走到这里，
+ * 提示用户"预览不可用，是否仍直接上传？"后由用户决定。
+ */
+async function runPreview() {
+  // 预览进行中：弹窗先开着，让用户看到"正在解析预览…"
+  previewOpen.value = true;
+  previewLoading.value = true;
+  // 复位上一次的预览结果，避免旧内容闪一下
+  previewMarkdown.value = '';
+  previewReports.value = null;
+  previewError.value = '';
+  // 复位上一次的订正稿
+  confirmedMarkdown.value = '';
+  useConfirmedMarkdown.value = false;
+  try {
+    // 组 multipart：预览端点只收一个 file 字段
+    const fd = new FormData();
+    // 文件本体
+    fd.append('file', uploadFile.value);
+    // 调预览端点（后端再转给 LightRAG 的 /documents/preview）
+    const r = await fetch('/api/docs/preview', { method: 'POST', body: fd });
+    // 解析响应：ok / markdown / admission / fidelity / metrics / engine
+    const j = await r.json();
+    // 预览失败（后端已把上游的中文原因带回来）
+    if (!j || !j.ok) {
+      return await handlePreviewFailure(j && (j.error || j.message));
+    }
+    // 预览成功：把内容交给弹窗
+    previewMarkdown.value = j.markdown || '';
+    previewReports.value = {
+      admission: j.admission || null,
+      fidelity: j.fidelity || null,
+      metrics: j.metrics || null,
+      engine: j.engine || ''
+    };
+    // true：弹窗开着，等教师确认（confirmUpload 检测到 previewOpen 会停在这里）
+    return true;
+  // 网络异常（断网 / 后端 502）也走失败分支
+  } catch (e) {
+    return await handlePreviewFailure(e.message || String(e));
+  // 无论成败都要收掉 loading，否则弹窗永远停在"正在解析预览…"
+  } finally {
+    previewLoading.value = false;
+  }
+}
+
+/*
+ * handlePreviewFailure —— 预览失败的处理：**不阻断上传**。
+ *
+ * 问用户"预览不可用，是否仍直接上传？"：
+ *   - 确认 → 关掉预览弹窗、标记"直接上传"，返回 true 让流程继续；
+ *   - 取消 → 保留上传弹窗，返回 false 让流程中止（用户可重试或换文件）。
+ */
+async function handlePreviewFailure(reason) {
+  // 失败原因写在弹窗顶部红条里
+  previewError.value = '解析预览不可用：' + (reason || '未知原因');
+  // 按钮转圈结束（用户正在做决定）
+  previewLoading.value = false;
+  // try 包住 confirm：用户点"取消"时 confirm 会 reject，不接就是未捕获异常
+  let goDirect = false;
+  try {
+    // 二次确认框：说清"预览只是辅助步骤，上传本身可能仍可用"
+    await ElMessageBox.confirm(
+      '解析预览不可用（' + (reason || '未知原因') + '）。\n预览只是辅助步骤，上传本身可能仍然可用。\n是否仍直接上传？',
+      '预览失败',
+      // warning 图标 + 明确的按钮文案
+      { type: 'warning', confirmButtonText: '仍直接上传', cancelButtonText: '取消' }
+    );
+    // 用户点了"仍直接上传"
+    goDirect = true;
+  // 用户点了"取消" → Promise reject → 保持不upload
+  } catch { goDirect = false; }
+  if (goDirect) {
+    // 关掉预览弹窗（它的内容对用户没用了）
+    previewOpen.value = false;
+    // 标记"直接上传"：不带走订正稿
+    useConfirmedMarkdown.value = false;
+    // 提示一句，让用户知道发生了什么
+    uploadHint.value = '预览不可用，已按原文件直接上传';
+    // true：流程继续走真正的上传
+    return true;
+  }
+  // 关闭预览弹窗，回到上传弹窗
+  previewOpen.value = false;
+  // 提示留在上传弹窗里
+  uploadHint.value = '预览不可用，已取消上传：' + (reason || '未知原因');
+  // false：中止
+  return false;
+}
+
+/*
+ * onPreviewConfirm —— 教师在预览弹窗点了"确认入库"。
+ * 订正稿存进 confirmedMarkdown，标记要带走它，然后真正执行上传。
+ */
+function onPreviewConfirm(editedMarkdown) {
+  // 存订正稿（后续随 upload 作为 markdownOverride 提交）
+  confirmedMarkdown.value = editedMarkdown || '';
+  // 标记"带上订正稿"
+  useConfirmedMarkdown.value = true;
+  // 真正执行上传
+  doUpload();
+}
+
+/*
+ * onPreviewCancel —— 教师在预览弹窗点了"取消"。
+ * 不上传，把用户带回上传弹窗（他可以改成"直接上传"或换个文件）。
+ */
+function onPreviewCancel() {
+  // 标记不带订正稿
+  useConfirmedMarkdown.value = false;
+  // 提示留在上传弹窗里
+  uploadHint.value = '已取消预览，未上传';
+}
+
+/*
+ * doUpload —— 真正执行上传（FormData 组装 → POST /api/docs/upload → 展示管线 → 重拉列表）。
+ * 从 confirmUpload 里拆出来，是因为 F4 引入了一个"等用户确认"的中间步骤。
+ */
+async function doUpload() {
   // 按钮进入 loading 态防重复点击（双击会重复入队两个任务）
   uploadSubmitting.value = true;
+  // 复位上一次失败的诊断：新一轮上传不该带着旧的诊断包
+  uploadDiagnostic.value = null;
   // 上传是网络 + 文件 IO，异常路径多，必须整体兜住
   try {
     // 浏览器上传文件的标准做法：FormData 会自动设置 multipart/form-data + boundary
@@ -693,12 +965,20 @@ async function confirmUpload() {
     // 前端兜底：下拉为空时用「其他」；万一连「其他」都拿不到（老数据），
     // 不传也行 —— 后端 upload 端点会自己 ensureSystemSubTopic 兜底，双保险。
     if (uploadSubTopic.value) fd.append('subTopicId', uploadSubTopic.value);
+    // F4：带上人工订正后的 Markdown。后端会把它单独存成 .md 对象，
+    // 抽取链路改读这一份（.md 走 native 引擎，最保真），原件仍完整保留。
+    if (useConfirmedMarkdown.value && confirmedMarkdown.value) {
+      // 字段名与后端 upload 端点的 @RequestParam("markdownOverride") 一致
+      fd.append('markdownOverride', confirmedMarkdown.value);
+    }
     // 发起 multipart 上传；await 挂起直到后端接收并返回入队结果
     const r = await fetch('/api/docs/upload', { method: 'POST', body: fd });
-    // 解析入队结果：ok / runId / note / error 都在 body 里，HTTP 200 也可能表示失败
+    // 解析入队结果：ok / runId / note / error / diagnostic 都在 body 里，HTTP 200 也可能表示失败
     const j = await r.json();
     // j.ok 为 false 说明后端校验/入库失败，文件没有入队，留在弹窗让用户重试
     if (!j.ok) {
+      // F7：后端带回了结构化诊断（原因码 + 中文说明 + 修复建议），单独渲染一块
+      if (j.diagnostic) uploadDiagnostic.value = j.diagnostic;
       // 把后端给的具体原因回显，避免用户只看到"上传失败"四个字
       uploadHint.value = '上传失败：' + (j.error || '');
       // 提前 return，后面的收起弹窗与刷新都不能执行
@@ -727,6 +1007,9 @@ async function confirmUpload() {
   } finally {
     // 复位上传按钮 loading，否则失败后按钮永久禁用
     uploadSubmitting.value = false;
+    // 复位订正稿标记：下一次上传不该带着上一次的订正稿
+    useConfirmedMarkdown.value = false;
+    confirmedMarkdown.value = '';
   }
 }
 
@@ -1046,6 +1329,9 @@ async function pollIngest(trackId) {
 onMounted(async () => {
   // 先拉主题下拉（筛选条渲染依赖它）
   await loadTopics();
+  // 拉上传格式白名单（读自后端 = LightRAG 实际解析能力）
+  // 不 await：白名单只影响上传弹窗的提示与预检，不该拖慢首屏
+  loadSupportedExtensions();
   // 接受 URL 参数预选主题/子主题（从 TopicView "文档管理" 按钮带过来的）
   // route.query 是响应式对象：在 <script setup> 顶层拿一次即可（本页不监听 query 变化）
   const rq = route.query;
@@ -1196,6 +1482,27 @@ onMounted(async () => {
   font-size: 12px; color: #1f6feb; background: #dbeafe;
   border-radius: 6px; padding: 8px 12px; line-height: 1.5;
 }
+/* 上传失败的诊断包（F7）：原因码 + 中文说明 + 修复建议 */
+.up-diag {
+  font-size: 12px; line-height: 1.7;
+  background: var(--el-color-danger-light-9);
+  border: 1px solid var(--el-color-danger-light-5);
+  border-radius: 6px; padding: 10px 12px;
+}
+.up-diag-title { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+/* 原因码：等宽字体，机器可读的那一串 */
+.up-diag-code {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-weight: 700; color: var(--el-color-danger);
+  background: var(--el-color-danger-light-8);
+  border-radius: 4px; padding: 1px 6px;
+}
+/* 中文说明 */
+.up-diag-msg { color: var(--el-color-danger-dark-2); font-weight: 600; }
+/* 修复建议：橙色，与"哪里错了"区分开 */
+.up-diag-hint { margin-top: 4px; color: #b45309; }
+/* 全部原因码 */
+.up-diag-codes { margin-top: 4px; font-size: 11px; color: #64748b; }
 /* 「其他」选项右侧的"默认"小标签 */
 .up-sub-tag {
   float: right; margin-left: 12px;

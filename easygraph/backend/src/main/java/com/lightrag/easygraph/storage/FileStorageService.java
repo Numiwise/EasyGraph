@@ -81,6 +81,9 @@ import java.net.URI;
 import java.security.MessageDigest;
 // Instant —— UTC 时间戳类型，与数据库 timestamp 列对应，避免时区歧义
 import java.time.Instant;
+
+// StandardCharsets：订正稿按 UTF-8 编码写入对象存储
+import java.nio.charset.StandardCharsets;
 // LocalDate —— 只含日期的类型，用于生成 yyyyMM 形式的 object key 前缀
 import java.time.LocalDate;
 // DateTimeFormatter —— 日期格式化器，把 LocalDate 格式化成 "yyyyMM" 字符串
@@ -443,6 +446,70 @@ public class FileStorageService {
         // 兜底 catch 分支的右花括号
         }
     // read 方法的右花括号
+    }
+
+    /**
+     * 存一份"人工订正后的 Markdown"（F4），返回它的 object key。
+     *
+     * <p>与 {@link #store} 的区别：{@code store} 插一行台账（一个新的文件
+     * 记录），本方法**只放字节、不插行** —— 订正内容是"这份已上传文件的
+     * 附属产物"，它的台账指针写在 {@code topic_file.markdown_path} 上。
+     *
+     * <p>对象 key 固定以 {@code .md} 结尾：抽取链路会把这份字节按 Markdown
+     * 交给 LightRAG（native 引擎），标题层级 / 表格 / 公式都还在，是最保真的
+     * 入队路径；而 {@code .md} 后缀也是 LightRAG 路由规则识别 native 引擎的
+     * 依据。
+     *
+     * @param topicId  主题 id（key 前缀，做主题隔离）
+     * @param baseName 原始文件名（不含扩展名，用作订正稿的文件名主干）
+     * @param markdown 订正后的 Markdown 文本（UTF-8）
+     * @return object key（写进 topic_file.markdown_path）
+     */
+    // 私有方法：写订正稿到 S3，返回 object key
+    public String storeCorrectedMarkdown(String topicId, String baseName, String markdown) {
+        // 空内容没有意义：调用方应在上传前就拦掉
+        if (markdown == null || markdown.isBlank()) {
+            // 抛运行时异常：调用方据此判定"没有订正内容"，走原始文件路径
+            throw new IllegalArgumentException("订正后的 Markdown 内容为空");
+        }
+        // 文件名主干清洗（复用 store 的同一套规则）+ 固定 .md 后缀
+        String stem = sanitize(baseName == null || baseName.isBlank() ? "document" : baseName);
+        // 去掉原扩展名：原名可能是 "教材.pdf"，订正稿叫 "教材.md"
+        int dot = stem.lastIndexOf('.');
+        if (dot > 0) stem = stem.substring(0, dot);
+        // 月份分桶 + UUID 前缀，与 store 的 key 结构保持一致（便于清理策略统一）
+        String yyyymm = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyyMM"));
+        // 最终 key：主题隔离 + 月份分桶 + 随机前缀 + "<原名>.md"
+        String objectKey = topicId + "/" + yyyymm + "/" + UUID.randomUUID() + "_" + stem + ".md";
+        // 上传失败必须抛：台账指向不存在的对象比上传失败更糟
+        try {
+            // putObject：把订正稿整体写成一个对象
+            s3.putObject(PutObjectRequest.builder()
+                    // 目标桶：与原件同一个桶
+                    .bucket(s3Bucket)
+                    // 目标对象键
+                    .key(objectKey)
+                    // 统一按二进制流存，下载时按扩展名判断真实类型
+                    .contentType("application/octet-stream")
+                    // 请求参数组装完毕
+                    .build(),
+                    // 请求体：UTF-8 字节
+                    RequestBody.fromBytes(markdown.getBytes(StandardCharsets.UTF_8)));
+        // 捕获 S3 上传异常（网络中断、桶不存在、权限不足、配额超限等）
+        } catch (S3Exception e) {
+            // 上传失败必须抛：不能出现"订正稿没存上但台账写了 key"的悬空记录
+            log.error("[FileStorageService] 订正稿 S3 上传失败：{}", e.getMessage());
+            // 包装成运行时异常上抛，调用方据此把上传请求判失败
+            throw new RuntimeException("S3 上传失败: " + e.getMessage(), e);
+        // catch 块结束
+        }
+        // 记录落库结果与字节数，便于对照
+        log.info("[FileStorageService] 存人工订正 Markdown：{} ({} bytes)",
+                // 日志参数：object key、字节数
+                objectKey, markdown.getBytes(StandardCharsets.UTF_8).length);
+        // 返回 object key
+        return objectKey;
+    // storeCorrectedMarkdown 方法的右花括号
     }
 
     /** 暴露 S3 客户端（导入原文等场景需要"只放字节不插行"）。 */

@@ -132,6 +132,11 @@ class ParseResult:
     # purge parse-stage cache — there is no chunk llm_cache_list at parse
     # time to carry them.
     smartheading_llm_cache_ids: list[str] | None = None
+    # Validation reports produced during the parse (currently the fidelity
+    # gate's report under the ``"fidelity"`` key).  JSON-serializable
+    # dicts only — the pipeline persists them verbatim onto
+    # ``doc_status.metadata["validation"]`` so the API can serve them.
+    validation_reports: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -149,6 +154,8 @@ class ParseResult:
             out["parse_warnings"] = self.parse_warnings
         if self.smartheading_llm_cache_ids:
             out["smartheading_llm_cache_ids"] = self.smartheading_llm_cache_ids
+        if self.validation_reports:
+            out["validation_reports"] = self.validation_reports
         return out
 
 

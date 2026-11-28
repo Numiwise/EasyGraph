@@ -52,18 +52,25 @@ def _chunk_id(c: dict[str, Any]) -> str:
 
 # RRF 聚合：按 chunk_id 合并同一片段的多次命中，用名次而非分数来融合各路证据
 def _rrf_aggregate(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """llm_rerank 第 1 步：按 chunk_id 聚合 4 路候选，并计算 RRF 分。"""
-    # 在 langgraph 流程里的位置：llm_rerank 步骤的第一小步（merge_dedup 之后）
-    #
-    # 原理（RRF，Reciprocal Rank Fusion）：同一条 chunk 被多路召回是相关性信号——
-    # 它分别在 3 条路的第 1、2、5 名，就贡献 1/(60+1) + 1/(60+2) + 1/(60+5)；
-    # 只被一路召回则只加一份。比"分数取最大"更稳：各路 score 的量纲
-    # （cosine / BM25 / 图谱权重）根本不可比，只有名次是可比的。
-    #
-    # 出错后果：无 id 的脏数据丢弃（无法与 reranker 返回的 index 对账）。
+    """llm_rerank 第 1 步：按 chunk_id 聚合各路候选，并计算 RRF 分。
+
+    在 langgraph 流程里的位置：llm_rerank 步骤的第一小步（merge_dedup 之后）。
+
+    原理（RRF，Reciprocal Rank Fusion）：同一条 chunk 被多路召回是相关性信号——
+    它分别在 3 条路的第 1、2、5 名，就贡献 1/(60+1) + 1/(60+2) + 1/(60+5)；
+    只被一路召回则只加一份。比"分数取最大"更稳：各路 score 的量纲
+    （cosine / BM25 / 图谱权重）根本不可比，只有名次是可比的。
+
+    关键前提：候选必须携带"被哪几路命中、各路名次多少"。
+    merge_node 去重时会把这些信息折叠进 _hits 字段；
+    若 _hits 缺失（直接调用本函数的老路径），退化为单路 _rank/_recall_label，
+    此时 RRF 仍是常数——所以调用方必须先过 merge_node。
+
+    出错后果：无 id 的脏数据丢弃（无法与 reranker 返回的 index 对账）。
+    """
     # chunk_id -> 聚合结果（dict 保序：首次出现序即 tie-break 顺序）
     agg: dict[str, dict[str, Any]] = {}
-    # 逐条遍历 4 路召回拼起来的候选池（同一条 chunk 会出现多次）
+    # 逐条遍历候选池（merge_node 已去重，同一 chunk 只会出现一次）
     for c in chunks:
         # 取业务 id；缺失则说明这条无法参与聚合，直接丢弃
         cid = _chunk_id(c)
@@ -71,12 +78,15 @@ def _rrf_aggregate(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not cid:
             # 直接进入下一条候选
             continue
-        # 当前 chunk 所属路（如 recall_graph_mix），由 multi_recall 节点标注
-        label = c.get("_recall_label", "")
-        # 该路内的名次，由 multi_recall 节点标注
-        rank = c.get("_rank")
-        # 类型兜底：名次缺失或不是 int 时按 0 名算（等价于"该路只有它一条"）
-        rank = rank if isinstance(rank, int) else 0
+
+        # 取命中信息：优先用 merge_node 折叠出的 _hits（可能多路），
+        # 缺失时退化为单路 _recall_label + _rank
+        hits = c.get("_hits")
+        if not isinstance(hits, list) or not hits:
+            # 单路兜底：从扁平字段拼一个命中项
+            label = str(c.get("_recall_label") or "")
+            rank = c.get("_rank")
+            hits = [{"label": label, "rank": rank if isinstance(rank, int) else 0}]
 
         # 先看这条 chunk_id 是否已经聚合过
         cur = agg.get(cid)
@@ -90,12 +100,21 @@ def _rrf_aggregate(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
             cur["_recall_labels"] = []
             # 放进聚合表，后续同 id 命中都往这条记录上合并
             agg[cid] = cur
-        # 多路命中：来源去重后记录（日志/前端可展示"证据来自哪几路"）
-        if label and label not in cur["_recall_labels"]:
-            # 同一路重复命中不重复记，只追加新出现的路
-            cur["_recall_labels"].append(label)
-        # 累加 RRF 分：名次越靠前（rank 越小）贡献越大
-        cur["_rrf"] += 1.0 / (RRF_K + rank + 1)
+
+        # 逐个命中路累加 RRF 分：名次越靠前（rank 越小）贡献越大
+        for h in hits:
+            if not isinstance(h, dict):
+                continue
+            label = str(h.get("label") or "")
+            rank = h.get("rank")
+            # 类型兜底：名次缺失或不是 int 时按 0 名算（等价于"该路只有它一条"）
+            rank = rank if isinstance(rank, int) else 0
+            # 多路命中：来源去重后记录（日志/前端可展示"证据来自哪几路"）
+            if label and label not in cur["_recall_labels"]:
+                # 同一路重复命中不重复记，只追加新出现的路
+                cur["_recall_labels"].append(label)
+            # 累加 RRF 分
+            cur["_rrf"] += 1.0 / (RRF_K + rank + 1)
 
     # RRF 降序：多路命中且名次靠前的 chunk 排前面，作为送 reranker 的初排顺序
     return sorted(agg.values(), key=lambda x: x["_rrf"], reverse=True)

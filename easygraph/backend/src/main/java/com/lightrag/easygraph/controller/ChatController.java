@@ -198,6 +198,60 @@ public class ChatController {
     }
 
     /**
+     * POST /api/chat/rewrite —— 提问润色（把口语化提问改写成更适合检索的问句）。
+     *
+     * 请求：{ "question": "这个咋配" }
+     * 响应：{ ok: true, rewritten: "如何配置该功能" }
+     *
+     * 在问答链路里的位置：前端输入框点"润色优化"按钮时调用，
+     * 改写后的文本回填输入框，由用户确认后再发起检索——
+     * 本方法只改措辞，不替用户做提问决策，也不消耗检索预算。
+     */
+    @PostMapping("/rewrite")
+    public Map<String, Object> rewrite(@RequestBody Map<String, Object> body) {
+        // 用 LinkedHashMap 构造响应：保留插入顺序，前端拿到的 JSON 字段顺序稳定
+        Map<String, Object> resp = new LinkedHashMap<>();
+        // 整段包 try：LLM 调用可能抛异常，统一在末尾兜底成 ok=false
+        try {
+            // 请求体为 null 的防御：客户端发来字面量 null 时 @RequestBody 会绑定成 null，
+            // 直接 body.getOrDefault(...) 就是 NPE。统一兜成空 Map。
+            Map<String, Object> safeBody = body == null ? Map.of() : body;
+            // 取原始提问：getOrDefault 防 key 缺失抛 NPE；trim 去掉前后空白
+            String question = String.valueOf(safeBody.getOrDefault("question", "")).trim();
+            // 空提问直接短路：没有可润色的内容，也不该白跑一次 LLM
+            if (question.isEmpty()) {
+                resp.put("ok", false);
+                resp.put("error", "问题不能为空");
+                return resp;
+            }
+            // 内层 try 只包 LLM 调用：失败文案要具体，和外层的未知异常区分开
+            try {
+                // 提示词与清洗都在 llm-service（prompts/question_rewrite.txt）
+                String rewritten = llmService.rewriteQuestion(question);
+                // null 防御：某些 LLM 客户端在异常路径返回 null 而非抛异常
+                rewritten = rewritten == null ? "" : rewritten.trim();
+                // 标记本次调用成功
+                resp.put("ok", true);
+                // 回传润色后的问句，前端直接塞回输入框
+                resp.put("rewritten", rewritten);
+            // 捕获 LLM 异常：转成 ok=false 返回，不让整个接口 500
+            } catch (Exception ex) {
+                resp.put("ok", false);
+                // 异常消息可能是 null：直接拼会变成 "AI 润色失败：null"，给个兜底文案
+                resp.put("error", "AI 润色失败：" + (ex.getMessage() == null
+                        ? ex.getClass().getSimpleName() : ex.getMessage()));
+                return resp;
+            }
+        // 外层兜底：未知异常统一转成 ok=false
+        } catch (Exception e) {
+            resp.put("ok", false);
+            // 异常消息可能是 null（有些异常没带 message），直接透传会让前端显示 "null"
+            resp.put("error", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+        }
+        return resp;
+    }
+
+    /**
      * POST /api/chat —— 同步问答。
      *
      * 请求：POST /api/chat?topicId=xxx&subTopicId=yyy&topicIds=a,b,c
@@ -225,24 +279,27 @@ public class ChatController {
             @RequestParam(name = "topicIds", required = false) java.util.List<String> topicIds,
             // 方法参数收尾：@RequestBody 把 JSON 请求体整体绑定为 Map
             @RequestBody Map<String, Object> body) {
+        // 请求体为 null 的防御：客户端发来字面量 null 时 @RequestBody 绑定成 null，
+        // 直接 body.get(...) 就是 NPE。统一兜成空 Map（后续按缺省值走）。
+        Map<String, Object> safeBody = body == null ? Map.of() : body;
         // 从 body 取字段（mode 默认 mix；conversationId 允许 query/body 传）
-        String query = str(body.get("query"));
+        String query = str(safeBody.get("query"));
         // 取 mode：缺省时用 mix（LightRAG 的混合检索，兼顾实体与关系）
-        String mode = str(body.getOrDefault("mode", "mix"));
+        String mode = str(safeBody.getOrDefault("mode", "mix"));
         // 取自定义 system prompt：为空时纯 LLM 通道回落到默认提示词
-        String system = str(body.get("system"));
+        String system = str(safeBody.get("system"));
         // 用户可调参数：与流式端点同一套默认值与范围
-        int historyTurns = intInRange(body.get("historyTurns"), DEFAULT_HISTORY_TURNS, 0, 20);
+        int historyTurns = intInRange(safeBody.get("historyTurns"), DEFAULT_HISTORY_TURNS, 0, 20);
         // 采样温度：同步调试端点也尊重用户设置
-        double temperature = doubleInRange(body.get("temperature"), DEFAULT_TEMPERATURE, 0.0, 1.5);
+        double temperature = doubleInRange(safeBody.get("temperature"), DEFAULT_TEMPERATURE, 0.0, 1.5);
         // Top-K：同步端点不生成答案，这里只解析以便回显与后续扩展
-        int topK = intInRange(body.get("topK"), DEFAULT_TOP_K, 1, 20);
+        int topK = intInRange(safeBody.get("topK"), DEFAULT_TOP_K, 1, 20);
         // body 也允许传 conversationId 覆盖 query param
-        Object cidObj = body.get("conversationId");
+        Object cidObj = safeBody.get("conversationId");
         // 显式判空：只有请求体真的带了 conversationId 才覆盖查询参数
         if (cidObj != null) conversationId = String.valueOf(cidObj);
         // body 也允许传 topicIds 数组
-        Object tidsObj = body.get("topicIds");
+        Object tidsObj = safeBody.get("topicIds");
         // 数组型 topicIds 用于跨主题提问，需先确认类型再做强制转换
         if (tidsObj instanceof java.util.List) {
 // 注解，为类、方法或字段提供元数据
@@ -344,7 +401,8 @@ public class ChatController {
                 // 标记失败
                 resp.put("ok", false);
                 // 透传错误说明，前端可直接展示给用户
-                resp.put("error", e.getMessage());
+                // 异常消息可能是 null（有些异常没带 message），直接透传会让前端显示 "null"
+                resp.put("error", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
             // 结束 catch 块：纯 LLM 通道兜底完成
             }
             // 纯 LLM 通道到此结束，直接返回，不再进入检索逻辑
@@ -357,13 +415,33 @@ public class ChatController {
             // 说明：本端点（/api/chat）定位是"仅检索"——前端用它拉实体/关系画证据图。
             // 因此这里只做召回 + 主题过滤，不生成答案；生成走 /api/chat/stream。
             // 跨主题：singleWorkspace 在 application.yml 配为 all_topics（lightrag 大图）
-            TopicScopeService.Scope scope = topicScope.resolve(topicIds);
-            // 发起召回：这里只是搭好调用链，真正执行要等下面 block() 把 Mono 拉起来
-            Map<String, Object> data = lightrag
-                    // 纯召回：only_need_context=true，LightRAG 不调 LLM
-                    .queryContext(singleWorkspace, query, mode, recallHistory(history), 60, 60)
-                    // 链式收尾：block() 把 Mono 拉成阻塞结果，同步端点必须等它返回
-                    .block();
+            // 子主题过滤：选了子主题时在主题白名单之上做收窄（与流式端点同构）
+            TopicScopeService.Scope scope = topicScope.resolve(topicIds, effectiveSubTopicId(topicIds, subTopicId));
+            // BM25 分流：与流式端点共用同一份归一化逻辑（PROJECT_GUIDE §7.6 要求两者同构）。
+            //   纯 bm25      → 完全跳过 LightRAG（召回由 llm-service 的 BM25 完成）；
+            //   xxx_bm25     → 剥掉 _bm25 后缀再交给 LightRAG（mix_bm25→mix、naive_bm25→naive）。
+            //   不做剥离的话，"naive_bm25" 会落到 SingleLightragClient.normalizeMode 的
+            //   default 分支被兜成 "mix"，语义从"纯原文"悄悄变成"图谱+向量"。
+            RetrievalMode rm = resolveRetrievalMode(mode);
+            // 纯 bm25 模式：LightRAG 不参与召回，这里给一个空内层数据
+            Map<String, Object> data;
+            // 变量声明结束
+            if (rm.bm25Only()) {
+            // if 体开始
+                // 空内层数据：实体/关系/命中块全为空，由 llm-service 的 BM25 节点补齐
+                data = new java.util.LinkedHashMap<>();
+            // if 体结束
+            } else {
+            // else 体开始：常规模式才打 LightRAG
+                // 发起召回：这里只是搭好调用链，真正执行要等下面 block() 把 Mono 拉起来
+                data = lightrag
+                        // 纯召回：only_need_context=true，LightRAG 不调 LLM
+                        // mode 传剥离后的 baseMode（xxx_bm25 → xxx），保证 LightRAG 收到合法模式
+                        .queryContext(singleWorkspace, query, rm.baseMode(), recallHistory(history), 60, 60)
+                        // 链式收尾：block() 把 Mono 拉成阻塞结果，同步端点必须等它返回
+                        .block();
+            // else 体结束
+            }
 
             // 标记本次请求成功
             resp.put("ok", true);
@@ -468,7 +546,8 @@ public class ChatController {
             // 标记失败，前端仍能拿到 HTTP 200 + ok=false
             resp.put("ok", false);
             // 透传错误说明，便于前端提示或排查
-            resp.put("error", e.getMessage());
+            // 异常消息可能是 null（有些异常没带 message），直接透传会让前端显示 "null"
+            resp.put("error", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
         // 结束 catch 块：检索通道异常兜底完成
         }
         // 返回组装好的同步响应
@@ -511,24 +590,27 @@ public class ChatController {
             @RequestParam(name = "topicIds", required = false) java.util.List<String> topicIds,
             // 参数列表收尾：请求体 JSON 绑定为 Map，含 query/mode/system 等字段
             @RequestBody Map<String, Object> body) {
+        // 请求体为 null 的防御：客户端发来字面量 null 时 @RequestBody 绑定成 null，
+        // 直接 body.get(...) 就是 NPE。统一兜成空 Map（后续按缺省值走）。
+        Map<String, Object> safeBody = body == null ? Map.of() : body;
         // 取参（mode 默认 mix）
-        String query = str(body.get("query"));
+        String query = str(safeBody.get("query"));
         // 取 mode：缺省 mix，决定走纯 LLM / 精确匹配 / LightRAG 检索
-        String mode = str(body.getOrDefault("mode", "mix"));
+        String mode = str(safeBody.getOrDefault("mode", "mix"));
         // 取自定义 system prompt（仅纯 LLM 通道使用）
-        String system = str(body.get("system"));
+        String system = str(safeBody.get("system"));
         // 用户可调参数：历史轮数 / 温度 / 最终证据条数；越界统一夹到合法区间
-        int historyTurns = intInRange(body.get("historyTurns"), DEFAULT_HISTORY_TURNS, 0, 20);
+        int historyTurns = intInRange(safeBody.get("historyTurns"), DEFAULT_HISTORY_TURNS, 0, 20);
         // 温度允许 0~1.5：0 最稳定，1.5 最发散；RAG 默认 0.3
-        double temperature = doubleInRange(body.get("temperature"), DEFAULT_TEMPERATURE, 0.0, 1.5);
+        double temperature = doubleInRange(safeBody.get("temperature"), DEFAULT_TEMPERATURE, 0.0, 1.5);
         // Top-K：最终送进提示词的片段条数，1~20 足够覆盖
-        int topK = intInRange(body.get("topK"), DEFAULT_TOP_K, 1, 20);
+        int topK = intInRange(safeBody.get("topK"), DEFAULT_TOP_K, 1, 20);
         // body 也可传 conversationId
-        Object cidObj = body.get("conversationId");
+        Object cidObj = safeBody.get("conversationId");
         // 有则覆盖查询参数，允许前端只用 JSON 传会话 id
         if (cidObj != null) conversationId = String.valueOf(cidObj);
         // body 也可传 topicIds 数组
-        Object tidsObj = body.get("topicIds");
+        Object tidsObj = safeBody.get("topicIds");
         // 先判类型再强转，避免 ClassCastException
         if (tidsObj instanceof java.util.List) {
 // 注解，为类、方法或字段提供元数据
@@ -810,17 +892,19 @@ public class ChatController {
                 // 推一帧阶段帧：前端步骤条立刻点亮"解析主题范围"，用户能看见管线在动
                 sink.next(stageFrame(PipelineStage.PREPARING, "解析主题范围", "java"));
                 // 把"勾了哪些主题"翻译成允许的 chunk / 实体 / 关系范围，后面过滤都靠它
-                TopicScopeService.Scope scope = topicScope.resolve(topicIds);
+                // 子主题过滤：选了子主题时在主题白名单之上做收窄（与同步端点 chat() 同构）
+                TopicScopeService.Scope scope = topicScope.resolve(topicIds, effectiveSubTopicId(topicIds, subTopicId));
 
                 // ---- 2) LightRAG 召回（只召回）----
                 // BM25 相关模式：xxx_bm25 先映射回 LightRAG 基础模式；纯 bm25 完全跳过 LightRAG
-                boolean bm25Only = "bm25".equalsIgnoreCase(mode);
-                boolean bm25Mode = mode != null && mode.toLowerCase().contains("bm25");
-                String baseMode = mode;
-                if (bm25Mode && !bm25Only && baseMode.toLowerCase().endsWith("_bm25")) {
-                    // naive_bm25 → naive，mix_bm25 → mix
-                    baseMode = baseMode.substring(0, baseMode.length() - 5);
-                }
+                // （归一化逻辑与同步端点 chat() 共用同一份，见 resolveRetrievalMode）
+                RetrievalMode rm = resolveRetrievalMode(mode);
+                // 纯 bm25（关键词直查，不查图谱）
+                boolean bm25Only = rm.bm25Only();
+                // 是否含 bm25 的模式（含纯 bm25 与各种 xxx_bm25）
+                boolean bm25Mode = rm.bm25Mode();
+                // 剥离后的 LightRAG 基础模式（xxx_bm25 → xxx）
+                String baseMode = rm.baseMode();
                 // 纯关键词模式不走 LightRAG：召回由 llm-service 的 BM25 完成
                 Map<String, Object> inner;
                 if (bm25Only) {
@@ -870,6 +954,36 @@ public class ChatController {
                 // 子管道内部：过滤 → 合并 → 重排 → 拼提示词 → 流式生成，并逐帧回报进度。
                 // 这样"过滤/合并/重排/生成"只有一份实现（Python），Java 不重复造轮子。
                 boolean scoped = !scope.unrestricted;
+                // 选了子主题、但该子主题下白名单全空 = 该子主题确实没有任何可用内容。
+                //   典型场景：选了一个还没放文档的子主题，或它的映射回填失败。
+                //   此时直接诚实回答，不调 LLM —— 否则模型会拿着空证据凭空编一个答案。
+                //   只在子主题维度生效：主题级路径的既有行为保持不变（见下面那条兜底）。
+                if (scoped && scope.subTopicId != null && !scope.subTopicId.isBlank()
+                        && scope.docMd5s.isEmpty()
+                        && scope.entityKeys.isEmpty() && scope.relationKeys.isEmpty()) {
+                    // 兜底话术：明确告诉用户"这个子图下没有内容"，而不是让模型凭空编答案
+                    String msg = "所选子主题下没有可检索的内容，无法回答该问题。";
+                    // 把这句兜底话术写进累积器，保证落库的答案与推给前端的完全一致
+                    acc.append(msg);
+                    // 作为 delta 帧推给前端，用户看到的是一条正常的回答气泡
+                    sink.next(frame("delta", msg, singleWorkspace, null, null));
+                    // 进度条跳到"保存结果"，让用户知道流程没有卡住，而是正常收尾
+                    answerPipeline.stage(runId, PipelineStage.PERSISTING, "保存结果");
+                    // 即便没有真实答案，也要把这条问答写进会话与 trace，日志页才查得到
+                    String qaId = persistAndTrace(convId, topicId, subTopicId, query, acc.toString(), mode,
+                            // 参数续行：实体 / 关系 / 引用 / 命中块，一并写进 qa_trace 供日志页回看
+                            finalEntities, finalRelations, finalRefs, finalChunks);
+                    // 标记管线正常结束，前端进度条收绿
+                    answerPipeline.finish(runId);
+                    // 发结束帧，前端据此收尾流式气泡、解除输入框禁用
+                    // 顺带回带 qaId：前端"看 AI 走过的图"按钮靠它拼 /graph?topicId=xxx&qaTraceId=yyy
+                    sink.next(streamEndFrame(singleWorkspace, qaId));
+                    // 关闭 Flux，SSE 连接才会真正断开；漏了这一步前端会一直等
+                    sink.complete();
+                    // 直接返回，后面的子管道调用一行都不用跑
+                    return;
+                // if (白名单全空) 分支结束：范围为空时不进入子管道
+                }
                 // 极端情况：严格模式下召回结果为空 → 不调 LLM，直接诚实回答
                 //   带 bm25 的模式例外：LightRAG 可以没有召回，BM25 仍可能有命中，交给子管道判断
                 if (!bm25Mode && scoped && rawChunks.isEmpty() && rawEntities.isEmpty() && rawRelations.isEmpty()) {
@@ -882,13 +996,14 @@ public class ChatController {
                     // 进度条跳到"保存结果"，让用户知道流程没有卡住，而是正常收尾
                     answerPipeline.stage(runId, PipelineStage.PERSISTING, "保存结果");
                     // 即便没有真实答案，也要把这条问答写进会话与 trace，日志页才查得到
-                    persistAndTrace(convId, topicId, subTopicId, query, acc.toString(), mode,
+                    String qaId = persistAndTrace(convId, topicId, subTopicId, query, acc.toString(), mode,
                             // 参数续行：实体 / 关系 / 引用 / 命中块，一并写进 qa_trace 供日志页回看
                             finalEntities, finalRelations, finalRefs, finalChunks);
                     // 标记管线正常结束，前端进度条收绿
                     answerPipeline.finish(runId);
                     // 发结束帧，前端据此收尾流式气泡、解除输入框禁用
-                    sink.next(frame("stream_end", null, singleWorkspace, null, null));
+                    // 顺带回带 qaId：前端"看 AI 走过的图"按钮靠它拼 /graph?qaTraceId=xxx
+                    sink.next(streamEndFrame(singleWorkspace, qaId));
                     // 关闭 Flux，SSE 连接才会真正断开；漏了这一步前端会一直等
                     sink.complete();
                     // 直接返回，后面的子管道调用一行都不用跑
@@ -912,7 +1027,10 @@ public class ChatController {
                         // 用户可调：采样温度 + 最终证据条数（Python 重排时按 top_k 截断）
                         temperature, topK,
                         // 本次模式与工作区：Python 侧据此决定是否追加 BM25 关键词召回
-                        mode, singleWorkspace).toIterable()) {
+                        mode, singleWorkspace,
+                        // 本次生效的子主题 id（空 = 只做主题级过滤）：
+                        // 白名单已在 Java 侧收窄，这里传 id 只为了让子管道标注阶段并对 BM25 命中做同样口径的收窄
+                        scope.subTopicId).toIterable()) {
                     // 把子管道吐的一行 NDJSON 文本解析成 JSON 节点；坏帧会抛异常走统一错误处理
                     JsonNode n = mapper.readTree(line);
                     // 取出帧类型，后面按类型分派处理
@@ -1011,13 +1129,14 @@ public class ChatController {
                 // 推阶段帧：让前端进度条走到最后一格，而不是停在"生成回答"
                 sink.next(stageFrame(PipelineStage.PERSISTING, "会话与问答留痕已保存", "java"));
                 // 会话消息 + qa_trace 一次写全，便于日志页回看本轮证据
-                persistAndTrace(convId, topicId, subTopicId, query, acc.toString(), mode,
+                String qaId = persistAndTrace(convId, topicId, subTopicId, query, acc.toString(), mode,
                         // 参数续行：实体 / 关系 / 引用 / 命中块
                         finalEntities, finalRelations, finalRefs, finalChunks);
                 // 管线收尾置为完成，前端轮询才会停下
                 answerPipeline.finish(runId);
                 // 补 stream_end 帧：前端据此关掉打字机、解除输入框禁用
-                sink.next(frame("stream_end", null, singleWorkspace, null, null));
+                // 顺带回带 qaId：前端"看 AI 走过的图"按钮靠它拼 /graph?qaTraceId=xxx
+                sink.next(streamEndFrame(singleWorkspace, qaId));
                 // 关流：不关的话 SSE 连接要挂到超时才断，用户侧表现为"一直在转圈"
                 sink.complete();
             // 统一兜底：召回、重排、生成任一步抛错都落到这里
@@ -1148,6 +1267,29 @@ public class ChatController {
         // 返回干净列表；空结果也不会是 null，调用方可以直接 size()
         return out;
     // asList 方法结束
+    }
+
+    /**
+     * effectiveSubTopicId —— 算出本次检索真正生效的子主题 id。
+     *
+     * 规则：
+     *   - 没传子主题 → 返空串（只做主题级过滤，行为与旧版一致）；
+     *   - 跨主题提问（勾了多个主题）→ 返空串：子主题从属于单个主题，
+     *     跨主题时按子主题收窄会裁掉其它主题的内容，语义上不成立。
+     *
+     * 同步端点 chat() 与流式端点 chatStream() 都调它，保证两端行为同构。
+     *
+     * @param topicIds   本次参与检索的主题 id 列表
+     * @param subTopicId 前端传来的子主题 id（可空）
+     * @return 真正生效的子主题 id（空串 = 不按子主题过滤）
+     */
+    private static String effectiveSubTopicId(List<String> topicIds, String subTopicId) {
+        // 没传子主题：不过滤子主题
+        if (subTopicId == null || subTopicId.isBlank()) return "";
+        // 跨主题：子主题归属不明确，退化成只做主题级过滤
+        if (topicIds != null && topicIds.size() > 1) return "";
+        // 单主题（且至少有一个）：按子主题收窄
+        return subTopicId.trim();
     }
 
     /**
@@ -1298,7 +1440,7 @@ public class ChatController {
     }
 
     /** 落库：会话消息 + qa_trace（失败只告警，不影响已生成的答案）。 */
-    private void persistAndTrace(String convId, String topicId, String subTopicId,
+    private String persistAndTrace(String convId, String topicId, String subTopicId,
                                  // 参数续行：本轮问题与完整答案
                                  String query, String answer, String mode,
                                  // 参数续行：检索产物：实体
@@ -1326,13 +1468,15 @@ public class ChatController {
         // trace 与消息互不影响，各自独立 try
         try {
             // 把问题、答案、模式与四类检索产物写进 qa_trace，日志页据此复现整轮问答
-            qaTraceService.record(convId, topicId, subTopicId, query, answer, mode,
+            return qaTraceService.record(convId, topicId, subTopicId, query, answer, mode,
                     // 续行：实体 / 关系 / 引用 / 命中块
                     entities, relations, refs, chunks);
         // trace 写库失败的兜底：日志页会少一条记录，但回答已经交付
         } catch (Exception e) {
             // trace 写失败只告警：缺少这条记录会让日志页查不到本轮，但不影响回答
             log.warn("[ChatController] qa_trace 写库失败: {}", e.getMessage());
+            // 写失败 → 没有 qa_id 可回传
+            return null;
         // trace 写库的 try/catch 结束
         }
     // persistAndTrace 方法结束
@@ -1386,6 +1530,34 @@ public class ChatController {
         // 返回构造好的帧对象
         return f;
         // 结束 frame 方法体：一个可直接被 WebFlux 序列化成 SSE data 行的 Map
+    }
+
+    /**
+     * stream_end 帧工厂 —— 额外回带本轮问答的 qa_id。
+     *
+     * <p>为什么需要：前端每条 AI 回答下方有个"📍 看 AI 走过的图"按钮，
+     * 点击后要跳到 {@code /graph?topicId=xxx&qaTraceId=yyy}。这个 qaTraceId
+     * 就是 qa_trace 表的主键，只有落库那一刻才生成 —— 所以必须在
+     * stream_end 帧里回带，前端才能拿到它。
+     *
+     * @param workspace workspace 标签
+     * @param qaId      本轮 qa_trace 主键（写库失败时为 null，此时不带该字段）
+     */
+    // 私有静态方法：构造 stream_end 帧
+    private static Map<String, Object> streamEndFrame(String workspace, String qaId) {
+    // 方法体开始
+        // 先用通用工厂造出基础帧
+        Map<String, Object> f = frame("stream_end", null, workspace, null, null);
+        // 有 qaId 才加字段：没有就不塞 null，前端按"字段不存在"处理更省事
+        if (qaId != null && !qaId.isBlank()) {
+        // if 体开始
+            // 回带 qaId：前端据此拼"看 AI 走过的图"的跳转地址
+            f.put("qaId", qaId);
+        // if 体结束
+        }
+        // 返回帧对象
+        return f;
+    // 方法体结束
     }
 
     /** error 帧工厂（按错误码渲染，前端按 audience 决定展示谁）。 */
@@ -1553,6 +1725,65 @@ public class ChatController {
         // 结束 catch 块：消息落库兜底完成
         }
         // 结束 persistPair 方法体：user + ai 两条消息已尝试写入
+    }
+
+    /**
+     * 检索模式归一化的结果。
+     *
+     * @param bm25Only 是否纯关键词模式（不查图谱，LightRAG 完全不参与）
+     * @param bm25Mode 是否属于"带 bm25"的模式族（纯 bm25 或 xxx_bm25）
+     * @param baseMode 剥离 {@code _bm25} 后缀后的 LightRAG 基础模式
+     */
+    // record：不可变值对象，一次归一化产出一份，三处判定共用
+    public record RetrievalMode(boolean bm25Only, boolean bm25Mode, String baseMode) {
+    // record 体结束
+    }
+
+    /**
+     * resolveRetrievalMode —— 把前端传来的 mode 归一化成"该怎么召回"。
+     *
+     * <p>为什么必须抽成静态方法：同步端点 {@code chat()} 与流式端点
+     * {@code chatStream()} 必须<b>同构</b>（PROJECT_GUIDE §7.6）。此前只有流式端点
+     * 做了 BM25 分流，同步端点把原始 mode 直接丢给
+     * {@code SingleLightragClient.normalizeMode}，而它的 switch 不认 {@code _bm25}：
+     * {@code naive_bm25} 落进 {@code default -> "mix"}，语义从"纯原文"悄悄变成
+     * "图谱+向量"；{@code bm25} 模式也没跳过 LightRAG，白白发一次请求。
+     * 两处各写一份逻辑必然漂移 —— 这里只留一份，两端共用。
+     *
+     * <p>判定口径（大小写不敏感，与 Python 侧 {@code "bm25" in mode.lower()} 对齐）：
+     * <ul>
+     *   <li>{@code bm25}      → bm25Only=true，baseMode 保持 "bm25"（LightRAG 不参与）；</li>
+     *   <li>{@code mix_bm25}  → bm25Mode=true，baseMode="mix"；</li>
+     *   <li>{@code naive_bm25}→ bm25Mode=true，baseMode="naive"；</li>
+     *   <li>其它             → bm25Mode=false，baseMode 原样透传。</li>
+     * </ul>
+     *
+     * @param mode 前端传来的原始模式（可为 null）
+     * @return 归一化结果
+     */
+    // 静态方法：纯函数，同步 / 流式两端共用
+    private static RetrievalMode resolveRetrievalMode(String mode) {
+    // 方法体开始
+        // 空模式按 mix 处理（与 normalizeMode 的兜底一致）
+        String raw = (mode == null || mode.isBlank()) ? "mix" : mode.trim();
+        // 统一小写：大小写不敏感，避免 "Mix_BM25" 这类写法被判成非 BM25 模式
+        String lower = raw.toLowerCase();
+        // 纯关键词模式：mode 就是 "bm25"
+        boolean only = "bm25".equals(lower);
+        // 含 bm25 的模式族：名字里带 bm25（含纯 bm25 本身）
+        boolean isBm25 = lower.contains("bm25");
+        // 基础模式：默认就是原值
+        String base = raw;
+        // 带 _bm25 后缀且不是纯 bm25 时，剥掉后缀（naive_bm25 → naive、mix_bm25 → mix）
+        if (isBm25 && !only && lower.endsWith("_bm25")) {
+        // if 体开始
+            // 去掉末尾 5 个字符 "_bm25"
+            base = raw.substring(0, raw.length() - 5);
+        // if 体结束
+        }
+        // 返回归一化结果
+        return new RetrievalMode(only, isBm25, base);
+    // 方法体结束
     }
 
     /**

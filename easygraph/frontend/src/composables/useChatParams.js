@@ -2,7 +2,7 @@
  * useChatParams —— 对话生成参数（历史轮数 / 温度 / Top-K）的默认值、校验与持久化。
  *
  * 为什么单独抽一个 composable：
- *   1) 两个问答页（QueryView、QueryViewChat）都要用同一套默认值与范围；
+ *   1) 问答页（QueryView）要用同一套默认值与范围；
  *   2) 默认值属于产品约定（行业常见值），集中一处方便后续统一调整；
  *   3) 用户改过的参数要跨刷新保留，统一在这里读写 localStorage。
  *

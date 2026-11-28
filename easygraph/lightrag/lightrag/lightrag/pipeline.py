@@ -43,11 +43,14 @@ from lightrag.constants import (
     FULL_DOCS_FORMAT_LIGHTRAG,
     FULL_DOCS_FORMAT_PENDING_PARSE,
     FULL_DOCS_FORMAT_RAW,
+    FAILURE_DIAGNOSTIC_METADATA_KEY,
     KG_PURGE_METADATA_KEY,
     KG_WRITE_STATE_GRAPH_MUTATION_STARTED,
     KG_WRITE_STATE_METADATA_KEY,
     KG_WRITE_STATE_PRE_GRAPH,
     PARSED_DIR_NAME,
+    PARSER_FALLBACK_METADATA_KEY,
+    VALIDATION_REPORTS_METADATA_KEY,
 )
 from lightrag.exceptions import (
     ChunkBlockMatchError,
@@ -92,6 +95,11 @@ from lightrag.parser.routing import (
     parser_suffix,
     resolve_file_parser_directives,
     resolve_stored_document_parser_engine,
+)
+from lightrag.parser.validate.failure import (
+    FailureStage,
+    build_failure_diagnostic,
+    classify_parse_failure,
 )
 from lightrag.utils import (
     CacheData,
@@ -403,6 +411,55 @@ def _warn_content_budget_structurally_starved(
     )
 
 
+def _stage_failure_metadata(
+    error: BaseException,
+    stage_label: str,
+    *,
+    engine: str | None = None,
+) -> dict[str, Any]:
+    """把某个阶段的失败翻译成结构化诊断字段（F7）。
+
+    ``stage_label`` 是流水线自己的阶段名（``parse`` / ``extract`` /
+    ``merge``），映射到 :class:`FailureStage` 的同名字段——两套名字
+    刻意保持一致，映射表因此只是一次直查。
+
+    返回的三个键（``failure_stage`` / ``failure_reason`` /
+    ``failure_codes``）与 ``error_type`` / ``error_stage`` 同属"本次尝试"，
+    重试时会被自动清除。
+
+    第四个键 ``failure_diagnostic`` 是完整的诊断包（阶段 / 原因 / 说明 /
+    修复建议 / 证据），它跨状态跃迁存活（见
+    ``_DOC_STATUS_METADATA_CARRY_OVER_KEYS``）：FAILED 之后还要能查到
+    "当初为什么失败、该怎么修"。
+    """
+    # 阶段名 → FailureStage（未知阶段归到 parse）
+    stage = _STAGE_LABEL_TO_FAILURE_STAGE.get(stage_label, FailureStage.PARSE)
+    # 结构化异常直接采信自己的字段；普通异常按消息前缀尽力归类
+    failure_stage, failure_reason, failure_codes = classify_parse_failure(
+        error, stage=stage
+    )
+    return {
+        "failure_stage": failure_stage.value,
+        "failure_reason": failure_reason,
+        "failure_codes": list(failure_codes),
+        # 完整诊断包：把"失败在哪一层 / 为什么 / 怎么办"变成机器可读的结构
+        FAILURE_DIAGNOSTIC_METADATA_KEY: build_failure_diagnostic(
+            error,
+            stage=stage,
+            engine=engine,
+        ),
+    }
+
+
+#: 流水线阶段名 → :class:`FailureStage`。两套名字刻意一致，映射表因此是直查。
+_STAGE_LABEL_TO_FAILURE_STAGE: dict[str, FailureStage] = {
+    "parse": FailureStage.PARSE,
+    "analyze": FailureStage.ANALYZE,
+    "extract": FailureStage.EXTRACT,
+    "merge": FailureStage.MERGE,
+}
+
+
 def _call_source_file_resolver(
     owner: Any,
     file_path: str,
@@ -673,6 +730,7 @@ class _PipelineMixin:
         chunk_options: dict | list[dict] | None = None,
         admission_token: str | None = None,
         from_scan: bool = False,
+        validation_reports: dict[str, Any] | None = None,
     ) -> str:
         """
         Pipeline for Processing Documents
@@ -741,6 +799,13 @@ class _PipelineMixin:
                 forwarded as a defence-in-depth bypass so an unexpected
                 scan-owned write inside the classification window is
                 allowed through.  External callers must leave this False.
+            validation_reports: the admission / fidelity reports produced by the
+                validation gates, keyed by gate name (``"admission"`` /
+                ``"fidelity"``).  They are stamped onto
+                ``doc_status.metadata["validation_reports"]`` at enqueue so the
+                API can serve them to the user — a report nobody can read is a
+                report that never happened.  ``None`` means "no gate ran"
+                (e.g. the scan path).
 
         Returns:
             str: tracking ID for monitoring processing status
@@ -1058,6 +1123,12 @@ class _PipelineMixin:
             # so the per-doc parameters are frozen even when ``F``
             # (default) is used.
             content_data["chunk_options"] = _chunk_options_at(index)
+            if validation_reports:
+                # The admission / fidelity reports ride the enqueue so they
+                # land on ``doc_status.metadata`` at birth.  They are the
+                # only explanation a user can get for why a document was
+                # flagged, so they must be persisted with the row itself.
+                content_data["validation_reports"] = validation_reports
             contents[doc_id] = content_data
 
         # ``ids`` outranks ``docs_format`` by design: explicit ids mark the
@@ -1128,6 +1199,14 @@ class _PipelineMixin:
             source_file = _read_source_file(content_data)
             if source_file:
                 metadata["source_file"] = source_file
+            validation_reports_payload = content_data.get("validation_reports")
+            if validation_reports_payload:
+                # The admission / fidelity reports are the ONLY explanation a
+                # user can get for why a document was flagged.  Persisting them
+                # at BIRTH means the report survives even when the document
+                # never reaches PROCESSED (a fidelity rejection is exactly
+                # that case).
+                metadata[VALIDATION_REPORTS_METADATA_KEY] = validation_reports_payload
             if metadata:
                 base["metadata"] = metadata
             return base
@@ -4382,6 +4461,32 @@ class _PipelineMixin:
                     if not isinstance(status_doc_w.metadata, dict):
                         status_doc_w.metadata = {}
                     status_doc_w.metadata["parse_warnings"] = parse_warnings_payload_w
+                    # F9：解析引擎降级记录同时写进**专用**的 metadata 键。
+                    # 它不能只藏在 parse_warnings 里：parse_warnings 是给引擎
+                    # 放杂项警告的地方（会被 smart-heading 审计分流），而
+                    # "百度解析失败，已自动改用本地 docling 引擎"是一条**结构化
+                    # 事实**（from / to / category / notice），API 与前端要能
+                    # 直接读到它。
+                    fallback_payload_w = parse_warnings_payload_w.get("parser_fallback")
+                    if isinstance(fallback_payload_w, dict):
+                        status_doc_w.metadata[PARSER_FALLBACK_METADATA_KEY] = (
+                            fallback_payload_w
+                        )
+
+                # Mirror the validation reports (admission / fidelity) onto the
+                # in-memory status_doc so every later upsert carries them
+                # through ``doc_status_transition_metadata``.  These reports
+                # are the ONLY explanation a user can get for why a document
+                # was flagged — a document whose fidelity gate refused it never
+                # reaches PROCESSED, so losing the report here would hide the
+                # reason exactly when it matters.
+                validation_reports_w = parsed_data_w.get("validation_reports")
+                if validation_reports_w:
+                    if not isinstance(status_doc_w.metadata, dict):
+                        status_doc_w.metadata = {}
+                    status_doc_w.metadata[VALIDATION_REPORTS_METADATA_KEY] = (
+                        validation_reports_w
+                    )
 
                 # Mirror raw-bundle cache-hit flag from mineru/docling; cache-
                 # miss runs (including parse_native, which has no cache
@@ -4685,6 +4790,13 @@ class _PipelineMixin:
                 # ANALYZING forever.
                 logger.error(f"Analyze worker failed: {e}")
                 try:
+                    # F7: 多模态分析阶段的失败也要留下结构化诊断
+                    # （阶段=analyze，用户据此知道"不是解析没成，是分析没成"）。
+                    analyze_failure_extra = _stage_failure_metadata(e, "analyze")
+                    # 截断记录可能为 None（没有截断就没有），先归一成 dict 才能展开
+                    truncation_extra = (
+                        self._analyze_truncation_metadata_extra(parsed_data_w) or {}
+                    )
                     await self._upsert_doc_status_transition(
                         ctx=ctx,
                         doc_id=doc_id_w,
@@ -4697,9 +4809,10 @@ class _PipelineMixin:
                         # them over on every exit, and only this transition
                         # can make them durable — the doc never reaches the
                         # process stage's terminal writes.
-                        metadata_extra=self._analyze_truncation_metadata_extra(
-                            parsed_data_w
-                        ),
+                        metadata_extra={
+                            **truncation_extra,
+                            **analyze_failure_extra,
+                        },
                     )
                 except Exception as upsert_err:
                     # Mirror _parse_worker: log instead of swallowing so a
@@ -6039,6 +6152,16 @@ class _PipelineMixin:
         )
 
         failed_chunks_list, failed_chunks_count = failed_chunks_snapshot
+        # F7：给抽取/合并阶段的失败也补上结构化诊断
+        # （failure_stage / failure_reason / failure_codes + 完整诊断包）。
+        # stage_label 已经是这一层自己的名字（parse / extract / merge），
+        # 直接映射到 FailureStage——用户据此知道"是解析没成"还是"是抽取没成"。
+        failure_extra = _stage_failure_metadata(
+            error,
+            stage_label,
+            engine=doc_status_field(status_doc, "metadata", {}).get("parse_engine"),
+        )
+        merged_metadata = {**(metadata_extra or {}), **failure_extra}
         await self._upsert_doc_status_transition(
             ctx=ctx,
             doc_id=doc_id,
@@ -6050,7 +6173,7 @@ class _PipelineMixin:
                 "chunks_count": failed_chunks_count,
                 "chunks_list": failed_chunks_list,
             },
-            metadata_extra=metadata_extra,
+            metadata_extra=merged_metadata,
         )
 
     # ============================================================

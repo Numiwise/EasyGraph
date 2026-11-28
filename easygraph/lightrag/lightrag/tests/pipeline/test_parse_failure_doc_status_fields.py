@@ -35,9 +35,11 @@ from lightrag import LightRAG
 from lightrag.base import DocStatus
 from lightrag.constants import (
     DOC_STATUS_CONTENT_SUMMARY_MAX_LENGTH,
+    FAILURE_DIAGNOSTIC_METADATA_KEY,
     FULL_DOCS_FORMAT_PENDING_PARSE,
 )
 from lightrag.parser import registry
+from lightrag.parser.validate.failure import FailureStage, ParseFailure
 from lightrag.utils import EmbeddingFunc, Tokenizer, compute_mdhash_id
 from lightrag.utils_pipeline import doc_status_parse_failure_fields
 
@@ -436,6 +438,78 @@ async def test_raw_document_failure_keeps_real_summary(tmp_path, monkeypatch):
         assert status["metadata"]["error_type"] == "file_extraction_error"
         assert status["metadata"]["error_stage"] == "parse"
     finally:
+        await rag.finalize_storages()
+
+
+@pytest.mark.asyncio
+async def test_failed_document_keeps_the_structured_diagnosis(tmp_path, monkeypatch):
+    """A FAILED document must carry the structured diagnosis (F7).
+
+    The diagnosis is the only machine-readable answer to "which layer failed,
+    why, and what should the operator do".  It has to survive the transition
+    into FAILED — that transition is exactly where the flat failure fields
+    are written, so the nested package must land there too.
+    """
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    monkeypatch.setenv("INPUT_DIR", str(input_dir))
+
+    class _BoomParser:
+        engine_name = "boomengine"
+
+        async def parse(self, ctx):
+            raise ParseFailure(
+                stage=FailureStage.CONVERSION,
+                reason="mdconv 转换失败：不支持的压缩格式",
+                codes=["UNSUPPORTED_FORMAT"],
+                engine="boomengine",
+                message="mdconv 转换失败：不支持的压缩格式",
+                hint="请确认文件结构完整，或改用其它解析引擎重试。",
+            )
+
+    fake_mod = types.ModuleType("_test_diag_parser_mod")
+    fake_mod.BoomParser = _BoomParser
+    monkeypatch.setitem(sys.modules, "_test_diag_parser_mod", fake_mod)
+    registry.register_parser(
+        registry.ParserSpec(
+            engine_name="boomengine",
+            impl="_test_diag_parser_mod:BoomParser",
+            suffixes=frozenset({"txt"}),
+            queue_group="native",
+        )
+    )
+    rag = await _build_rag(tmp_path)
+    try:
+        source_path = input_dir / "doc.txt"
+        source_path.write_text("some body")
+        await rag.apipeline_enqueue_documents(
+            "",
+            file_paths=str(source_path),
+            docs_format=FULL_DOCS_FORMAT_PENDING_PARSE,
+            parse_engine="boomengine",
+        )
+        doc_id = compute_mdhash_id("doc.txt", prefix="doc-")
+
+        await rag.apipeline_process_enqueue_documents()
+
+        status = await rag.doc_status.get_by_id(doc_id)
+        assert status["status"] == DocStatus.FAILED
+        metadata = status["metadata"]
+        # 诊断包落在 doc_status 上，随 FAILED 跃迁存活
+        diagnostic = metadata[FAILURE_DIAGNOSTIC_METADATA_KEY]
+        assert diagnostic["stage"] == "conversion"
+        assert diagnostic["stageLabel"] == "结构化转换"
+        assert diagnostic["reason"] == "UNSUPPORTED_FORMAT"
+        assert diagnostic["codes"] == ["UNSUPPORTED_FORMAT"]
+        assert diagnostic["hint"]
+        # 平铺字段与诊断包说的是同一件事，字段值必须一致
+        assert metadata["failure_stage"] == diagnostic["stage"]
+        assert metadata["failure_reason"] == diagnostic["message"]
+    finally:
+        registry._REGISTRY.pop("boomengine", None)
+        registry._INSTANCE_CACHE.pop(
+            ("boomengine", "_test_diag_parser_mod:BoomParser"), None
+        )
         await rag.finalize_storages()
 
 

@@ -73,8 +73,15 @@ import reactor.core.publisher.Mono;
 
 // Map：响应体统一用 Map 承接，避免为每个端点写 DTO
 import java.util.Map;
+
+// LinkedHashMap：保持字段插入顺序，让序列化后的 JSON 字段顺序稳定
+import java.util.LinkedHashMap;
 // ConcurrentHashMap：baseUrl → WebClient 的缓存表需被多线程并发访问
 import java.util.concurrent.ConcurrentHashMap;
+// Duration：超时时长（10 秒）
+import java.time.Duration;
+// WebClientResponseException：非 2xx 响应时 WebClient 抛出的异常，响应体里带着上游的中文 detail
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 
 /**
  * LightRAG HTTP 胶水。
@@ -102,6 +109,10 @@ public class LightRagClient {
     @Value("${lightrag.single-base-url:http://lightrag-server:9621}")
     // 注入进来的 LightRAG 根地址：建 WebClient、拼完整 URL 都以它为前缀
     private String singleBaseUrl;
+    // 单例 LightRAG 的 workspace 名（与 LightRAG 容器的 WORKSPACE 一致）
+    @Value("${lightrag.single-workspace:all_topics}")
+    // 注入进来的 workspace：只读文档类端点要带上它，否则可能落到默认 workspace 去查
+    private String singleWorkspace;
 
     /**
      * 暴露 baseUrl 缓存表给调试端点用。
@@ -233,7 +244,9 @@ public class LightRagClient {
                 // 发请求：这个端点是同步受理，返回体里通常只有状态与 track_id
                 .retrieve()
                 // 解成 Map 交给调用方取 track_id
-                .bodyToMono(Map.class);
+                .bodyToMono(Map.class)
+                // 上游拒绝时把中文 detail 抢救出来（与 uploadFile 同一套错误翻译）
+                .onErrorMap(this::mapUpstreamError);
     // uploadText 方法结束
     }
 
@@ -244,6 +257,7 @@ public class LightRagClient {
      *   - MultipartBodyBuilder 拼 [form field "file" + 文件内容]
      *   - 匿名 ByteArrayResource 覆写 getFilename() 返回原始名
      *   - BodyInserters.fromMultipartData(...) 转成 multipart body
+     *   - onErrorMap 把上游的中文 detail 捞出来（否则只剩 "400 Bad Request"）
      */
     public Mono<Map> uploadFile(String baseUrl, String workspace, String filename, byte[] content) {
         // 1) 拼 multipart body
@@ -267,8 +281,189 @@ public class LightRagClient {
                 // 发请求：文件大时这里会等上传完，超时未配会一直挂着占线程
                 .retrieve()
                 // 解成 Map：返回体里的 track_id 是后续查 doc_id 的唯一线索
-                .bodyToMono(Map.class);
+                .bodyToMono(Map.class)
+                // 把上游拒绝时的中文 detail 抢救出来：
+                // 准入校验被拒、文件过大、同名冲突……这些 LightRAG 都写在 detail 里，
+                // 而 retrieve() 默认抛的异常只带 "400 Bad Request" 一句干话。
+                .onErrorMap(this::mapUpstreamError);
     // uploadFile 方法结束
+    }
+
+    /**
+     * POST /documents/preview —— 只转换、不抽取的解析预览（F4）。
+     *
+     * <p>LightRAG 侧跑的是与抽取链路**同一套**转换器与两道闸门，但停在
+     * 转换结束的位置：不跑 LLM 抽取、不写图谱、不写 doc_status、不落 sidecar。
+     * 返回转换后的 Markdown（供人工订正）+ 准入 / 保真两份报告 + 转换指标。
+     *
+     * <p>失败语义：
+     *   - 上游 400（文件本身不合格 / 转换失败）→ {@link LightRagUpstreamException}，
+     *     上层据此返回"这份文件不能上传"；
+     *   - 上游 503（本部署缺百度密钥等能力）→ 同样是 {@link LightRagUpstreamException}，
+     *     但状态码不同，前端据此提示"可以跳过预览直接上传"。
+     *
+     * @param baseUrl  LightRAG 根地址
+     * @param filename 原始文件名（后缀与 hint 决定用哪个转换器）
+     * @param content  文件字节
+     * @return Mono&lt;Map&gt;，订阅后拿到上游 JSON
+     */
+    public Mono<Map> previewFile(String baseUrl, String filename, byte[] content) {
+        // 1) 拼 multipart body（与 uploadFile 同一套写法）
+        MultipartBodyBuilder mb = new MultipartBodyBuilder();
+        // part 名必须是 "file"：上游按这个字段名取文件，改名会 422
+        mb.part("file", new ByteArrayResource(content) {
+            // 匿名子类覆写 getFilename()：multipart 需要文件名才能组装
+            @Override public String getFilename() { return filename; }
+        });
+        // 2) 发起请求
+        return clientFor(baseUrl).post()
+                // 固定路径 /documents/preview
+                .uri(uriBuilder -> uriBuilder.path("/documents/preview").build())
+                // 显式设 multipart，否则 WebClient 用 application/json
+                .contentType(MediaType.MULTIPART_FORM_DATA)
+                // BodyInserters 转成 WebClient 能发的 body
+                .body(BodyInserters.fromMultipartData(mb.build()))
+                // 发请求：PDF 在线解析可能耗时，放宽超时
+                .retrieve()
+                // 解成 Map：markdown / admission / fidelity / metrics 都在里面
+                .bodyToMono(Map.class)
+                // 30s 超时：PDF 走百度在线解析可能较慢，但也不能无限占线程。
+                // 超时后前端会提示"预览不可用，是否仍直接上传？"，不阻断上传。
+                .timeout(Duration.ofSeconds(30))
+                // 上游拒绝时把中文 detail 抢救出来（保留 400/503 的状态码）
+                .onErrorMap(this::mapUpstreamError);
+    // previewFile 方法结束
+    }
+
+    /**
+     * GET /documents/{doc_id}/validation —— 读取文档的校验报告（准入 / 保真）。
+     *
+     * <p>LightRAG 侧这两份报告落在 {@code doc_status.metadata["validation_reports"]}
+     * 下（键为 {@code "admission"} / {@code "fidelity"}），由这个端点原样吐出。
+     *
+     * <p>失败语义：
+     *   - 上游 404（LightRAG 里没有这篇文档）→ 抛 {@link LightRagUpstreamException}，
+     *     上层据此返回"没有报告"，而不是 500；
+     *   - 网络不可达 / 超时 → 同样抛异常，上层据此走降级态。
+     *
+     * @param baseUrl LightRAG 根地址
+     * @param docId   LightRAG 侧文档 id（形如 {@code doc-<md5>}）
+     * @return Mono<Map>，订阅后拿到上游 JSON
+     */
+    public Mono<Map> validationReport(String baseUrl, String docId) {
+        // docId 为空就没必要发请求：直接给一个空 Mono（调用方订阅后拿到 null）
+        if (docId == null || docId.isBlank()) return Mono.empty();
+        // 发 GET /documents/{doc_id}/validation
+        return clientFor(baseUrl).get()
+                // 路径模板里的 {doc_id} 由 build(docId) 填成真实值
+                .uri(uriBuilder -> uriBuilder.path("/documents/{doc_id}/validation").build(docId))
+                // 带上 workspace：LightRAG 按它选数据分区，不带会落到默认分区去查
+                .header("LIGHTRAG-WORKSPACE", singleWorkspace)
+                // 发请求
+                .retrieve()
+                // 解成 Map：admission / fidelity 两份报告都在里面
+                .bodyToMono(Map.class)
+                // 10s 超时：校验报告是低频查询，卡住时不该占住请求线程
+                .timeout(Duration.ofSeconds(10))
+                // 上游 404 / 5xx 都转成结构化异常，保留中文 detail
+                .onErrorMap(this::mapUpstreamError);
+    // validationReport 方法结束
+    }
+
+    /**
+     * GET /documents/{doc_id}/diagnosis —— 读取文档的失败诊断包。
+     *
+     * <p>与 {@link #validationReport(String, String)} 的分工：validation 端点回答
+     * "两道闸门**发现了什么**"（准入 / 保真报告）；本端点回答"这次**为什么失败、
+     * 该怎么办**"——失败阶段（admission / conversion / fidelity / parse /
+     * analyze / extract / merge）、原因码、可读说明与**修复建议**。
+     *
+     * <p>失败语义与 validationReport 一致：
+     *   - 上游 404 → 抛 {@link LightRagUpstreamException}，上层据此按"没有诊断"处理；
+     *   - 网络不可达 / 超时 → 同样抛异常，上层据此走降级态。
+     *
+     * @param baseUrl LightRAG 根地址
+     * @param docId   LightRAG 侧文档 id（形如 {@code doc-<md5>}）
+     * @return Mono<Map>，订阅后拿到上游 JSON
+     */
+    public Mono<Map> diagnosisReport(String baseUrl, String docId) {
+        // docId 为空就没必要发请求：直接给一个空 Mono（调用方订阅后拿到 null）
+        if (docId == null || docId.isBlank()) return Mono.empty();
+        // 发 GET /documents/{doc_id}/diagnosis
+        return clientFor(baseUrl).get()
+                // 路径模板里的 {doc_id} 由 build(docId) 填成真实值
+                .uri(uriBuilder -> uriBuilder.path("/documents/{doc_id}/diagnosis").build(docId))
+                // 带上 workspace：LightRAG 按它选数据分区，不带会落到默认分区去查
+                .header("LIGHTRAG-WORKSPACE", singleWorkspace)
+                // 发请求
+                .retrieve()
+                // 解成 Map：stage / stageLabel / reason / suggestions 都在里面
+                .bodyToMono(Map.class)
+                // 10s 超时：诊断是低频查询，卡住时不该占住请求线程
+                .timeout(Duration.ofSeconds(10))
+                // 上游 404 / 5xx 都转成结构化异常，保留中文 detail
+                .onErrorMap(this::mapUpstreamError);
+    // diagnosisReport 方法结束
+    }
+
+    /**
+     * mapUpstreamError —— 把 WebClient 的异常翻译成 {@link LightRagUpstreamException}。
+     *
+     * <p>为什么不能直接抛原始异常：{@code WebClientResponseException.getMessage()}
+     * 只有 "400 Bad Request from POST http://..." 这种干话，LightRAG 写在响应体
+     * 里的中文 detail（"文件校验未通过：……（EMPTY_FILE）"）就丢了，
+     * 用户只看到一句没头没尾的英文。
+     *
+     * <p>这里做三件事：
+     *   1) 取出原始响应体；
+     *   2) 从 JSON 里抽 {@code detail} 字段（LightRAG 的 FastAPI 错误约定）；
+     *   3) 包装成 {@link LightRagUpstreamException} 抛出去。
+     *
+     * <p>非 HTTP 异常（超时 / 连接失败）原样透传：它们没有"上游说辞"可捞，
+     * 包一层只会丢掉原有的异常类型信息。
+     */
+    // 私有方法：上游错误翻译
+    private Throwable mapUpstreamError(Throwable e) {
+        // 只处理"上游明确拒绝"这一类：其它异常（超时、连接失败）原样抛
+        if (!(e instanceof WebClientResponseException)) return e;
+        // 取出响应异常
+        WebClientResponseException wce = (WebClientResponseException) e;
+        // 原始响应体（可能是空串）
+        String body = wce.getResponseBodyAsString();
+        // 从响应体里抽 detail：FastAPI 的错误约定是 {"detail": "..."}
+        String detail = extractDetail(body);
+        // 包成结构化异常：状态码 + 原始响应体 + detail 全部留住
+        return new LightRagUpstreamException(wce.getStatusCode().value(), body, detail, wce.getMessage());
+    // mapUpstreamError 方法结束
+    }
+
+    /**
+     * extractDetail —— 从 FastAPI 风格的错误 JSON 里抽 {@code detail} 字段。
+     *
+     * <p>LightRAG 的所有 HTTPException 都是 {@code {"detail": "中文说明"}}；
+     * 但也有端点会返回别的形状（数组、嵌套对象），所以这里抽不到就返回 null，
+     * 由调用方退回原始异常消息，绝不因为解析失败而丢响应体。
+     */
+    // 私有静态方法：从 JSON 文本里取 detail 字段
+    @SuppressWarnings("unchecked")
+    private static String extractDetail(String body) {
+        // 空响应体没什么可抽的
+        if (body == null || body.isBlank()) return null;
+        // try 包住解析：非 JSON 响应（HTML 错误页、纯文本）不应让流程崩掉
+        try {
+            // 用 Jackson 把响应体解成 Map
+            Map<String, Object> m = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readValue(body, Map.class);
+            // detail 必须是字符串才是可读说明
+            Object d = m.get("detail");
+            // 是字符串就返回它
+            return d instanceof String ? (String) d : null;
+        // 解析失败：返回 null，调用方会用原始响应体兜底
+        } catch (Exception ignored) {
+            return null;
+        // catch 结束
+        }
+    // extractDetail 方法结束
     }
 
     /** GET /documents —— workspace 文件清单。 */
@@ -282,6 +477,29 @@ public class LightRagClient {
                 // 解成 Map（通常里面有 documents 数组与 status_summary）
                 .bodyToMono(Map.class);
     // listDocuments 方法结束
+    }
+
+    /**
+     * GET /documents/supported_file_types —— 服务端实际支持的上传格式白名单。
+     *
+     * <p>这是**格式白名单的唯一事实源**：后缀由 LightRAG 的解析注册表 +
+     * {@code LIGHTRAG_PARSER} 路由规则实时推导，因此装了哪个解析引擎、
+     * 配了什么路由，支持的格式就跟着变。壳与前端都读它，不再各自维护一份
+     * 硬编码后缀列表（那三份列表必然会漂移）。
+     *
+     * <p>返回体形如 {@code {"supported_extensions":[".docx",".md"], "engines":{...}}}。
+     */
+    public Mono<Map> supportedFileTypes(String baseUrl, String workspace) {
+        // 发 GET：走 LightRAG 的只读能力查询端点
+        return clientFor(baseUrl).get()
+                .uri(uriBuilder -> uriBuilder.path("/documents/supported_file_types").build())
+                // 带 workspace 头：不同工作区可能有不同的路由规则
+                .header("LIGHTRAG-WORKSPACE", workspace)
+                // 发请求
+                .retrieve()
+                // 解成 Map（supported_extensions 数组 + engines 映射）
+                .bodyToMono(Map.class);
+    // supportedFileTypes 方法结束
     }
 
     /**
@@ -366,6 +584,132 @@ public class LightRagClient {
                 // 解成 Map：里面有 documents[]（含 id/status）与 status_summary
                 .bodyToMono(Map.class);
     // pipelineStatus(重载) 方法结束
+    }
+
+    /**
+     * GET /documents/{doc_id}/validation —— 取这篇文档的校验报告 + 失败诊断。
+     *
+     * <p>与 {@link #validationReport(String, String)} 的区别：这里额外把上游
+     * {@code diagnostic} 字段（失败诊断包，F7）单独取出来，供抽取失败时落
+     * service_log 用。诊断包里带着"失败在哪一层 / 为什么 / 怎么办"，是运维
+     * 事后复盘唯一能直接读的东西。
+     *
+     * @param baseUrl LightRAG 根地址
+     * @param docId   LightRAG 文档 id（doc-<md5>）
+     * @return 诊断包（Map）；文档没有诊断 / 上游不可达时返回 null
+     */
+    public Map<String, Object> failureDiagnostic(String baseUrl, String docId) {
+        // docId 为空就没必要发请求
+        if (docId == null || docId.isBlank()) return null;
+        // try 包住整条链路：取诊断失败不该让抽取流程反过来失败
+        try {
+            // 复用校验报告端点：一次请求既拿报告又拿诊断
+            Map<String, Object> raw = validationReport(baseUrl, docId)
+                    // 10s 超时：诊断是低频查询，卡住时不该占住 worker 线程
+                    .timeout(Duration.ofSeconds(10))
+                    // 阻塞拿结果
+                    .block();
+            // 上游没给文档 / 没给诊断：没有诊断包
+            if (raw == null || raw.isEmpty()) return null;
+            // diagnostic 字段：结构化诊断包
+            Object diagnostic = raw.get("diagnostic");
+            // 不是 Map 就当没有（上游契约外的形状不硬猜）
+            if (!(diagnostic instanceof Map)) return null;
+            // 转成 Map<String, Object> 返回
+            @SuppressWarnings("unchecked")
+            Map<String, Object> typed = (Map<String, Object>) diagnostic;
+            return typed;
+        // catch 分支：取诊断失败只留痕，不影响抽取主流程
+        } catch (Exception e) {
+            log.warn("[LightRagClient] 取失败诊断失败 (docId={}): {}", docId, e.getMessage());
+            return null;
+        // catch 结束
+        }
+    // failureDiagnostic 方法结束
+    }
+
+    /**
+     * 阻塞轮询 track_status 直到状态到达终态，返回该文档的 id 与终态状态。
+ *
+ * <p>为什么需要它：{@link #awaitDocIdByTrackId(String, String, int)} 只回 doc_id，
+ * 成功和失败拿到的是同一个值——壳因此无从判断"这篇文档到底抽成了没有"，
+ * 失败也会一路走到 finishIngest 把状态置成 extracted。
+ *
+ * <p>本方法把终态一并带回来（{@code processed} / {@code failed}），调用方据此
+ * 决定是走成功路径还是走失败路径（失败路径要落诊断到 service_log）。
+ *
+ * @param workspace  LIGHTRAG-WORKSPACE header
+ * @param trackId    上传时返回的 track_id
+ * @param maxPolls   最大轮询次数（每次间隔 2s）
+ * @return Map：{@code {id, status}}；拿不到时 {@code id} 为空串
+ */
+    public Map<String, Object> awaitDocTerminalState(String workspace, String trackId, int maxPolls) {
+        // 结果容器（保持字段顺序）
+        Map<String, Object> out = new LinkedHashMap<>();
+        // 默认：没查到任何东西
+        out.put("id", "");
+        // 默认状态：未知（调用方按"没到终态"处理）
+        out.put("status", "");
+        // 没有 track_id 就无从查询
+        if (trackId == null || trackId.isBlank()) return out;
+        // 轮询次数下限保 1
+        int polls = Math.max(1, maxPolls);
+        // 固定间隔轮询：每次查一帧状态，没到终态就睡 2s 再来
+        for (int i = 0; i < polls; i++) {
+            // try 包住单轮查询：网络抖动不该让整轮轮询直接失败退出
+            try {
+                // 查这一批次的状态，并立刻拉回同步结果
+                Map<String, Object> body = pipelineStatus(singleBaseUrl, workspace, trackId)
+                        // 单次查询 10s 超时：避免 LightRAG 卡住时把 worker 线程挂死
+                        .timeout(java.time.Duration.ofSeconds(10))
+                        // 查询失败（404/超时）返回空 Map，走下面的"还没解析完"分支继续下一轮
+                        .onErrorReturn(java.util.Map.of())
+                        // 阻塞拿结果
+                        .block();
+                // 响应体非空才有必要解析
+                if (body != null) {
+                    // 取出 documents 数组：每个元素是一篇文档的状态记录
+                    Object docs = body.get("documents");
+                    // 确实是非空数组才继续
+                    if (docs instanceof java.util.List && !((java.util.List<?>) docs).isEmpty()) {
+                        // 取第一条（上传批次默认一篇文档）
+                        Object first = ((java.util.List<?>) docs).get(0);
+                        // 元素必须是 Map 才谈得上有 id/status 字段
+                        if (first instanceof Map) {
+                            // 转成通配 Map 读取字段（值是 Object，不做强类型绑定）
+                            Map<?, ?> doc = (Map<?, ?>) first;
+                            // 取文档 id：这就是 LightRAG 侧的 doc_id
+                            Object id = doc.get("id");
+                            // id 缺失或空白时说明还没分配，继续等下一轮
+                            if (id != null && !String.valueOf(id).isBlank()) {
+                                // 取终态状态
+                                String status = String.valueOf(doc.get("status"));
+                                // 记下 id 与状态（即使还没到终态也记，超时后至少能给出值）
+                                out.put("id", String.valueOf(id));
+                                out.put("status", status);
+                                // 终态判定：processed=抽取成功，failed=抽取失败，两者都不会再变
+                                boolean terminal = "processed".equalsIgnoreCase(status)
+                                        // 失败也算终态：状态不会再变成 processed，早点返回别白等两分钟
+                                        || "failed".equalsIgnoreCase(status);
+                                // 到终态就立刻返回，让调用方继续走成功 / 失败分支
+                                if (terminal) return out;
+                            // id 判断结束
+                            }
+                        // first 类型判断结束
+                        }
+                    // documents 数组判断结束
+                    }
+                // body 非空判断结束
+                }
+            // 单轮查询的异常全部吞掉：轮询本来就是"多试几次"的语义
+            } catch (Exception ignore) { }
+            // 睡 2 秒再查下一轮：间隔太短会打满 LightRAG，太长会让上传接口等太久
+            try { Thread.sleep(2000); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+        // 轮询循环结束
+        }
+        // 轮询用完还没到终态：返回最后见到的状态
+        return out;
+    // awaitDocTerminalState 方法结束
     }
 
     /**

@@ -41,6 +41,19 @@ CTRL_MAP = str.maketrans({
 })
 
 # 节点列：与 LightRAG 写入 Neo4j 的属性一一对应
+#
+# labels 列是【子图归属的事实】：LightRAG 自己只写 all_topics，
+# topic_/sub_ 这两类标签是壳（EasyGraph）按"文档属于哪个主题/子图"追加的。
+# 同一个实体常被多份文档提到 → 节点上会带多个 sub_ 标签。
+#
+# 为什么必须把 labels 一起搬过去（踩过的坑）：
+#   曾经想在目标端用 "source_id 里包含哪个 doc_id" 反查该打哪些标签，
+#   但同一份文档（同一个 doc_id）可能被上传到【不同的子图】——
+#   壳的 topic_file 表里就有这样的行（同名文件多行）。
+#   而 LightRAG 用 doc_id 作主键，二次抽取会把节点重建，
+#   于是节点最终只带最后一次抽取时的那个子图标签。
+#   反查规则永远还原不出"这个节点同时属于 3 个子图"的事实。
+#   直接搬运 labels 列才能 1:1 复刻源端的子图结构。
 NODE_CYPHER = (
     "MATCH (n) RETURN "
     "n.entity_id AS entity_id, "
@@ -49,10 +62,11 @@ NODE_CYPHER = (
     "n.file_path AS file_path, "
     "n.source_id AS source_id, "
     "n.created_at AS created_at, "
-    "n.truncate AS truncate"
+    "n.truncate AS truncate, "
+    "[l IN labels(n) WHERE l <> 'all_topics'] AS labels"
 )
 NODE_HEADERS = ["entity_id", "entity_type", "description",
-                "file_path", "source_id", "created_at", "truncate"]
+                "file_path", "source_id", "created_at", "truncate", "labels"]
 
 # 关系列：端点用 entity_id 表示（LightRAG 的关系端点就是按 entity_id 关联的）
 REL_CYPHER = (
@@ -114,9 +128,15 @@ def query(uri: str, user: str, password: str, cypher: str,
 
 
 def clean(value) -> str:
-    """把任意值转成单行字符串：None -> ''，其余去掉控制字符。"""
+    """把任意值转成单行字符串：None -> ''，其余去掉控制字符。
+
+    列表（labels 列）用 '|' 连接成单串 —— Neo4j 的 label 名里不含 '|'，
+    用它做分隔符不会有歧义。
+    """
     if value is None:
         return ""
+    if isinstance(value, (list, tuple)):
+        value = "|".join(str(v) for v in value)
     if not isinstance(value, str):
         value = str(value)
     return value.translate(CTRL_MAP)
@@ -162,16 +182,33 @@ def main() -> int:
         return 2
 
     # ---- 自检 2：清洗后是否还有控制字符 ----
+    # 注意：要检查【清洗后】的值。
+    # 原始值里必然有 \r\n\t（LaTeX 公式里的换行），clean() 已经把它们换成空格；
+    # 若在这里查原始值，永远会报同样的数量，等于没有校验。
     bad = 0
     for r in node_rows + rel_rows:
         for v in r.values():
-            if isinstance(v, str) and any(c in v for c in "\r\n\t"):
+            if any(c in clean(v) for c in "\r\n\t"):
                 bad += 1
                 break
     print(f"  仍含控制字符的记录: {bad}")
     if bad:
         print("  !! CSV 里还有控制字符，目标端 LOAD CSV 会解析错位")
         return 3
+
+    # ---- 自检 3：标签是否带上 ----
+    # labels 列是子图归属的事实，缺了它目标端就还原不出子图结构。
+    labeled = sum(1 for r in node_rows if clean(r.get("labels")))
+    label_kinds = set()
+    for r in node_rows:
+        for l in clean(r.get("labels")).split("|"):
+            l = l.strip()
+            if l:
+                label_kinds.add(l)
+    print(f"  带标签的节点: {labeled} / {len(node_rows)}  标签种类: {len(label_kinds)}")
+    if not labeled:
+        print("  !! 节点上没有 topic_/sub_ 标签，目标端会没有子图")
+        return 4
 
     print("  导出完成，可以拷到目标端用 LOAD CSV 导入")
     return 0

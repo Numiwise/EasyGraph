@@ -158,7 +158,30 @@ public class EsClient {
     public boolean ensureIndex(String idx) {
         // 用 PUT /{索引名} 建索引并附带分片设置：ES 对已存在索引返回 400，put() 内部吞掉当成功，
         // 从而实现"不存在才建"的幂等语义；索引不存在时 DocIndexService 的写入会整体失败
-        return put("/" + idx, Map.of("settings", Map.of("number_of_shards", 1)));
+        //
+        // number_of_replicas 必须显式设成 0：
+        //   ES 的默认值是 1，但本项目是【单机单节点】部署（compose 里 ES 只有一个容器），
+        //   副本永远分配不到任何节点，于是集群健康状态长期停在 yellow，
+        //   _cat/indices 的 health 列一直是 yellow，监控与告警都会误判。
+        //   单节点没有冗余可言，副本数设为 0 才是符合实际的配置，
+        //   集群随即转为 green。
+        boolean created = put("/" + idx, Map.of("settings", Map.of(
+                // 单分片：数据量不大，分片越多调度开销越高
+                "number_of_shards", 1,
+                // 单节点无副本可言，设 0 让集群健康状态为 green
+                "number_of_replicas", 0
+        )));
+        // 关键：建索引时的副本数只是**初始值**。索引已经存在时上面这次 PUT 会返回 400
+        //   （resource_already_exists_exception）并被 put() 吞掉，于是副本数永远不会
+        //   被改成 0 —— 老索引的 health 就一直卡在 yellow，监控与告警持续误判。
+        // 所以这里补一次独立的 PUT /{索引}/_settings，把副本数纠正成 0。
+        //   这个调用对新建的索引同样幂等（重复设置成同一个值不报错）。
+        put("/" + idx + "/_settings", Map.of("index", Map.of(
+                // 单节点无副本可言：把副本数显式压到 0，让集群健康状态回到 green
+                "number_of_replicas", 0
+        )));
+        // 返回建索引的结果（调用方只关心"能不能用"）
+        return created;
     // ensureIndex 方法结束
     }
 

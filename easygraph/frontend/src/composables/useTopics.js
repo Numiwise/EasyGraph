@@ -14,7 +14,7 @@
  *   - TopicView.vue           getTopic / listSubTopics / getTopicStats
  *                             + patchTopic / patchSubTopic / aiRewrite*
  *                             （AI 改写描述 + 重建子主题列表）
- *   - QueryViewChat.vue         listTopics（默认勾选主题）+ openGraphForTrace 间接
+ *   - QueryView.vue             listTopics（默认勾选主题）+ openGraphForTrace 间接
  *   - GraphView.vue           listTopics / listSubTopics + getTopicGraph（统一图入口）
  *   - DocView.vue             listTopics / listSubTopics（主题过滤下拉）
  *

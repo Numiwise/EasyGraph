@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from lightrag.constants import FULL_DOCS_FORMAT_LIGHTRAG
 from lightrag.parser.base import BaseParser, ParseContext, ParseResult
+from lightrag.parser.validate.fidelity import SourceFacts
 from lightrag.utils import logger
 
 if TYPE_CHECKING:
@@ -201,6 +202,75 @@ class NativeParserBase(BaseParser):
     ) -> dict[str, Any] | None:
         """Map parser warnings to the ``parse_warnings`` result field (opt)."""
         return None
+
+    def collect_source_facts(
+        self, source: Path, metadata: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Measure the SOURCE-side facts the fidelity gate compares against.
+
+        The facts must come from the source file itself, never from the
+        engine's own product statistics — two numbers derived from the same
+        measurement always agree, so such a comparison can never detect a
+        loss.
+
+        The base implementation returns ``None`` (no source facts): an
+        engine whose source IS its product (the native Markdown parser)
+        has nothing to diff, and the gate then runs in text-quality-only
+        mode.  Engines that DO convert (``docx``) override this.
+        """
+        return None
+
+    def run_fidelity_gate(
+        self,
+        *,
+        source: Path,
+        metadata: dict[str, Any],
+        ir: "IRDoc",
+    ) -> Any:
+        """Run the fidelity gate over this engine's product.
+
+        The source side comes from :meth:`collect_source_facts` (the source
+        file's own facts); the product side is measured from the IR the
+        engine just built.  When the engine publishes no source facts the
+        gate runs in text-quality-only mode — the source IS the product, so
+        a structural diff would compare the document against itself.
+
+        Raises ``ValueError`` when the gate refuses the document; the
+        message names the engine so the operator can tell this refusal
+        apart from an admission refusal or a conversion failure.
+        """
+        from lightrag.parser.validate.gate_runner import (
+            ir_body_text,
+            product_facts_from_ir,
+            run_fidelity_gate,
+        )
+
+        body = ir_body_text(ir)
+        product = product_facts_from_ir(ir)
+        raw_facts = self.collect_source_facts(source, metadata)
+        if raw_facts is None:
+            # 源即产物（Markdown 直传）：只做文本质量检查，跳过结构差分。
+            return run_fidelity_gate(
+                engine=self.engine_name,
+                body=body,
+                source=SourceFacts(),
+                product=product,
+            )
+        comparable = raw_facts.get("comparable") or {}
+        source_facts = SourceFacts(
+            source_chars=raw_facts.get("source_chars"),
+            source_tables=raw_facts.get("source_tables"),
+            source_table_cells=raw_facts.get("source_table_cells"),
+            source_formulas=raw_facts.get("source_formulas"),
+            source_headings=raw_facts.get("source_headings"),
+            comparable=dict(comparable),
+        )
+        return run_fidelity_gate(
+            engine=self.engine_name,
+            body=body,
+            source=source_facts,
+            product=product,
+        )
 
     def finalize_parse_warnings(
         self,
@@ -465,6 +535,18 @@ class NativeParserBase(BaseParser):
             asset_dir_name=asset_dir.name,
             metadata=metadata,
         )
+
+        # ---- 保真闸门 ----------------------------------------------------
+        # The gate runs on EVERY native document: docx is the most common
+        # teaching-material format and it never went through the mdconv
+        # gate before.  A source that IS the product (a .md upload) has no
+        # structural diff to run, so only the text-quality checks apply.
+        fidelity_result = self.run_fidelity_gate(
+            source=source,
+            metadata=metadata,
+            ir=ir,
+        )
+
         parsed_data = write_sidecar(
             ir,
             parsed_dir=parsed_dir,
@@ -503,4 +585,5 @@ class NativeParserBase(BaseParser):
             smartheading_llm_cache_ids=(
                 list(dict.fromkeys(smartheading_cache_keys)) or None
             ),
+            validation_reports={"fidelity": fidelity_result.to_dict()},
         )

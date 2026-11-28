@@ -4,7 +4,7 @@
  * 谁在用：
  *   - views/query/QueryView.vue：模式下拉、模式说明表
  *   - components/chat/ChatPane.vue：每条 AI 回答下方的"模式标签"
- *   - views/query/QueryViewChat.vue：发送时把当前模式写进消息
+ *   - views/query/QueryView.vue：发送时把当前模式写进消息
  *
  * 字段说明（模式说明表按这些字段渲染，避免文案和实现脱节）：
  *   v       发给后端的 mode 值

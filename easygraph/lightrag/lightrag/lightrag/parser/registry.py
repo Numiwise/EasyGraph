@@ -22,8 +22,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable
 
 from lightrag.constants import (
+    PARSER_ENGINE_BAIDU,
     PARSER_ENGINE_DOCLING,
     PARSER_ENGINE_LEGACY,
+    PARSER_ENGINE_MDCONV,
     PARSER_ENGINE_MINERU,
     PARSER_ENGINE_NATIVE,
 )
@@ -63,6 +65,22 @@ def _mineru_endpoint_requirement() -> str | None:
 
 def _env_endpoint_configured(env_name: str) -> Callable[[], bool]:
     return lambda: bool(os.getenv(env_name, "").strip())
+
+
+def _baidu_endpoint_configured() -> bool:
+    """Baidu's gate is the credential pair, not a URL.
+
+    The PaddleOCR-VL endpoint is fixed (the vendor's public API host), so
+    the only thing a deployment configures is the API key + secret key.
+    """
+    return bool(
+        os.getenv("BAIDU_API_KEY", "").strip()
+        and os.getenv("BAIDU_SECRET_KEY", "").strip()
+    )
+
+
+def _baidu_endpoint_requirement() -> str | None:
+    return "BAIDU_API_KEY + BAIDU_SECRET_KEY"
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +293,21 @@ _REGISTRY: dict[str, ParserSpec] = {
         # instance field (supports constructor override), so no spec-level
         # ``concurrency`` here.
     ),
+    PARSER_ENGINE_MDCONV: ParserSpec(
+        engine_name=PARSER_ENGINE_MDCONV,
+        # Structure-preserving document -> Markdown middle layer.  Converts
+        # the source, runs the fidelity gate, then hands the Markdown to the
+        # native markdown parser — so every format shares one sidecar /
+        # chunking pipeline.
+        impl="lightrag.parser.mdconv.parser:MdConvParser",
+        # Formats with a local, structure-preserving converter.  ``docx`` is
+        # deliberately absent: the native DOCX parser keeps more (merged
+        # cells as structured data, image bytes, OMML equations attached to
+        # their paragraphs), so a Markdown round-trip would lose information
+        # rather than preserve it.
+        suffixes=frozenset({"pptx", "xlsx", "html", "htm"}),
+        queue_group=PARSER_ENGINE_NATIVE,  # shares native pool (local, no network)
+    ),
     PARSER_ENGINE_LEGACY: ParserSpec(
         engine_name=PARSER_ENGINE_LEGACY,
         impl="lightrag.parser.legacy.parser:LegacyParser",
@@ -298,6 +331,32 @@ _REGISTRY: dict[str, ParserSpec] = {
         endpoint_configured=_env_endpoint_configured("DOCLING_ENDPOINT"),
         endpoint_requirement=lambda: "DOCLING_ENDPOINT",
         extra_suffixes_env="DOCLING_ADDITIONAL_SUFFIXES",
+    ),
+    PARSER_ENGINE_BAIDU: ParserSpec(
+        engine_name=PARSER_ENGINE_BAIDU,
+        impl="lightrag.parser.external.baidu.parser:BaiduParser",
+        # The vendor's layout-document set (PDF + images) and its
+        # stream-document set (PPT / text).  DOCX is deliberately absent:
+        # the native DOCX parser keeps more than any conversion, so a
+        # Word file has no reason to leave the machine.
+        suffixes=frozenset(
+            {
+                "pdf",
+                "png",
+                "jpg",
+                "jpeg",
+                "bmp",
+                "tif",
+                "tiff",
+                "webp",
+                "ppt",
+                "pptx",
+                "txt",
+            }
+        ),
+        queue_group=PARSER_ENGINE_BAIDU,  # sized by max_parallel_parse_baidu
+        endpoint_configured=_baidu_endpoint_configured,
+        endpoint_requirement=_baidu_endpoint_requirement,
     ),
     PARSER_ENGINE_REUSE: ParserSpec(
         engine_name=PARSER_ENGINE_REUSE,

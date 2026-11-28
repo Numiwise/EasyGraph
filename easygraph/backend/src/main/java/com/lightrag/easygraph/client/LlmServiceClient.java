@@ -217,7 +217,10 @@ public class LlmServiceClient {
                                      // 本次检索模式：子管道据此决定是否追加 BM25 关键词召回
                                      String mode,
                                      // LightRAG workspace：BM25 拉语料时按主题范围使用
-                                     String workspace) {
+                                     String workspace,
+                                     // 本次生效的子主题 id（空 = 只做主题级过滤）：
+                                     // 子管道据此在阶段帧上标注"子主题过滤"，并对 BM25 命中做子主题收窄
+                                     String subTopicId) {
         // 请求体：字段名与 FastAPI 模型对齐
         java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
         body.put("question", question == null ? "" : question);
@@ -232,6 +235,8 @@ public class LlmServiceClient {
         body.put("allowed_doc_md5s", allowedDocMd5s == null ? List.of() : allowedDocMd5s);
         body.put("allowed_entity_keys", allowedEntityKeys == null ? List.of() : allowedEntityKeys);
         body.put("allowed_relation_keys", allowedRelationKeys == null ? List.of() : allowedRelationKeys);
+        // 子主题 id：空串 = 本次不按子主题收窄（白名单已经是主题级的）
+        body.put("sub_topic_id", subTopicId == null ? "" : subTopicId);
         // 用户可调参数：null 不传，Python 侧走默认值
         if (temperature != null) body.put("temperature", temperature);
         if (topK != null) body.put("top_k", topK);
@@ -274,6 +279,18 @@ public class LlmServiceClient {
         body.put("subtopic_name", subtopicName == null ? "" : subtopicName);
         body.put("hint", hint == null ? "" : hint);
         return str(postJson("/llm/prompt/subtopic-description", body), "description", "子主题描述生成失败");
+    }
+
+    /**
+     * 提问润色（POST /llm/prompt/rewrite-question）。
+     *
+     * 把口语化 / 含指代的提问改写成更适合检索的标准问句。
+     * 只改措辞不回答问题——返回文本回填输入框，由用户确认后再发起检索。
+     */
+    public String rewriteQuestion(String question) {
+        java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("question", question == null ? "" : question);
+        return str(postJson("/llm/prompt/rewrite-question", body), "rewritten", "提问润色失败");
     }
 
     /** 实体类型清单建议（POST /llm/prompt/entity-types）。 */

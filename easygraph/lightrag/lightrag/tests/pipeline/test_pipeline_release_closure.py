@@ -394,6 +394,21 @@ def test_carry_over_keys_grouped_by_stage():
         "parse_stage_skipped",
         "parse_format",
         "parse_engine",
+        # Validation reports + the structured failure diagnosis (F7) — the
+        # ONLY explanation a user can get for why a document was flagged or
+        # refused. They must survive every transition, most of all the
+        # FAILED one; the flat failure fields travel with the diagnosis
+        # because they are two views of the same fact.
+        "validation_reports",
+        "failure_diagnostic",
+        "failure_stage",
+        "failure_reason",
+        "failure_codes",
+        # Parser-engine fallback record (F9) — "百度解析失败，已自动改用本地
+        # docling 引擎".  A document that succeeded through the degraded path
+        # must keep saying so across every transition, exactly like the
+        # failure diagnosis above (one nested dict, one value, one lifetime).
+        "parser_fallback",
         # Parse-stage LLM cache keys (docx smart_heading) — parse-stage
         # group so document deletion can purge them at any later status.
         "smartheading_llm_cache_ids",

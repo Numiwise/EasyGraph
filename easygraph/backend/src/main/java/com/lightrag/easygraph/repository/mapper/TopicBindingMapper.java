@@ -55,6 +55,24 @@ public interface TopicBindingMapper extends BaseMapper<TopicBinding> {
     int deleteByTopic(@Param("topicId") String topicId);
 
     /**
+     * 改归属：把某主题下某篇文档的全部映射行的 sub_topic_id 改成新值。
+     *
+     * 为什么需要：文档改子主题时（DocController 的 PATCH /api/docs/{id}/subtopic）
+     * 图侧的 sub_ label 会同步重打，但 topic_binding 里的 sub_topic_id 还是旧的，
+     * 问答按子主题过滤时会读到过期归属，把内容放错子主题。
+     *
+     * @param topicId    主题 id
+     * @param docMd5     文档 md5
+     * @param subTopicId 新的子主题 id（空串 = 改成主题级）
+     * @return 受影响行数
+     */
+    int updateSubTopicByTopicAndDoc(@Param("topicId") String topicId,
+                                     // 文档 md5：定位这篇文档在该主题下的映射行
+                                     @Param("docMd5") String docMd5,
+                                     // 新的子主题 id
+                                     @Param("subTopicId") String subTopicId);
+
+    /**
      * 按主题集合 + 对象类型取 obj_key 列表（问答阶段过滤实体/关系用）。
      * 查的是 topic_binding 的 obj_key 列（DISTINCT），objType 决定取 entity 还是 relation。
      * 返回 key 列表；topicIds 为空时返回空列表——调用方必须先判空，空集合表示"不过滤"。
@@ -68,6 +86,34 @@ public interface TopicBindingMapper extends BaseMapper<TopicBinding> {
      * 返回 DISTINCT 的 doc_md5；topicIds 为空返回空列表，调用方需先判空再使用。
      */
     List<String> selectDocMd5ByTopics(@Param("topicIds") List<String> topicIds);
+
+    /**
+     * 按主题集合 + 子主题取 obj_key 列表（子主题维度过滤实体/关系用）。
+     *
+     * 与主题级查询口径完全一致，只多一个 sub_topic_id 条件：
+     *   返回的 key 天然是「属于该主题」且「属于该子主题」的交集，
+     *   因此子主题过滤可以作为主题过滤的**收窄**叠加上去。
+     *
+     * @param topicIds   所选主题 id 集合（子主题必须归属其中之一）
+     * @param subTopicId 子主题 id
+     * @param objType    对象类型：entity / relation
+     * @return key 列表；查不到返回空列表（严格模式下表示"该子主题没有可用对象"）
+     */
+    List<String> selectKeysByTopicsAndSubTopic(@Param("topicIds") List<String> topicIds,
+                                                // 子主题 id：与 topicIds 一起构成"主题 ∩ 子主题"条件
+                                                @Param("subTopicId") String subTopicId,
+                                                // obj_type：entity / relation
+                                                @Param("objType") String objType);
+
+    /**
+     * 按主题集合 + 子主题取涉及的文档 md5（子主题维度 chunk 过滤用）。
+     *
+     * 与主题级查询口径一致，只多一个 sub_topic_id 条件；
+     * 返回的 md5 天然落在主题范围内，可直接作为主题白名单的收窄子集。
+     */
+    List<String> selectDocMd5ByTopicsAndSubTopic(@Param("topicIds") List<String> topicIds,
+                                                  // 子主题 id
+                                                  @Param("subTopicId") String subTopicId);
 
     /**
      * 某主题已写入的映射条数（0 表示还没建映射，需要回填）。

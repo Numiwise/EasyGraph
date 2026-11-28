@@ -13,7 +13,9 @@ pytestmark = pytest.mark.offline
 
 def test_supported_engines_are_user_selectable_only():
     engines = registry.supported_parser_engines()
-    assert engines == frozenset({"native", "legacy", "mineru", "docling"})
+    assert engines == frozenset(
+        {"native", "legacy", "mineru", "docling", "mdconv", "baidu"}
+    )
     # Internal format handlers are registered but not user-selectable.
     assert "reuse" not in engines
     assert "passthrough" not in engines
@@ -25,6 +27,50 @@ def test_suffix_capabilities_lookup():
         {"docx", "md", "textpack"}
     )
     assert registry.suffix_capabilities("unknown-engine") == frozenset()
+
+
+def test_mdconv_covers_only_formats_without_a_native_parser():
+    """DOCX is absent on purpose — the native DOCX parser keeps more.
+
+    Routing DOCX through the Markdown middle layer would flatten merged
+    cells and detach the image bytes, so it must stay on the native
+    engine.
+    """
+    suffixes = registry.suffix_capabilities("mdconv")
+    assert "pptx" in suffixes
+    assert "xlsx" in suffixes
+    assert "html" in suffixes
+    assert "docx" not in suffixes
+    assert "pdf" not in suffixes
+
+
+def test_baidu_covers_the_layout_formats(monkeypatch):
+    """The Baidu engine handles the formats the vendor's API accepts.
+
+    DOCX is deliberately absent — the native DOCX parser keeps more than
+    any conversion, so a Word file never has to leave the machine.
+    """
+    suffixes = registry.suffix_capabilities("baidu")
+    assert "pdf" in suffixes
+    assert "png" in suffixes
+    assert "docx" not in suffixes
+
+
+def test_baidu_endpoint_gate_requires_both_credentials(monkeypatch):
+    """The Baidu endpoint is the credential pair, not a URL.
+
+    A deployment with only one of the two keys must not advertise the
+    engine's formats as uploadable.
+    """
+    monkeypatch.setenv("BAIDU_API_KEY", "ak")
+    monkeypatch.delenv("BAIDU_SECRET_KEY", raising=False)
+    assert registry.engine_endpoint_configured("baidu") is False
+
+    monkeypatch.setenv("BAIDU_SECRET_KEY", "sk")
+    assert registry.engine_endpoint_configured("baidu") is True
+    assert registry.engine_endpoint_requirement("baidu") == (
+        "BAIDU_API_KEY + BAIDU_SECRET_KEY"
+    )
 
 
 def test_docling_additional_suffixes_are_routable():

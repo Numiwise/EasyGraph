@@ -7,7 +7,7 @@
 <mapper namespace="com.lightrag.easygraph.repository.mapper.TopicFileMapper">
 
     <select id="selectByTopicId" resultType="com.lightrag.easygraph.domain.TopicFile">
-        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, markdown_path, content_hash,
                share_key, chunks_count, status, uploaded_at, updated_at,
                doc_id, extract_prompt, entity_count, relation_count, extracted_at
         FROM topic_file
@@ -16,7 +16,7 @@
     </select>
 
     <select id="selectByTopicIdAndStatus" resultType="com.lightrag.easygraph.domain.TopicFile">
-        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, markdown_path, content_hash,
                share_key, chunks_count, status, uploaded_at, updated_at,
                doc_id, extract_prompt, entity_count, relation_count, extracted_at
         FROM topic_file
@@ -31,7 +31,7 @@
 
     <!-- 新增：按子主题看文件（TopicView 的"某子主题 tab"用） -->
     <select id="selectByTopicAndSubTopic" resultType="com.lightrag.easygraph.domain.TopicFile">
-        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, markdown_path, content_hash,
                share_key, chunks_count, status, uploaded_at, updated_at,
                doc_id, extract_prompt, entity_count, relation_count, extracted_at
         FROM topic_file
@@ -42,7 +42,7 @@
 
     <!-- 新增：按 share_key 找跨主题引用（文档管理页"哪些主题引用了这份文件"） -->
     <select id="selectByShareKey" resultType="com.lightrag.easygraph.domain.TopicFile">
-        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, markdown_path, content_hash,
                share_key, chunks_count, status, uploaded_at, updated_at,
                doc_id, extract_prompt, entity_count, relation_count, extracted_at
         FROM topic_file
@@ -52,7 +52,7 @@
 
     <!-- 新增：列全部文件（文档管理页"所有文档"） -->
     <select id="selectAll" resultType="com.lightrag.easygraph.domain.TopicFile">
-        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, markdown_path, content_hash,
                share_key, chunks_count, status, uploaded_at, updated_at,
                doc_id, extract_prompt, entity_count, relation_count, extracted_at
         FROM topic_file
@@ -67,7 +67,7 @@
       Mapper XML 里 IF 节点判断参数是否为空，动态拼 WHERE。
     -->
     <select id="listWithFilters" resultType="com.lightrag.easygraph.domain.TopicFile">
-        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, markdown_path, content_hash,
                share_key, chunks_count, status, uploaded_at, updated_at,
                doc_id, extract_prompt, entity_count, relation_count, extracted_at
         FROM topic_file
@@ -94,7 +94,7 @@
 
     <!-- 按文件名找文档：问答引用 [n] 点击后跳详情页用（name 为文件 basename） -->
     <select id="selectByFilename" resultType="com.lightrag.easygraph.domain.TopicFile">
-        SELECT id, topic_id, sub_topic_id, filename, storage_path, content_hash,
+        SELECT id, topic_id, sub_topic_id, filename, storage_path, markdown_path, content_hash,
                share_key, chunks_count, status, uploaded_at, updated_at,
                doc_id, extract_prompt, entity_count, relation_count, extracted_at
         FROM topic_file
