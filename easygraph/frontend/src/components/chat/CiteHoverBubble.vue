@@ -34,6 +34,10 @@
     @mouseenter="onEnter" @mousemove="onMove" @mouseleave="onLeave">
     <!-- 三段布局：标题(顶部) + 正文(中段,可滚动) + 操作提示(底部) -->
     <div class="ch-title">{{ title }}</div>
+    <!-- 来源追踪：这段证据是被哪几路召回的（关键词 / 向量 / 图实体 / 图关系） -->
+    <div v-if="sourceTags.length" class="ch-sources">
+      <span v-for="t in sourceTags" :key="t.key" class="ch-tag" :class="'tag-' + t.key">{{ t.label }}</span>
+    </div>
     <!-- 原文按 Markdown 渲染：表格/公式/代码块/Mermaid 都能正常显示，而不是一堆源码 -->
     <div class="ch-body">
       <MarkdownView :source="content" dense />
@@ -60,6 +64,7 @@
  *   x, y    —— 屏幕坐标（左上角）
  *   title   —— 来源文件名 / chunk 标题
  *   content —— 原文片段（可能很长，但本组件会用 overflow-y 滚动）
+ *   sources —— 来源追踪：这条证据被哪几路召回
  */
 const props = defineProps({
   // 气泡可见性
@@ -71,7 +76,57 @@ const props = defineProps({
   // 标题文本
   title: { type: String, default: '' },
   // 内容文本
-  content: { type: String, default: '' }
+  content: { type: String, default: '' },
+  // 来源追踪：{ recallLabels: string[], sourceType: string }
+  sources: { type: Object, default: () => ({}) }
+});
+
+/* ============================================================
+ * 来源标签
+ * ------------------------------------------------------------
+ * 这段证据是怎么被找到的：
+ *   bm25         —— 关键词通道命中（精确术语、编号、公式名）
+ *   lightrag     —— 图谱/向量通道命中（LightRAG 整体算一路）
+ *   vector       —— 图谱内核的向量直查
+ *   entity       —— 由命中的图谱实体关联到原文
+ *   relationship —— 由命中的图谱关系关联到原文
+ *
+ * 多路共同命中时全部展示，这本身就是"多路共识"信号的可视化。
+ * ============================================================ */
+import { computed } from 'vue';
+
+// 通道名 → 展示标签与样式 key
+// lightrag 必须有映射：recallLabels 实际只有 bm25 / lightrag 两个取值，
+// 缺了它，非 BM25 模式（mix/local/global）会直接显示英文 "lightrag"，
+// 而且拿不到 tag-lightrag 样式（落到 .ch-tag 的默认样式，颜色与语义都对不上）。
+const SOURCE_LABELS = {
+  bm25: '关键词',
+  lightrag: '图谱检索',
+  vector: '向量',
+  entity: '图实体',
+  relationship: '图关系'
+};
+
+// 从 props 算出要展示的标签列表
+const sourceTags = computed(() => {
+  const out = [];
+  const seen = new Set();
+  // 先展示召回路（bm25 / lightrag）
+  const labels = props.sources && props.sources.recallLabels;
+  if (Array.isArray(labels)) {
+    for (const l of labels) {
+      const key = String(l || '');
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ key: key, label: SOURCE_LABELS[key] || key });
+    }
+  }
+  // 再展示内核给出的细粒度来源（vector / entity / relationship）
+  const st = props.sources && props.sources.sourceType;
+  if (st && !seen.has(String(st))) {
+    out.push({ key: String(st), label: SOURCE_LABELS[st] || st });
+  }
+  return out;
 });
 
 /* defineEmits：
@@ -144,6 +199,34 @@ function onLeave() { cancelHide(); emit('leave'); }
   padding: 11px 14px;
   /* 内部由 MarkdownView 排版，不再用 pre-wrap（否则会把 HTML 换行原样显示） */
 }
+/* 来源标签行：紧贴标题栏下方，一行放不下就换行 */
+.ch-sources {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 7px 14px;
+  background: #faf4e6;
+  border-bottom: 1px solid #efe4cb;
+}
+/* 单个来源标签：小圆角药丸，弱化处理不抢正文 */
+.ch-tag {
+  padding: 1px 8px;
+  font-size: 11.5px;
+  line-height: 18px;
+  border-radius: 4px;
+  border: 1px solid #e0cba0;
+  color: #8a6a2a;
+  background: #fffdfa;
+  white-space: nowrap;
+}
+/* 各来源用不同色系区分：关键词=琥珀、图谱检索=靛蓝、向量=青、图实体/图关系=紫灰 */
+.ch-tag.tag-bm25 { border-color: #e8c98a; color: #8a5a10; background: #fdf6e6; }
+/* 图谱检索（LightRAG 整体一路）：靛蓝，与关键词的琥珀拉开区分 */
+.ch-tag.tag-lightrag { border-color: #b6c6e8; color: #2f4a86; background: #eef3fc; }
+.ch-tag.tag-vector { border-color: #9fd3cd; color: #1f6b62; background: #eaf7f5; }
+.ch-tag.tag-entity { border-color: #c3b5dd; color: #5b4787; background: #f3f0fa; }
+.ch-tag.tag-relationship { border-color: #b7c4d6; color: #3f5570; background: #eff3f8; }
 .ch-hint {
   flex: 0 0 auto;
   padding: 7px 14px;

@@ -102,6 +102,20 @@ public class TopicFile implements Serializable {
     // 对象存储相对路径字段
     private String storagePath;
 
+    /**
+     * 人工订正后的 Markdown 的对象存储 key（F4）。
+     *
+     * <p>NULL = 本次上传没有人工订正，抽取链路读 {@link #storagePath} 的原始文件。
+     * 非空 = 用户在预览弹窗里改了内容，抽取链路改读这一份（按 .md 交给
+     * LightRAG，走 native 引擎，是最保真的入队路径）。
+     *
+     * <p>为什么不覆盖 {@link #storagePath}：那是**用户上传的原件**，是唯一
+     * 不可重建的数据（下载原文、文档详情都指它）。原件必须留着。
+     */
+    // @TableField 显式映射到数据库列名 markdown_path
+    // 人工订正 Markdown 的对象存储 key 字段
+    private String markdownPath;
+
     /** 文件 sha256，dedup 用（空字符串 = 未计算）。 */
     // @TableField 显式映射到数据库列名 content_hash
     @TableField("content_hash")

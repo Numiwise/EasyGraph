@@ -9,15 +9,17 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from app.clients.error_map import classify_llm_error
 from app.graphs.prompt_simple import (
     classify_document,
     extraction_skeleton,
     generate_subtopic_description,
     generate_topic_description,
     render_extraction,
+    rewrite_question,
     suggest_entity_types,
     suggest_sub_topics,
     summarize_conversation,
@@ -35,6 +37,12 @@ class TopicDescriptionRequest(BaseModel):
     """主题描述生成请求。"""
     title: str
     hint: str = ""
+
+
+class RewriteQuestionRequest(BaseModel):
+    """提问润色请求。"""
+    # 用户原始提问（口语化、可能含指代）
+    question: str
 
 
 class SubTopicDescriptionRequest(BaseModel):
@@ -100,6 +108,26 @@ async def topic_description(req: TopicDescriptionRequest) -> dict[str, str]:
     desc = await generate_topic_description(req.title, req.hint)
     # 统一包成对象：Java 侧用 Map 取 description 字段
     return {"description": desc}
+
+
+@router.post("/rewrite-question")
+async def rewrite(req: RewriteQuestionRequest) -> dict[str, str]:
+    """把口语化提问改写成更适合检索的标准问句。"""
+    # 提示词正文在 prompts/question_rewrite.txt，这里只传原问题
+    # try/except 映射成合适的 HTTP 状态码：与 routers/chat.py 的范式一致。
+    # 不这么做的话，异常会落到全局 exception_handler → HTTP 200 + {"error":"internal_error"}，
+    # Java 侧看不到 401/429，只会说"响应缺少 rewritten"，真实原因（Key 失效 / 限流）全丢了。
+    try:
+        rewritten = await rewrite_question(req.question)
+    except Exception as e:
+        # 把上游异常翻译成合适的 HTTP 状态码，Java 侧据此给出"Key 失效/限流/上游故障"
+        info = classify_llm_error(e)
+        status = 401 if info["code"] == "LLM_AUTH_FAILED" else (
+            429 if info["code"] == "LLM_QUOTA_EXCEEDED" else 502)
+        log.error("rewrite_question_failed error=%s", e)
+        raise HTTPException(status_code=status, detail=info["error"])
+    # 统一包成对象：Java 侧用 Map 取 rewritten 字段
+    return {"rewritten": rewritten}
 
 
 @router.post("/subtopic-description")

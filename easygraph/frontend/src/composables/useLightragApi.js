@@ -72,7 +72,9 @@ export function isPublic() {
  * @param {string} query 用户问题
  * @param {object} opts { mode, subTopicId, system, signal }
  * @param {function} onToken (delta, full) => void
- * @returns {Promise<{response, references, responseTime, workspace}>}
+ * @returns {Promise<{response, references, responseTime, workspace, source, qaId}>}
+ *   qaId —— 本轮问答的 qa_trace 主键（后端 stream_end 帧回带）；
+ *   前端"看 AI 走过的图"按钮靠它拼 /graph?topicId=xxx&qaTraceId=yyy
  */
 export async function streamRag(ws, query, opts = {}, onToken) {
   // ============ 1) 参数映射：ws → topicId/subTopicId ============
@@ -143,7 +145,11 @@ export async function streamRag(ws, query, opts = {}, onToken) {
   let workspace = '';
   // 通道来源（pure-llm / lightrag），由后端 meta 帧带回；前端可据此显示"未检索"
   let source = '';
-  // 返回值在函数尾部组装：response/references/responseTime/workspace/source
+  // 本轮问答的 qa_trace 主键，由后端 stream_end 帧带回。
+  // 前端每条 AI 回答下方的"看 AI 走过的图"按钮靠它拼 /graph?qaTraceId=xxx，
+  // 没有它按钮就永远不显示（此前 ChatPane 的 v-if="m.qaId" 恒为 false）。
+  let qaId = '';
+  // 返回值在函数尾部组装：response/references/responseTime/workspace/source/qaId
 
   // ============ 5) SSE 解析 ============
   // Web Streams API：getReader() 拿到 reader，read() 异步读一段字节
@@ -246,7 +252,15 @@ export async function streamRag(ws, query, opts = {}, onToken) {
           // 抛出去终止整个流：错误帧之后的内容都不该再当作正常回答
           throw err;
         }
-        // stream_end / 其它 type：忽略（不作为文本）
+        // stream_end 帧：流正常结束。顺带取本轮 qa_trace 主键（后端在落库后回带）。
+        //   前端"看 AI 走过的图"按钮靠它拼 /graph?topicId=xxx&qaTraceId=yyy。
+        if (obj.type === 'stream_end') {
+          // 有 qaId 才记：写库失败时后端不带这个字段
+          if (obj.qaId) qaId = String(obj.qaId);
+          // stream_end 只表示流结束，不产生正文
+          continue;
+        }
+        // 其它 type：忽略（不作为文本）
       }
 
       // ---- 旧格式兜底（兼容历史帧）----
@@ -287,8 +301,34 @@ export async function streamRag(ws, query, opts = {}, onToken) {
       }
     }
   }
-  // 流读完后组装最终结果：正文、引用、耗时、命中的图与通道来源
-  return { response: full, references, responseTime, workspace, source };
+  // 流读完后组装最终结果：正文、引用、耗时、命中的图、通道来源与 qa_id
+  return { response: full, references, responseTime, workspace, source, qaId };
+}
+
+
+/* ============================================================
+ * rewriteQuestion(question) —— 提问润色（口语化 → 可检索问句）
+ * ------------------------------------------------------------
+ * 调后端 POST /api/chat/rewrite，Java 侧再转发给 llm-service 的
+ * /llm/prompt/rewrite-question。返回的改写文本由调用方回填输入框，
+ * 用户确认后才发起检索——本函数只改措辞，不消耗检索预算。
+ *
+ * @param {string} question 用户原始提问
+ * @returns {Promise<{ok: boolean, rewritten: string, error?: string}>}
+ * ============================================================ */
+export async function rewriteQuestion(question) {
+  // 后端对空提问直接返回 ok=false，这里也短路一次，省一次网络往返
+  const q = (question || '').trim();
+  if (!q) return { ok: false, rewritten: '', error: '问题不能为空' };
+
+  const r = await fetch('/api/chat/rewrite', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+    body: JSON.stringify({ question: q })
+  });
+  // 后端约定：业务失败也返回 200 + {ok:false,error}，所以不能只看 HTTP 状态
+  const data = await r.json();
+  return data;
 }
 
 

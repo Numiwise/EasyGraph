@@ -37,6 +37,7 @@ than silently accepted.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -48,8 +49,8 @@ from lightrag.parser.validate.report import (
     Verdict,
 )
 from lightrag.parser.validate.textquality import (
-    MOJIBAKE_FAIL_RATIO,
     measure_text_quality,
+    mojibake_thresholds,
 )
 
 #: Minimum coverage ratio (converted chars / source chars) below which the
@@ -60,6 +61,41 @@ COVERAGE_FAIL_RATIO = 0.35
 #: Maximum share of table cells / formulas that may be lost.
 STRUCTURE_WARN_DELTA = 0.20
 STRUCTURE_FAIL_DELTA = 0.40
+
+
+def _env_ratio(name: str, default: float) -> float:
+    """Read a ratio threshold from the environment (invalid → default)."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return default
+    if not 0.0 <= parsed <= 1.0:
+        return default
+    return parsed
+
+
+def fidelity_thresholds() -> dict[str, float]:
+    """Return the live thresholds of the fidelity gate.
+
+    Read from the environment on every call so an operator can retune the
+    gate without a code change:
+
+    - ``DOC_FIDELITY_COVERAGE_WARN`` / ``DOC_FIDELITY_COVERAGE_FAIL`` —
+      converted-chars / source-chars ratios;
+    - ``DOC_FIDELITY_STRUCTURE_WARN`` / ``DOC_FIDELITY_STRUCTURE_FAIL`` —
+      share of table cells / formulas / headings that may be lost.
+
+    Invalid values fall back to the module defaults.
+    """
+    return {
+        "coverage_warn": _env_ratio("DOC_FIDELITY_COVERAGE_WARN", COVERAGE_WARN_RATIO),
+        "coverage_fail": _env_ratio("DOC_FIDELITY_COVERAGE_FAIL", COVERAGE_FAIL_RATIO),
+        "structure_warn": _env_ratio("DOC_FIDELITY_STRUCTURE_WARN", STRUCTURE_WARN_DELTA),
+        "structure_fail": _env_ratio("DOC_FIDELITY_STRUCTURE_FAIL", STRUCTURE_FAIL_DELTA),
+    }
 
 #: A document whose conversion produced fewer than this many characters
 #: carries no usable knowledge regardless of the ratios.
@@ -132,6 +168,21 @@ class SourceFacts:
     Populated from the structural probe (page count, source text-layer
     size) and, for formats where it is cheap, the table / formula counts
     of the source itself.
+
+    **Source facts must come from a different data source than the
+    conversion product.**  Comparing a converter's own statistics against
+    the Markdown it produced compares two numbers derived from the same
+    measurement and therefore always agrees — such a comparison can never
+    detect a loss.  So ``source_*`` counts here are measured on the *source
+    file* (its text layer, its XML tree, its tag soup), while the product
+    side is measured on the produced Markdown by :func:`check_fidelity`.
+
+    ``comparable`` marks the facts whose source unit matches the product
+    unit.  A source-side formula count that means "``<math>`` elements"
+    while the product side counts "``$$…$$`` blocks" is NOT comparable —
+    subtracting them would report a bogus loss.  Such a fact is skipped
+    (and recorded in ``metrics`` as ``<name>_comparable: False``) rather
+    than misreported.
     """
 
     page_count: int | None = None
@@ -142,6 +193,10 @@ class SourceFacts:
     source_headings: int | None = None
     #: Page indices (1-based) that the source produced text for.
     text_pages: frozenset[int] = frozenset()
+    #: Per-fact comparability against the product-side counters.  A missing
+    #: key means "comparable" (the default); an explicit ``False`` makes the
+    #: gate skip that comparison.
+    comparable: dict[str, bool] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -163,6 +218,25 @@ class FidelityResult:
             "metrics": dict(self.metrics),
             "findings": [f.to_dict() for f in self.report.findings],
         }
+
+
+@dataclass
+class ProductFacts:
+    """What the *product* (the converted body) actually contains.
+
+    The gate normally counts the product side by scanning the produced
+    Markdown.  Engines whose product is not Markdown (the native DOCX
+    parser emits blocks; the Baidu adapter emits an IR) measure the product
+    side in their own domain instead and hand the numbers over — counting
+    ``<table format="json">`` blocks as pipe tables would be wrong, and a
+    wrong product count turns the comparison into noise.
+    """
+
+    chars: int | None = None
+    tables: int | None = None
+    table_cells: int | None = None
+    formulas: int | None = None
+    headings: int | None = None
 
 
 def count_tables(markdown: str) -> tuple[int, int]:
@@ -221,6 +295,8 @@ def check_fidelity(
     source: SourceFacts,
     *,
     require_page_coverage: bool = False,
+    product: ProductFacts | None = None,
+    min_output_chars: int | None = MIN_OUTPUT_CHARS,
 ) -> FidelityResult:
     """Run the fidelity gate over a converted Markdown body.
 
@@ -228,19 +304,53 @@ def check_fidelity(
     original document contained.  ``require_page_coverage`` turns the
     page-completeness check on — it is only meaningful when the converter
     emits page anchors, so it stays off by default.
+
+    ``product`` overrides the product-side counters for engines whose
+    product is not Markdown (the native DOCX parser, the Baidu adapter).
+    Every field left at ``None`` falls back to the Markdown scan, so a
+    caller can override just the one counter it measures differently.
+
+    ``min_output_chars`` is the "the conversion produced (almost) nothing"
+    floor.  It is calibrated for a CONVERSION, where a near-empty body
+    means the converter dropped the document.  A parser that already
+    refuses an empty result (the native engines do) passes ``0`` here —
+    otherwise a legitimate 20-character document would be rejected for
+    being short rather than for being damaged.
     """
     report = AdmissibilityReport()
     metrics: dict[str, Any] = {}
 
+    thresholds = fidelity_thresholds()
+    _, mojibake_fail_ratio = mojibake_thresholds()
+
     text = markdown or ""
     metrics["markdown_chars"] = len(text)
-    metrics["tables"] = count_tables(text)[0]
-    metrics["table_cells"] = count_tables(text)[1]
-    metrics["formulas"] = count_formulas(text)
-    metrics["headings"] = count_headings(text)
+    product_facts = product or ProductFacts()
+    metrics["tables"] = (
+        product_facts.tables
+        if product_facts.tables is not None
+        else count_tables(text)[0]
+    )
+    metrics["table_cells"] = (
+        product_facts.table_cells
+        if product_facts.table_cells is not None
+        else count_tables(text)[1]
+    )
+    metrics["formulas"] = (
+        product_facts.formulas
+        if product_facts.formulas is not None
+        else count_formulas(text)
+    )
+    metrics["headings"] = (
+        product_facts.headings
+        if product_facts.headings is not None
+        else count_headings(text)
+    )
+    if product_facts.chars is not None:
+        metrics["product_chars"] = product_facts.chars
 
     # ---- output emptiness -------------------------------------------------
-    if len(text.strip()) < MIN_OUTPUT_CHARS:
+    if min_output_chars and len(text.strip()) < min_output_chars:
         report.add(
             Reason.ZERO_OUTPUT,
             f"转换结果几乎为空（仅 {len(text.strip())} 个字符），无法提取知识",
@@ -296,30 +406,38 @@ def check_fidelity(
     # not each trip.
     if (
         quality.mojibake_ratio is not None
-        and quality.mojibake_ratio >= MOJIBAKE_FAIL_RATIO
+        and quality.mojibake_ratio >= mojibake_fail_ratio
         and report.verdict is not Verdict.REJECT
     ):
         report.add(
             Reason.MOJIBAKE_PUA,
             f"乱码字符占比 {quality.mojibake_ratio:.1%}，超过 "
-            f"{MOJIBAKE_FAIL_RATIO:.0%} 的可接受上限",
+            f"{mojibake_fail_ratio:.0%} 的可接受上限",
             hint="该文件的文字层无法可靠还原，建议更换来源版本",
             ratio=quality.mojibake_ratio,
             severity=Severity.FATAL,
         )
 
     # ---- coverage ---------------------------------------------------------
+    # ``source_chars`` counts the SOURCE file's own text; the product side is
+    # the produced Markdown (or the engine's own product count).  A
+    # conversion that renders markup (``<table>…``) can legitimately be
+    # *longer* than the source text, so the ratio is clamped at 1.0 — only a
+    # shortfall is a loss.
     if source.source_chars:
-        coverage = len(text) / source.source_chars
+        product_chars = (
+            product_facts.chars if product_facts.chars is not None else len(text)
+        )
+        coverage = min(product_chars / source.source_chars, 1.0)
         metrics["coverage_ratio"] = coverage
-        if coverage < COVERAGE_FAIL_RATIO:
+        if coverage < thresholds["coverage_fail"]:
             report.add(
                 Reason.ZERO_OUTPUT,
                 f"转换后仅剩原文 {coverage:.0%} 的字符量，判定为严重缺失",
                 hint="转换链路可能不支持该文档结构，建议更换文件或改用其他引擎",
                 coverage=coverage,
             )
-        elif coverage < COVERAGE_WARN_RATIO:
+        elif coverage < thresholds["coverage_warn"]:
             report.add(
                 Reason.LOW_YIELD,
                 f"转换后仅剩原文 {coverage:.0%} 的字符量，可能存在内容缺失",
@@ -329,55 +447,77 @@ def check_fidelity(
             )
 
     # ---- structural deltas ------------------------------------------------
+    # Every comparison below is guarded by the fact's comparability flag: a
+    # source-side count whose UNIT differs from the product-side counter
+    # cannot be subtracted (e.g. "``<math>`` elements" vs "``$$…$$`` blocks").
+    # Such a fact is skipped and recorded as ``<name>_comparable: False`` so
+    # the report says "not measured" instead of inventing a loss.
+    comparable = source.comparable or {}
+
+    def _is_comparable(name: str) -> bool:
+        return bool(comparable.get(name, True))
+
     if source.source_table_cells:
-        cells = metrics["table_cells"]
-        lost = (source.source_table_cells - cells) / source.source_table_cells
-        metrics["table_cell_loss"] = lost
-        if lost > STRUCTURE_FAIL_DELTA:
-            report.add(
-                Reason.TABLE_DEGRADATION,
-                f"表格单元格丢失 {lost:.0%}（原文 {source.source_table_cells} → "
-                f"转换后 {cells}）",
-                hint="表格结构未被完整还原，该文档的表格类知识点会失真",
-                lost=lost,
-                source_cells=source.source_table_cells,
-                converted_cells=cells,
-            )
-        elif lost > STRUCTURE_WARN_DELTA:
-            report.add(
-                Reason.TABLE_DEGRADATION,
-                f"表格单元格疑似丢失 {lost:.0%}",
-                hint="可人工抽查表格内容",
-                severity=Severity.WARN,
-                lost=lost,
-            )
+        if not _is_comparable("table_cells"):
+            metrics["table_cell_loss"] = None
+            metrics["table_cells_comparable"] = False
+        else:
+            cells = metrics["table_cells"]
+            lost = (source.source_table_cells - cells) / source.source_table_cells
+            metrics["table_cell_loss"] = lost
+            if lost > thresholds["structure_fail"]:
+                report.add(
+                    Reason.TABLE_DEGRADATION,
+                    f"表格单元格丢失 {lost:.0%}（原文 {source.source_table_cells} → "
+                    f"转换后 {cells}）",
+                    hint="表格结构未被完整还原，该文档的表格类知识点会失真",
+                    lost=lost,
+                    source_cells=source.source_table_cells,
+                    converted_cells=cells,
+                )
+            elif lost > thresholds["structure_warn"]:
+                report.add(
+                    Reason.TABLE_DEGRADATION,
+                    f"表格单元格疑似丢失 {lost:.0%}",
+                    hint="可人工抽查表格内容",
+                    severity=Severity.WARN,
+                    lost=lost,
+                )
 
     if source.source_formulas:
-        formulas = metrics["formulas"]
-        lost = (source.source_formulas - formulas) / source.source_formulas
-        metrics["formula_loss"] = lost
-        if lost > STRUCTURE_WARN_DELTA:
-            report.add(
-                Reason.FORMULA_LOSS,
-                f"公式数量丢失 {lost:.0%}（原文 {source.source_formulas} → "
-                f"转换后 {formulas}）",
-                hint="公式未被完整识别，该文档的公式类知识点会失真",
-                lost=lost,
-            )
+        if not _is_comparable("formulas"):
+            metrics["formula_loss"] = None
+            metrics["formulas_comparable"] = False
+        else:
+            formulas = metrics["formulas"]
+            lost = (source.source_formulas - formulas) / source.source_formulas
+            metrics["formula_loss"] = lost
+            if lost > thresholds["structure_warn"]:
+                report.add(
+                    Reason.FORMULA_LOSS,
+                    f"公式数量丢失 {lost:.0%}（原文 {source.source_formulas} → "
+                    f"转换后 {formulas}）",
+                    hint="公式未被完整识别，该文档的公式类知识点会失真",
+                    lost=lost,
+                )
 
     if source.source_headings:
-        headings = metrics["headings"]
-        lost = (source.source_headings - headings) / source.source_headings
-        metrics["heading_loss"] = lost
-        if lost > STRUCTURE_WARN_DELTA:
-            report.add(
-                Reason.HEADING_HIERARCHY,
-                f"标题数量疑似丢失 {lost:.0%}（原文 {source.source_headings} → "
-                f"转换后 {headings}）",
-                hint="章节层级可能被压平，抽取时知识点归属会偏移",
-                severity=Severity.WARN,
-                lost=lost,
-            )
+        if not _is_comparable("headings"):
+            metrics["heading_loss"] = None
+            metrics["headings_comparable"] = False
+        else:
+            headings = metrics["headings"]
+            lost = (source.source_headings - headings) / source.source_headings
+            metrics["heading_loss"] = lost
+            if lost > thresholds["structure_warn"]:
+                report.add(
+                    Reason.HEADING_HIERARCHY,
+                    f"标题数量疑似丢失 {lost:.0%}（原文 {source.source_headings} → "
+                    f"转换后 {headings}）",
+                    hint="章节层级可能被压平，抽取时知识点归属会偏移",
+                    severity=Severity.WARN,
+                    lost=lost,
+                )
 
     # ---- page completeness ------------------------------------------------
     if require_page_coverage and source.page_count:
@@ -402,9 +542,11 @@ __all__ = [
     "COVERAGE_WARN_RATIO",
     "FidelityResult",
     "MIN_OUTPUT_CHARS",
+    "ProductFacts",
     "SourceFacts",
     "STRUCTURE_FAIL_DELTA",
     "STRUCTURE_WARN_DELTA",
+    "fidelity_thresholds",
     "check_fidelity",
     "count_formulas",
     "count_headings",

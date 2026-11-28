@@ -14,6 +14,16 @@ can be explained to the user and audited later.
 
 from __future__ import annotations
 
+from lightrag.parser.validate.failure import (
+    FailureStage,
+    ParseFailure,
+    STAGE_HINTS,
+    STAGE_LABELS,
+    build_failure_diagnostic,
+    classify_parse_failure,
+    repair_suggestions,
+    stage_label,
+)
 from lightrag.parser.validate.fidelity import (
     FidelityResult,
     SourceFacts,
@@ -50,12 +60,16 @@ from lightrag.parser.validate.vlm_audit import (
 
 __all__ = [
     "ADMISSIBLE_SUFFIXES",
+    "STAGE_HINTS",
+    "STAGE_LABELS",
     "AdmissibilityReport",
     "AuditItem",
     "AuditReport",
+    "FailureStage",
     "FidelityResult",
     "Finding",
     "GateLimits",
+    "ParseFailure",
     "Reason",
     "Severity",
     "SniffResult",
@@ -65,15 +79,19 @@ __all__ = [
     "Verdict",
     "audit_document",
     "audit_sample_rate",
+    "build_failure_diagnostic",
     "check_admissibility",
     "check_fidelity",
     "check_file",
+    "classify_parse_failure",
     "count_formulas",
     "count_headings",
     "count_tables",
     "derive_verdict",
     "measure_text_quality",
     "render_pdf_page_png",
+    "repair_suggestions",
     "should_sample",
     "sniff_bytes",
+    "stage_label",
 ]

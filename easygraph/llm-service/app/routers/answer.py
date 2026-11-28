@@ -70,6 +70,10 @@ class AnswerRequest(BaseModel):
     allowed_entity_keys: list[str] = Field(default_factory=list)
     # 主题内的关系 key 白名单（两端排序后用 U+0001 拼接）
     allowed_relation_keys: list[str] = Field(default_factory=list)
+    # 本次生效的子主题 id（空 = 只做主题级过滤）。
+    # Java 侧已把三类白名单收窄到「主题 ∩ 子主题」，本字段只用于阶段帧标注，
+    # 以及让 BM25 那一路的收窄口径与 LightRAG 那一路保持一致。
+    sub_topic_id: str = ""
     # 采样温度（用户可调）；null 用服务端默认值
     temperature: float | None = None
     # 最终进入提示词的片段条数（用户可调）；null 用默认值

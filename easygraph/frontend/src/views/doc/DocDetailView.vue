@@ -1,14 +1,17 @@
 <!--
   DocDetailView.vue —— EasyGraph 文档详情页（新页签打开）
   ------------------------------------------------------------
-  路由：/doc/:id（:id = topic_file 主键）?tab=origin|chunks|entities|relations
+  路由：/doc/:id（:id = topic_file 主键）?tab=origin|chunks|entities|relations|validate
   数据：GET /api/docs/{id}/detail
+        GET /api/docs/{id}/validation （解析与校验页签，按需拉取）
+        GET /api/docs/{id}/markdown   （转换后的 Markdown，按需拉取）
   用途（用户要求）：点文档管理中某行后新开页签进入，能看到
     - 文档元数据（主题 / 子主题 / 阶段 / 进度）
     - 该文档在克隆图中产生的 实体列表 / 关系列表
     - 该文档涵盖的 块 列表（chunk id）
     - 块的正文文本（用户要求"应该是块文本而不是块名称"）
-  设计：4 个并列页签（原文 / 块 / 实体 / 关系）
+    - 解析与校验报告（准入 / 保真），LightRAG 侧算出来的结论
+  设计：5 个并列页签（原文 / 块 / 实体 / 关系 / 解析与校验）
     - 块 / 实体 / 关系 三页签都用 InsightListView 共享组件（用户要求"统一布局"）
     - 默认每页 10 条，可选页大小（用户要求"10行默认，可选一页多少行"）
   字号：用户要求"字体太小，调大" → 摘要卡、页签标题、内容均放大
@@ -247,6 +250,242 @@
               layout="matrix"
               empty-text="没有关系" />
         </div>
+
+        <!--
+          解析与校验页签（F1）
+          ------------------------------------------------------------
+          展示 LightRAG 侧两道校验闸门的报告：
+            - 准入校验（admission）：文件允不允许进流水线（格式/空文件/加密/需 OCR）
+            - 保真校验（fidelity）：转成 Markdown 之后有没有丢信息（覆盖率/表格/公式/缺页）
+          报告是"算出来却没人看得见"就没意义，所以这里把它接到前端。
+          错误态分三种：
+            - degraded      → 校验报告暂不可用（LightRAG 挂了）
+            - hasReports=false → 没有报告（可能尚未完成抽取）
+            - 有报告        → 正常渲染
+        -->
+        <div v-else-if="activeTab === 'validate'" class="validate-view">
+          <!-- 加载中 -->
+          <div v-if="validationLoading" class="empty-mini">正在获取校验报告…</div>
+
+          <!-- 降级态：LightRAG 不可达 -->
+          <div v-else-if="validation && validation.degraded" class="vd-degraded">
+            <div class="vd-degraded-title">⚠ 校验报告暂不可用</div>
+            <div class="vd-degraded-hint">{{ validation.message || '暂无法获取校验报告，请确认 LightRAG 服务状态' }}</div>
+          </div>
+
+          <!-- 正常路径 / 有诊断 -->
+          <template v-else>
+            <!-- F7 失败诊断包：失败在哪一层 / 为什么 / 怎么办 -->
+            <!-- 放在"没有报告"判断之前：转换失败这类失败压根产不出校验报告，
+                 但诊断包照样有 —— 用户要看的正是这份诊断，不能因为没有报告就藏起来。
+                 同时它与报告可以共存：准入过了但保真没过时，两者一起看才完整。 -->
+            <div v-if="validation && validation.diagnostic" class="vd-diag">
+              <div class="vd-diag-head">
+                <span class="vd-diag-badge">{{ diagnosticStageLabel }}</span>
+                <span class="vd-diag-title">文档抽取失败</span>
+                <span v-if="validation.diagnostic.reason" class="vd-diag-code">
+                  {{ validation.diagnostic.reason }}
+                </span>
+              </div>
+              <!-- 原因说明：一句中文话，说清到底发生了什么 -->
+              <div class="vd-diag-msg">{{ validation.diagnostic.message || '未记录失败原因' }}</div>
+              <!-- 修复建议：这是用户真正需要的行动指引，单独占一行并强调 -->
+              <div v-if="validation.diagnostic.hint" class="vd-diag-hint">
+                💡 修复建议：{{ validation.diagnostic.hint }}
+              </div>
+              <!-- 失败时的错误消息（上游 error_msg，诊断之外的补充） -->
+              <div v-if="validation.errorMsg" class="vd-diag-err">
+                错误消息：{{ validation.errorMsg }}
+              </div>
+              <!-- 全部原因码：多个码说明不止一个问题 -->
+              <div v-if="(validation.diagnostic.codes || []).length > 1" class="vd-diag-codes">
+                全部原因码：{{ validation.diagnostic.codes.join(' / ') }}
+              </div>
+            </div>
+
+            <!--
+              失败诊断包（后端 GET /api/docs/{id}/diagnosis）
+              ------------------------------------------------------------
+              与上面的 validation.diagnostic 是两份不同的东西：
+                - validation.diagnostic 是 LightRAG 写进 doc_status 的**原始**诊断包；
+                - diagnosis 是后端**汇总后**的结构化结论，多了两样用户最需要的：
+                  ① 失败阶段（失败在哪一层：准入/转换/保真/解析/分析/抽取/合并）；
+                  ② **可执行的修复建议**（该换文件还是该换引擎，还是该找运维改配置）。
+              只在文档确实失败时才拉：成功的文档没有诊断可看，没必要多打一次后端。
+
+              用 <template> 包起来：里面的 v-if 与外面的 v-else-if 链是**两段**
+              独立的链（Vue 的 v-else-if 只跟紧邻的上一个 v-if 配对），直接写
+              v-else-if 会把"没有报告"那个分支配错对象。
+            -->
+            <template v-if="diagnosis && diagnosis.available">
+              <div class="vd-diag-block">
+                <div class="vd-sec-title">
+                  失败诊断
+                  <el-tag v-if="diagnosis.stageLabel" type="danger" size="small" effect="dark">
+                    {{ diagnosis.stageLabel }}
+                  </el-tag>
+                  <span v-if="diagnosis.reason" class="vd-diag-code">{{ diagnosis.reason }}</span>
+                </div>
+
+                <!-- 失败概要：阶段 + 原因 + 关键信息 -->
+                <el-descriptions :column="1" border size="small" class="vd-desc">
+                  <el-descriptions-item label="失败阶段">
+                    {{ diagnosis.stageLabel || diagnosis.stage || '—' }}
+                  </el-descriptions-item>
+                  <el-descriptions-item label="原因">
+                    {{ diagnosis.diagnosisMessage || diagnosis.errorMsg || '未记录失败原因' }}
+                  </el-descriptions-item>
+                  <el-descriptions-item label="解析引擎">
+                    {{ diagnosis.parseEngine || '—' }}
+                  </el-descriptions-item>
+                  <el-descriptions-item label="错误信息">
+                    <span v-if="diagnosis.errorMsg" class="vd-err">{{ diagnosis.errorMsg }}</span>
+                    <span v-else class="dim">无</span>
+                  </el-descriptions-item>
+                </el-descriptions>
+
+                <!-- 修复建议：这是用户最需要的行动指引，逐条列出 -->
+                <div v-if="(diagnosis.suggestions || []).length" class="vd-diag-suggest">
+                  <div class="vd-diag-block-title">💡 修复建议</div>
+                  <ul class="vd-suggestions">
+                    <li v-for="(s, i) in diagnosis.suggestions" :key="i">{{ s }}</li>
+                  </ul>
+                </div>
+
+                <!-- 全部原因码 -->
+                <div v-if="(diagnosis.codes || []).length > 1" class="vd-diag-codes">
+                  全部原因码：{{ diagnosis.codes.join(' / ') }}
+                </div>
+              </div>
+            </template>
+
+            <!-- 没有报告（尚未完成抽取 / 报告确实不存在） -->
+            <div v-else-if="!validation || !validation.hasReports" class="empty-mini">
+              {{ (validation && validation.message) || '该文档没有校验报告，可能尚未完成抽取' }}
+            </div>
+
+            <!-- 有报告：渲染报告 -->
+            <template v-else>
+              <!-- 概览：解析引擎 / 格式 / 状态 / 更新时间 / 错误信息 -->
+              <el-descriptions :column="1" border size="small" class="vd-desc">
+                <el-descriptions-item label="解析引擎">{{ validation.parseEngine || '—' }}</el-descriptions-item>
+                <el-descriptions-item label="解析格式">{{ validation.parseFormat || '—' }}</el-descriptions-item>
+                <el-descriptions-item label="文档状态">
+                  <el-tag :type="statusTagType(validation.status)" size="small">{{ validation.status || '—' }}</el-tag>
+                </el-descriptions-item>
+                <el-descriptions-item label="更新时间">{{ fmtTime(validation.updatedAt) }}</el-descriptions-item>
+                <el-descriptions-item label="错误信息">
+                  <span v-if="validation.errorMsg" class="vd-err">{{ validation.errorMsg }}</span>
+                  <span v-else class="dim">无</span>
+                </el-descriptions-item>
+              </el-descriptions>
+
+              <!--
+                解析引擎降级提示（F9）
+                ------------------------------------------------------------
+                非空 = 这篇文档是**降级路径**跑出来的：在线引擎（百度）因配额 /
+                限流 / 超时 / 5xx / 连接失败失败后，自动改用本地引擎重试过一次。
+                版面质量与在线解析不同，用户需要知道这件事（也便于运维核对）。
+              -->
+              <div v-if="validation.fallback" class="vd-fallback">
+                <el-tag type="warning" size="small" effect="dark">已降级解析</el-tag>
+                <span class="vd-fallback-text">
+                  {{ validation.fallback.notice || ('已从 ' + (validation.fallback.from_engine || '在线引擎') + ' 降级到 ' + (validation.fallback.to_engine || '本地引擎')) }}
+                </span>
+              </div>
+
+              <!-- 准入报告 -->
+              <div class="vd-sec">
+                <div class="vd-sec-title">
+                  准入校验（文件能否进入流水线）
+                  <el-tag v-if="validation.admission" :type="verdictTagType(validation.admission.verdict)" size="small">
+                    {{ verdictLabel(validation.admission.verdict) }}
+                  </el-tag>
+                </div>
+                <template v-if="validation.admission">
+                  <!-- 概要：是否需要 OCR / 识别到的后缀 -->
+                  <el-descriptions :column="1" border size="small" class="vd-desc">
+                    <el-descriptions-item label="需要 OCR">
+                      {{ validation.admission.needs_ocr ? '是（该文件需走 OCR 解析分支）' : '否' }}
+                    </el-descriptions-item>
+                    <el-descriptions-item label="识别到的格式">
+                      {{ validation.admission.detected_suffix || '—' }}
+                    </el-descriptions-item>
+                  </el-descriptions>
+                  <!-- findings：每条带 severity 着色 -->
+                  <div v-if="(validation.admission.findings || []).length" class="vd-findings">
+                    <div v-for="(f, i) in validation.admission.findings" :key="i" class="vd-finding">
+                      <!-- severity 用 tag 突出：fatal 红、warn 橙 -->
+                      <el-tag :type="severityTagType(f.severity)" size="small" effect="dark" class="vd-sev">
+                        {{ severityLabel(f.severity) }}
+                      </el-tag>
+                      <span class="vd-reason">{{ f.reason }}</span>
+                      <span class="vd-msg">{{ f.message }}</span>
+                      <div v-if="f.hint" class="vd-hint">💡 {{ f.hint }}</div>
+                    </div>
+                  </div>
+                  <div v-else class="vd-none">准入校验通过，没有发现问题。</div>
+                </template>
+                <div v-else class="vd-none">没有准入报告。</div>
+              </div>
+
+              <!-- 保真报告 -->
+              <div class="vd-sec">
+                <div class="vd-sec-title">
+                  保真校验（转换后有没有丢信息）
+                  <el-tag v-if="validation.fidelity" :type="verdictTagType(validation.fidelity.verdict)" size="small">
+                    {{ verdictLabel(validation.fidelity.verdict) }}
+                  </el-tag>
+                </div>
+                <template v-if="validation.fidelity">
+                  <!-- metrics：各项量化指标 -->
+                  <el-descriptions v-if="hasMetrics(validation.fidelity)" :column="1" border size="small" class="vd-desc">
+                    <el-descriptions-item
+                        v-for="(val, key) in validation.fidelity.metrics"
+                        :key="key"
+                        :label="metricLabel(key)">
+                      {{ formatMetric(val) }}
+                    </el-descriptions-item>
+                  </el-descriptions>
+                  <!-- findings：每条带 severity 着色 -->
+                  <div v-if="(validation.fidelity.findings || []).length" class="vd-findings">
+                    <div v-for="(f, i) in validation.fidelity.findings" :key="i" class="vd-finding">
+                      <!-- severity 用 tag 突出：fatal 红、warn 橙 -->
+                      <el-tag :type="severityTagType(f.severity)" size="small" effect="dark" class="vd-sev">
+                        {{ severityLabel(f.severity) }}
+                      </el-tag>
+                      <span class="vd-reason">{{ f.reason }}</span>
+                      <span class="vd-msg">{{ f.message }}</span>
+                      <div v-if="f.hint" class="vd-hint">💡 {{ f.hint }}</div>
+                    </div>
+                  </div>
+                  <div v-else class="vd-none">保真校验通过，没有发现问题。</div>
+                </template>
+                <div v-else class="vd-none">没有保真报告。</div>
+              </div>
+
+              <!-- 查看原文 Markdown（转换后的产物，不是上传的原件） -->
+              <div class="vd-sec">
+                <div class="vd-sec-title">
+                  转换后的 Markdown
+                  <el-button size="small" :loading="markdownLoading" @click="loadMarkdown">
+                    {{ markdownData && markdownData.available ? '刷新' : '加载原文 Markdown' }}
+                  </el-button>
+                </div>
+                <!-- 加载中 -->
+                <div v-if="markdownLoading" class="empty-mini">正在加载…</div>
+                <!-- 不可用：明确说明原因，不造假数据 -->
+                <div v-else-if="!markdownData || !markdownData.available" class="vd-none">
+                  {{ (markdownData && markdownData.message) || '尚未加载转换后的 Markdown' }}
+                </div>
+                <!-- 有内容：按 Markdown 渲染 -->
+                <div v-else class="vd-md-wrap">
+                  <MarkdownView :source="markdownData.content" class="origin-md" />
+                </div>
+              </div>
+            </template>
+          </template>
+        </div>
       </div>
 
       <!-- 块详情弹窗（与主题洞察页同款） -->
@@ -370,6 +609,283 @@ const typeColors = ref({});
 // 当前勾选的实体类型集合，空数组时实体列表整体隐藏
 const selectedTypes = ref([]);
 
+/* ============================================================
+ * 解析与校验页签（F1）的数据
+ *   - validation：GET /api/docs/{id}/validation 的响应
+ *   - validationLoading：请求中
+ *   - diagnosis：GET /api/docs/{id}/diagnosis 的响应（失败诊断包）
+ *   - markdownData：GET /api/docs/{id}/markdown 的响应（转换后的 Markdown）
+ *   - markdownLoading：请求中
+ * 说明：校验报告按需拉取（进这个页签时才拉），不拖慢详情页首屏。
+ * ============================================================ */
+// 校验报告数据；null 表示还没拉过
+const validation = ref(null);
+// 校验报告加载态
+const validationLoading = ref(false);
+// 失败诊断包数据；null 表示还没拉过 / 没有诊断
+const diagnosis = ref(null);
+// 转换后 Markdown 的数据；null 表示还没拉过
+const markdownData = ref(null);
+// 转换后 Markdown 的加载态
+const markdownLoading = ref(false);
+
+/**
+ * loadValidation —— 拉取这篇文档的校验报告（准入 / 保真）。
+ *
+ * 后端契约：GET /api/docs/{id}/validation
+ *   - ok=true, hasReports=false, degraded=false → 还没抽完，没有报告
+ *   - ok=true, hasReports=false, degraded=true  → LightRAG 不可达（降级态）
+ *   - ok=true, hasReports=true                  → 有报告
+ * 失败（网络异常）也按降级态处理，前端展示"暂不可用"而不是白屏。
+ *
+ * 拉到报告后顺手判断"这篇是不是失败了"：是的话就再拉一次失败诊断包
+ * （阶段 + 修复建议）。成功的文档不拉——没有诊断可看，多打一次后端没意义。
+ */
+async function loadValidation() {
+  // 无 id（路由异常）直接返回，不发请求
+  if (!props.id) return;
+  // 进入加载态
+  validationLoading.value = true;
+  // 请求 / 解析异常统一 catch
+  try {
+    // 拉校验报告
+    const r = await fetch('/api/docs/' + encodeURIComponent(props.id) + '/validation');
+    // 解析 JSON
+    const j = await r.json();
+    // 写入响应式状态，模板据此渲染
+    validation.value = j;
+    // 文档确实失败时才去拉诊断包
+    if (isDocFailed(j)) loadDiagnosis();
+  // 网络异常：按降级态处理（与后端的 degraded 语义一致）
+  } catch (e) {
+    // 控制台留痕
+    console.warn('[DocDetailView] loadValidation failed:', e);
+    // 降级态数据
+    validation.value = {
+      ok: true,
+      hasReports: false,
+      degraded: true,
+      message: '暂无法获取校验报告，请确认 LightRAG 服务状态',
+    };
+  // finally 收尾
+  } finally {
+    // 无论成败都复位
+    validationLoading.value = false;
+  }
+}
+
+/**
+ * isDocFailed —— 这篇文档是不是失败状态。
+ *
+ * 判定依据有两处：上游给的 status（FAILED / failed），以及有没有 errorMsg。
+ * 两个都看的原因：status 是后端给的、errorMsg 是流水线写的实况，两者在
+ * 极端情况下可能不一致（状态写成功但错误信息还在），任一命中就当失败，
+ * 宁可多拉一次诊断，也不要在失败文档上把诊断藏起来。
+ */
+function isDocFailed(v) {
+  // 没有响应体 → 不是失败
+  if (!v) return false;
+  // 状态是小写 failed（LightRAG 的 DocStatus.FAILED 值）
+  const status = String(v.status || '').toLowerCase();
+  // 状态命中
+  if (status === 'failed') return true;
+  // 有错误信息也算失败
+  return !!(v.errorMsg && String(v.errorMsg).trim());
+}
+
+/**
+ * loadDiagnosis —— 拉取这篇文档的失败诊断包。
+ *
+ * 后端契约：GET /api/docs/{id}/diagnosis
+ *   - ok=true, available=true  → 有诊断（stage / stageLabel / suggestions）
+ *   - ok=true, available=false → 没有诊断信息（前端不渲染这块）
+ *   - degraded=true            → LightRAG 不可达（同样不渲染）
+ * 网络异常同样按"没有诊断"处理：诊断是锦上添花，不能因为它把整个页签带崩。
+ */
+async function loadDiagnosis() {
+  // 无 id（路由异常）直接返回
+  if (!props.id) return;
+  try {
+    // 拉失败诊断包
+    const r = await fetch('/api/docs/' + encodeURIComponent(props.id) + '/diagnosis');
+    // 解析 JSON
+    const j = await r.json();
+    // 写入响应式状态，模板据此渲染
+    diagnosis.value = j;
+  // 网络异常：按"没有诊断"处理，不阻断页签
+  } catch (e) {
+    // 控制台留痕
+    console.warn('[DocDetailView] loadDiagnosis failed:', e);
+    // 置空，模板走"不渲染"分支
+    diagnosis.value = null;
+  }
+}
+
+/**
+ * loadMarkdown —— 拉取这篇文档"转换后的 Markdown 正文"。
+ *
+ * 与"原文"页签不同：原文页签是用户上传的原件，
+ * 这里是从 LightRAG 的 full_docs 读出来的解析产物——保真校验实际检查的那份。
+ * 拿不到时后端给 available=false + message，前端直接展示原因，不造假数据。
+ */
+async function loadMarkdown() {
+  // 无 id 直接返回
+  if (!props.id) return;
+  // 进入加载态
+  markdownLoading.value = true;
+  // 请求 / 解析异常统一 catch
+  try {
+    // 拉转换后的 Markdown
+    const r = await fetch('/api/docs/' + encodeURIComponent(props.id) + '/markdown');
+    // 解析 JSON
+    const j = await r.json();
+    // 写入响应式状态
+    markdownData.value = j;
+  // 网络异常：给出明确原因，不留空白
+  } catch (e) {
+    // 控制台留痕
+    console.warn('[DocDetailView] loadMarkdown failed:', e);
+    // 不可用态数据
+    markdownData.value = {
+      ok: false,
+      available: false,
+      message: '加载转换后的 Markdown 失败，请稍后重试',
+    };
+  // finally 收尾
+  } finally {
+    // 无论成败都复位
+    markdownLoading.value = false;
+  }
+}
+
+/**
+ * severityTagType —— severity → el-tag 的 type（准入 findings 要突出严重程度）。
+ * fatal → danger（红）、warn → warning（橙）、其它 → info。
+ */
+function severityTagType(sev) {
+  // 致命问题：红色
+  if (sev === 'fatal') return 'danger';
+  // 警告：橙色
+  if (sev === 'warn') return 'warning';
+  // 其它：普通灰
+  return 'info';
+}
+
+/**
+ * severityLabel —— severity 的中文标签。
+ */
+function severityLabel(sev) {
+  // 致命
+  if (sev === 'fatal') return '致命';
+  // 警告
+  if (sev === 'warn') return '警告';
+  // 其它原样显示
+  return sev || '—';
+}
+
+/**
+ * verdictTagType —— 判定结果 → el-tag 的 type。
+ * accept → success（绿）、warn → warning（橙）、reject → danger（红）。
+ */
+function verdictTagType(v) {
+  // 通过
+  if (v === 'accept') return 'success';
+  // 有警告
+  if (v === 'warn') return 'warning';
+  // 拒绝
+  if (v === 'reject') return 'danger';
+  // 其它
+  return 'info';
+}
+
+/**
+ * verdictLabel —— 判定结果的中文标签。
+ */
+function verdictLabel(v) {
+  // 通过
+  if (v === 'accept') return '通过';
+  // 有警告
+  if (v === 'warn') return '有警告';
+  // 拒绝
+  if (v === 'reject') return '未通过';
+  // 其它原样
+  return v || '—';
+}
+
+/**
+ * statusTagType —— 文档状态 → el-tag 的 type。
+ */
+function statusTagType(s) {
+  // 处理完成
+  if (s === 'PROCESSED') return 'success';
+  // 失败
+  if (s === 'FAILED') return 'danger';
+  // 处理中
+  if (s === 'PROCESSING' || s === 'PARSING' || s === 'ANALYZING') return 'warning';
+  // 排队中
+  if (s === 'PENDING') return 'info';
+  // 其它
+  return 'info';
+}
+
+/**
+ * hasMetrics —— 保真报告里有没有可展示的量化指标。
+ */
+function hasMetrics(rep) {
+  // 报告为空或没有 metrics 字段
+  if (!rep || !rep.metrics) return false;
+  // 至少有一个键才展示
+  return Object.keys(rep.metrics).length > 0;
+}
+
+/**
+ * metricLabel —— 指标键 → 中文标签（LightRAG 侧的 key 是英文 snake_case）。
+ * 未识别的 key 原样显示，避免"翻译表缺一项就看不到这个指标"。
+ */
+const METRIC_LABELS = {
+  markdown_chars: 'Markdown 字符数',
+  product_chars: '产物字符数',
+  source_chars: '原文字符数',
+  coverage_ratio: '内容覆盖率',
+  tables: '表格数',
+  table_cells: '表格单元格数',
+  formulas: '公式数',
+  headings: '标题数',
+  pages: '页数',
+  replacement_chars: '解码失败字符数',
+  mojibake_ratio: '乱码比例',
+  control_chars: '控制字符数',
+  table_cell_loss: '表格单元格丢失率',
+  table_loss: '表格丢失率',
+  formula_loss: '公式丢失率',
+  heading_loss: '标题丢失率',
+  page_loss: '缺页数',
+  table_cells_comparable: '表格单元格可比对',
+};
+function metricLabel(key) {
+  // 有中文标签就用中文
+  return METRIC_LABELS[key] || key;
+}
+
+/**
+ * formatMetric —— 指标值 → 可读字符串。
+ * 比率类（0~1）转成百分比，数值直接显示，null 显示"—"。
+ */
+function formatMetric(v) {
+  // 空值
+  if (v === null || v === undefined) return '—';
+  // 布尔值：显示是/否
+  if (typeof v === 'boolean') return v ? '是' : '否';
+  // 比率类：键名以 _ratio 结尾的值按百分比展示
+  if (typeof v === 'number' && v >= 0 && v <= 1) return (v * 100).toFixed(1) + '%';
+  // 其它数值直接显示
+  if (typeof v === 'number') return String(v);
+  // 对象/数组转 JSON 展示
+  if (typeof v === 'object') return JSON.stringify(v);
+  // 字符串原样
+  return String(v);
+}
+
 // ============== 文档切换器数据（主题 / 子主题 / 候选文档） ==============
 // 主题列表（用于顶部下拉）
 // 只用于"主题"筛选下拉的候选，失败时下拉为空但不影响详情主数据
@@ -467,7 +983,7 @@ function switchDoc(newId) {
   window.open(u.toString(), '_blank');
 }
 
-// tab 列表（原文 / 块 / 实体 / 关系）—— 原文 tab 不显示数量
+// tab 列表（原文 / 块 / 实体 / 关系 / 解析与校验）—— 原文 tab 不显示数量
 const tabs = computed(() => [
   // 原文页签：不统计数量（count 为 null 时模板不渲染括号）
   { key: 'origin',    label: '原文', count: null },
@@ -476,9 +992,27 @@ const tabs = computed(() => [
   // 实体页签：数量优先取后端 entityCount，?. 保证 data 未加载时不出错
   { key: 'entities',  label: '实体',   count: data.value?.entityCount  || (data.value?.entities  || []).length },
   // 关系页签：同理；computed 依赖 data，详情加载完成自动重算刷新徽标
-  { key: 'relations', label: '关系',   count: data.value?.relationCount|| (data.value?.relations || []).length }
-// 四个页签配置组装完毕，模板 v-for 渲染成页签条
+  { key: 'relations', label: '关系',   count: data.value?.relationCount|| (data.value?.relations || []).length },
+  // 解析与校验页签（F1）：数量取决于有没有报告，取不到时不给数字
+  { key: 'validate',  label: '解析与校验', count: validation.value?.hasReports ? 2 : null }
 ]);
+
+/**
+ * diagnosticStageLabel —— 失败诊断包的中文阶段标签（F7）。
+ *
+ * 后端给的 `stageLabel` 已经是中文（"保真校验"/"结构化转换"……），
+ * 直接用；万一是旧版本后端没给这个字段，就按 `stage` 兜底成英文枚举值。
+ */
+const diagnosticStageLabel = computed(() => {
+  // 没有诊断包就没有阶段
+  const diag = validation.value?.diagnostic;
+  // 无诊断返回空串（模板里这块不渲染）
+  if (!diag) return '';
+  // 上游算好的中文标签优先
+  if (diag.stageLabel) return diag.stageLabel;
+  // 退回机器可读的阶段名
+  return diag.stage || '';
+});
 
 /* ============================================================
  * 实体类型筛选（与图谱页同款：每个主题/文档各自一套类型）
@@ -607,17 +1141,29 @@ const filteredEntities = computed(() => {
  * ============================================================ */
 /**
  * resolveTabFromUrl —— 进页时读 URL 上的 ?tab=，决定默认落在哪个页签。
- * 白名单校验（origin / chunks / entities / relations）：乱传的值直接忽略，
+ * 白名单校验（origin / chunks / entities / relations / validate）：乱传的值直接忽略，
  * 否则 activeTab 会被设成模板里没有的分支名，整页列表区变空白。
  */
 function resolveTabFromUrl() {
   // 没有 tab 参数就取空串，后面白名单校验自然不通过
   const q = (route.query && route.query.tab) ? String(route.query.tab) : '';
   // 合法页签名白名单，必须与模板里的 v-if 分支一一对应
-  const allow = ['origin', 'chunks', 'entities', 'relations'];
+  const allow = ['origin', 'chunks', 'entities', 'relations', 'validate'];
   // 命中白名单才切页签，保证非法参数不会把页面切到空白
   if (allow.includes(q)) activeTab.value = q;
 }
+
+/**
+ * watch(activeTab) —— 第一次切到「解析与校验」页签时才去拉报告。
+ * 为什么按需拉：校验报告要绕一圈 LightRAG，首屏就拉会拖慢详情页打开速度。
+ * 关键路径：已经拉过就不再重复请求（用户来回切页签不该每次都打后端）。
+ */
+watch(activeTab, (v) => {
+  // 不是校验页签不管
+  if (v !== 'validate') return;
+  // 还没拉过才拉
+  if (!validation.value) loadValidation();
+});
 
 // 原文页签现在由 MarkdownView 直接渲染 data.rawContent（组件内部做缓存与 Mermaid 增强）
 
@@ -873,7 +1419,14 @@ async function loadDetail() {
  */
 // 路由 id 变化（极少触发）也重拉
 // watch getter 形式监听 props.id：组件复用（路由 /doc/a → /doc/b）时 onMounted 不会重跑，必须靠 watch
-watch(() => props.id, (v) => { if (v) loadDetail(); });
+watch(() => props.id, (v) => {
+  // 切文档时把校验报告、失败诊断与转换后 Markdown 清空：它们是上一篇文档的，不能留在新文档页签上
+  validation.value = null;
+  diagnosis.value = null;
+  markdownData.value = null;
+  // 有新 id 才重拉详情
+  if (v) loadDetail();
+});
 
 /**
  * onMounted —— 进页三件事：解析 ?tab= 决定落哪个页签、拉主题候选、拉文档详情。
@@ -1231,6 +1784,114 @@ watch(() => filter.value.subTopicId, () => refreshDocSwitch());
 .origin-md :deep(th), .origin-md :deep(td) { border: 1px solid #e2e8f0; padding: 6px 10px; text-align: left; }
 .origin-md :deep(th) { background: #f1f5f9; font-weight: 700; }
 .empty-mini { padding: 30px 0; color: #94a3b8; text-align: center; font-size: 14px; }
+
+/* ===== 解析与校验页签（F1） ===== */
+/* 外层：白底卡，与其它页签的容器风格一致 */
+.validate-view {
+  display: flex; flex-direction: column; gap: 16px;
+  background: rgba(255, 255, 255, .88); border-radius: 12px;
+  border: 1px solid #c5d4e8; padding: 16px 20px;
+  box-shadow: 0 4px 14px rgba(31, 45, 61, .08);
+}
+/* 降级态：LightRAG 不可达时的醒目提示（橙色，区别于红色的错误） */
+.vd-degraded {
+  padding: 18px 20px; border-radius: 10px;
+  background: var(--el-color-warning-light-9);
+  border: 1px solid var(--el-color-warning-light-5);
+}
+.vd-degraded-title { font-size: 15px; font-weight: 700; color: var(--el-color-warning-dark-2); margin-bottom: 6px; }
+.vd-degraded-hint { font-size: 13px; color: var(--el-color-warning-dark-2); opacity: .9; }
+/* F7 失败诊断包：玫红底 + 红边，与"通过态"（绿）与"降级态"（橙）三者可区分 */
+.vd-diag {
+  padding: 14px 16px; border-radius: 10px;
+  background: var(--tint-rose); border: 1px solid var(--tint-rose-bd);
+  border-left: 4px solid var(--danger);
+  display: flex; flex-direction: column; gap: 6px;
+}
+/* 头部：阶段徽标 + 标题 + 机器可读原因码 */
+.vd-diag-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+/* 阶段徽标：告诉用户"卡在哪一层"——换文件还是换引擎全看它 */
+.vd-diag-badge {
+  font-size: 12px; font-weight: 800; color: #fff;
+  background: var(--danger); padding: 2px 9px; border-radius: 999px;
+}
+.vd-diag-title { font-size: 14px; font-weight: 800; color: #8a1f3d; }
+/* 原因码：等宽字体，和后端的机器可读码一一对应 */
+.vd-diag-code {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 12px; color: var(--danger); opacity: .85;
+}
+/* 原因说明：一句中文话 */
+.vd-diag-msg { font-size: 13px; color: #1f2937; font-weight: 600; line-height: 1.7; }
+/* 修复建议：用户真正需要的行动指引——单独一行、琥珀色底、最醒目 */
+.vd-diag-hint {
+  font-size: 13px; line-height: 1.7; font-weight: 700; color: #7c2d12;
+  background: var(--gold-soft); border: 1px solid var(--gold);
+  border-radius: 8px; padding: 8px 12px;
+}
+/* 失败时的错误消息：补充信息，比诊断弱一档 */
+.vd-diag-err { font-size: 12px; color: #9f1239; opacity: .9; word-break: break-word; }
+/* 全部原因码：多个码说明不止一个问题 */
+.vd-diag-codes { font-size: 12px; color: #6b7a8f; }
+/* 失败诊断区块：与上面的原始诊断包视觉上区分（白底 + 深色边框，不再是玫红） */
+.vd-diag-block {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 14px 16px; border-radius: 10px;
+  background: #fff; border: 1px solid #dbe3ee;
+  border-left: 4px solid var(--danger);
+}
+/* 区块内的小标题（"💡 修复建议"） */
+.vd-diag-block-title { font-size: 13px; font-weight: 800; color: #0f1a2a; }
+/* 修复建议列表：逐条列出，最上面那条是最具体的那条 */
+.vd-diag-suggest {
+  padding: 10px 14px; border-radius: 8px;
+  background: var(--gold-soft); border: 1px solid var(--gold);
+}
+.vd-suggestions {
+  margin: 6px 0 0; padding-left: 20px;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.vd-suggestions li { font-size: 13px; line-height: 1.75; color: #7c2d12; font-weight: 600; }
+/* 每个分区（准入 / 保真 / Markdown）：标题 + 内容 */
+.vd-sec { display: flex; flex-direction: column; gap: 10px; }
+.vd-sec-title {
+  display: flex; align-items: center; gap: 10px;
+  font-size: 14px; font-weight: 800; color: #0f1a2a;
+  padding-bottom: 6px; border-bottom: 1px solid #e2e8f0;
+}
+/* 描述列表：紧凑一点，别让指标表占满屏 */
+.vd-desc :deep(.el-descriptions__label) { width: 160px; color: #475569; font-weight: 600; }
+.vd-desc :deep(.el-descriptions__content) { color: #1f2937; word-break: break-word; }
+/* 降级提示（F9）：橙色系，与"失败"的红区分开 —— 降级后的文档最终是成功的 */
+.vd-fallback {
+  margin-top: 10px; padding: 8px 12px; border-radius: 8px;
+  background: #fffbeb; border: 1px solid #fde68a;
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px;
+  font-size: 13px; line-height: 1.7;
+}
+.vd-fallback-text { color: #92400e; flex: 1; min-width: 0; word-break: break-word; }
+/* findings 列表：每条一条，左侧靠 severity 标签点出严重程度 */
+.vd-findings { display: flex; flex-direction: column; gap: 8px; }
+.vd-finding {
+  padding: 8px 12px; border-radius: 8px;
+  background: #f8fafc; border: 1px solid #eef2f7;
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px;
+  font-size: 13px; line-height: 1.7;
+}
+.vd-sev { flex: 0 0 auto; }
+.vd-reason { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; color: #64748b; }
+.vd-msg { color: #1f2937; font-weight: 600; }
+/* hint 独占一行：这是"该怎么做"，需要与 message 视觉上分开 */
+.vd-hint { flex: 0 0 100%; font-size: 12px; color: #b45309; padding-left: 2px; }
+/* 没有 findings / 没有报告时的说明文字 */
+.vd-none { font-size: 13px; color: #94a3b8; padding: 8px 0; }
+/* 错误信息（上游 error_msg） */
+.vd-err { color: var(--el-color-danger); font-size: 13px; }
+/* 转换后 Markdown 的渲染容器：白底 + 可滚动，避免长文档把页面撑爆 */
+.vd-md-wrap {
+  max-height: 520px; overflow-y: auto;
+  background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px 18px;
+}
 
 /* ===== 块详情弹窗样式（与主题洞察页同款） ===== */
 .dlg-loading { text-align: center; padding: 30px 0; color: #64748b; }

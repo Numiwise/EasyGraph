@@ -117,6 +117,20 @@ class NativeDocxParser(NativeParserBase):
             parse_metadata=metadata,
         )
 
+    def collect_source_facts(
+        self, source: Path, metadata: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Measure the DOCX's own facts for the fidelity gate.
+
+        The numbers come from the OOXML package itself — the raw ``w:t``
+        text, the physical table cells, the OMML formulas and the outline
+        levels — so they are independent of what the parser produced.  A
+        diff against the IR can therefore actually detect a loss.
+        """
+        from lightrag.parser.docx.source_facts import collect_docx_source_facts
+
+        return collect_docx_source_facts(source)
+
     def finalize_parse_warnings(
         self,
         warnings: dict[str, Any],

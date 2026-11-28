@@ -45,6 +45,8 @@ import com.lightrag.easygraph.repository.mapper.TopicMapper;
 import com.lightrag.easygraph.search.DocIndexService;
 // IngestService —— 具体执行者：读文件、调 LightRAG、打标签、写台账
 import com.lightrag.easygraph.service.ingest.IngestService;
+// IngestTracker —— 内存进度账本，抽取失败时读它写的可读诊断文案
+import com.lightrag.easygraph.service.ingest.IngestTracker;
 // FileStorageService —— 对象存储（MinIO）读写，用来取原文开头做摘要
 import com.lightrag.easygraph.storage.FileStorageService;
 
@@ -63,6 +65,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 // List —— tags 集合类型
 import java.util.List;
+// Map —— 进度账本快照的承载类型
+import java.util.Map;
 
 /**
  * 抽取管线。
@@ -101,13 +105,17 @@ public class ExtractPipeline {
     private final Neo4jClient neo4jClient;
     // 对象存储：读原文开头当 ES 的正文摘要
     private final FileStorageService fileStorageService;
+    // 内存进度账本：抽取失败时读它的 note（那里写的是可读的诊断文案），
+    //   让 pipeline_run 的 error 字段也能给出"为什么失败 + 怎么改"，
+    //   而不是只有一句"抽取未成功（status=failed）"。
+    private final IngestTracker ingestTracker;
 
     /** LightRAG 写 Neo4j 用的主 label，与 IngestService 保持同一个配置键。 */
     @Value("${lightrag.base-label:all_topics}")
     // 主 label 的值：Neo4j 里靠它区分环境/租户，没配就用 all_topics
     private String baseLabel;
 
-    // 构造器注入：7 个依赖全是单例，编排器本身不持有任何请求级状态
+    // 构造器注入：8 个依赖全是单例，编排器本身不持有任何请求级状态
     public ExtractPipeline(IngestService ingestService,
                            // 具体执行者：负责读文件、调 LightRAG、打标签、写台账
                            TopicFileMapper topicFileMapper,
@@ -120,7 +128,9 @@ public class ExtractPipeline {
                            // 进度上报：驱动前端进度条
                            Neo4jClient neo4jClient,
                            // 图库：按 docId 取实体标签
-                           FileStorageService fileStorageService) {
+                           FileStorageService fileStorageService,
+                           // 进度账本：抽取失败时读它的失败原因（可读诊断文案）
+                           IngestTracker ingestTracker) {
         // 全部赋给 final 字段，执行期间只读，天然线程安全
         this.ingestService = ingestService;
         // 文件台账 mapper 引用
@@ -135,7 +145,9 @@ public class ExtractPipeline {
         this.neo4jClient = neo4jClient;
         // 对象存储引用
         this.fileStorageService = fileStorageService;
-    // 构造器结束：7 个依赖都成了 final 字段，execute 期间无需加锁
+        // 进度账本引用
+        this.ingestTracker = ingestTracker;
+    // 构造器结束：8 个依赖都成了 final 字段，execute 期间无需加锁
     }
 
     /**
@@ -180,10 +192,10 @@ public class ExtractPipeline {
             boolean ok = after != null && "extracted".equals(after.getStatus());
             // 状态不是 extracted 就判失败并把真实状态回写到管线记录，方便前端排查
             if (!ok) {
-                // 拼接失败原因：after 为 null 说明记录中途被删，否则打真实状态值
-                runService.fail(runId, "抽取未成功（status="
-                        // 记录已被删时状态无从取起，用 null 兜住避免空指针
-                        + (after == null ? "null" : after.getStatus()) + "）");
+                // 失败原因：优先用进度账本里那条"可读诊断文案"（IngestService 写的
+                //   "为什么失败 + 怎么改"），读不到才退回状态值。
+                //   前端轮询的是 pipeline_run，诊断文案必须落到这里用户才看得到。
+                runService.fail(runId, failureReason(trackId, after));
                 // 失败分支到此结束，不再往下建索引
                 return;
             // if 结束：状态为 extracted 才算成功，继续走索引与收尾阶段
@@ -215,6 +227,42 @@ public class ExtractPipeline {
         // catch 结束：异常已落成 failed 记录，不再向上抛给 worker
         }
     // 方法结束：成功走 finish，失败走 fail，管线状态一定有终态
+    }
+
+    /**
+     * failureReason —— 组装抽取失败的原因文案。
+     *
+     * <p>为什么要绕一圈进度账本？
+     *   IngestService 在失败时会把可读诊断（"文件已加密，请去掉打开密码后重新导出"）
+     *   写进 ingest_track.note；而前端轮询的是 pipeline_run。
+     *   不把这条文案搬到 pipeline_run.error，用户在进度条上看到的就只剩
+     *   "抽取未成功（status=failed）"，等于白翻译了。
+     *
+     * @param trackId 老进度条 id（能定位到那条 note）
+     * @param after   回查到的文件记录（读不到就退回报状态值）
+     * @return 失败原因文案
+     */
+    // 私有方法：拼失败原因
+    private String failureReason(String trackId, TopicFile after) {
+        // try 包住读账本：账本读不到不该让失败分支再抛一次
+        try {
+            // 读进度账本快照
+            Map<String, Object> snap = ingestTracker.get(trackId);
+            // note 字段是失败时写入的可读诊断文案
+            Object note = snap == null ? null : snap.get("note");
+            // note 非空且不像默认文案时才用（stage='failed' 时 note 就是失败原因）
+            if (note != null && !String.valueOf(note).isBlank()) {
+                // 返回这条可读诊断
+                return String.valueOf(note);
+            // if 结束
+            }
+        // catch 分支：账本读失败时退回报状态值
+        } catch (Exception ignored) { }
+        // 兜底：只有状态值，没有更细的原因
+        return "抽取未成功（status="
+                // 记录已被删时状态无从取起，用 null 兜住避免空指针
+                + (after == null ? "null" : after.getStatus()) + "）";
+    // failureReason 方法结束
     }
 
     /**

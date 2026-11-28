@@ -33,6 +33,7 @@ Two rules the whole module obeys:
 
 from __future__ import annotations
 
+import os
 import unicodedata
 from dataclasses import dataclass
 from typing import Any
@@ -44,6 +45,43 @@ MIN_DECIDABLE_CHARS = 200
 #: characters that are damaged).  ``None`` = not decidable.
 MOJIBAKE_WARN_RATIO = 0.05
 MOJIBAKE_FAIL_RATIO = 0.20
+
+
+def _env_ratio(name: str, default: float) -> float:
+    """Read a ratio threshold from the environment.
+
+    An unset / empty / non-numeric / out-of-range value falls back to
+    ``default`` — a typo in the operator's env must not silently disable the
+    corruption gate (nor crash the ingestion of a perfectly fine document).
+    """
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return default
+    if not 0.0 <= parsed <= 1.0:
+        return default
+    return parsed
+
+
+def mojibake_thresholds() -> tuple[float, float]:
+    """Return the live ``(warn_ratio, fail_ratio)`` for the mojibake gate.
+
+    Read from the environment on every call so an operator can tighten or
+    loosen the gate without a code change:
+
+    - ``DOC_MOJIBAKE_WARN`` — share of damaged characters that raises a WARN;
+    - ``DOC_MOJIBAKE_FAIL`` — share that refuses the document.
+
+    Invalid values fall back to :data:`MOJIBAKE_WARN_RATIO` /
+    :data:`MOJIBAKE_FAIL_RATIO`.
+    """
+    return (
+        _env_ratio("DOC_MOJIBAKE_WARN", MOJIBAKE_WARN_RATIO),
+        _env_ratio("DOC_MOJIBAKE_FAIL", MOJIBAKE_FAIL_RATIO),
+    )
 
 #: Multi-character fingerprints of UTF-8 bytes decoded as CP1252/Latin-1.
 #: Each of these is a legal character on its own, so the combination is the
@@ -112,13 +150,10 @@ class TextQuality:
     @property
     def ok(self) -> bool:
         """True when no decidable corruption signal was found."""
-        if self.mojibake_ratio is not None and self.mojibake_ratio >= (
-            MOJIBAKE_FAIL_RATIO
-        ):
+        _, fail_ratio = mojibake_thresholds()
+        if self.mojibake_ratio is not None and self.mojibake_ratio >= fail_ratio:
             return False
-        if self.control_ratio is not None and self.control_ratio >= (
-            MOJIBAKE_FAIL_RATIO
-        ):
+        if self.control_ratio is not None and self.control_ratio >= fail_ratio:
             return False
         return True
 
@@ -272,4 +307,5 @@ __all__ = [
     "TextQuality",
     "chars_per_page",
     "measure_text_quality",
+    "mojibake_thresholds",
 ]

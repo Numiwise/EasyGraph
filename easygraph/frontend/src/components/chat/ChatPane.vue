@@ -34,7 +34,7 @@
             </div>
             <!-- 还没内容：三点等待动画 -->
             <div v-else class="bubble ai"
-              v-html="waitingHtml(m.streaming ? 'generate' : 'search')"></div>
+              v-html="waitingHtml(m.thinking ? 'thinking' : (m.streaming ? 'generate' : 'search'))"></div>
             <!-- 每条回答下面：模式标签（有 mode 时）+ 看 AI 走过的图（有 qaId 时） -->
             <div v-if="m.mode || m.qaId" class="bubble-actions">
               <!-- 模式标签：让用户一眼知道这条回答是用什么检索模式问出来的 -->
@@ -71,6 +71,17 @@
           @keydown.ctrl.enter="$emit('send')"
           @input="autoResize"
           ref="inputComp"></el-input>
+        <!-- 润色优化提问：把口语化提问改写成更适合检索的问句，结果回填输入框 -->
+        <el-tooltip content="润色优化提问：AI 帮你把口语化提问改写成更易检索的问句"
+                    placement="top" :show-after="150">
+          <el-button class="polish-btn" circle
+                     :title="'润色优化提问'"
+                     :loading="rewriting"
+                     :disabled="loading || rewriting || !modelValue || !modelValue.trim()"
+                     @click="$emit('rewrite')">
+            <span v-if="!rewriting" class="polish-icon">✦</span>
+          </el-button>
+        </el-tooltip>
         <el-button
           type="primary"
           class="send-btn"
@@ -134,11 +145,13 @@ const props = defineProps({
   // 是否显示"全屏对话"按钮：初始未提问的居中卡片里不显示
   allowMax: { type: Boolean, default: false },
   // 当前是否已全屏：控制按钮图标（全屏 / 关闭）
-  maximized: { type: Boolean, default: false }
+  maximized: { type: Boolean, default: false },
+  // 是否正在润色提问：为真时按钮转圈并禁用，防止连点重复调 LLM
+  rewriting: { type: Boolean, default: false }
 });
 
 // defineEmits：向父组件回传输入变化、发送动作，以及聊天区的鼠标/滚动事件
-const emit = defineEmits(['update:modelValue', 'send', 'trace', 'toggle-max',
+const emit = defineEmits(['update:modelValue', 'send', 'trace', 'toggle-max', 'rewrite',
   // 以下事件原样转发给父组件：引用气泡 hover、贴底检测都在 QueryView 里实现
   'chat-click', 'chat-over', 'chat-move', 'chat-leave', 'chat-scroll']);
 
@@ -240,7 +253,9 @@ function scrollToBottom(force) {
 }
 
 // 暴露给父组件：滚动容器、原生 textarea、聚焦与滚动方法
-defineExpose({ scrollEl, textareaEl: () => inputComp.value?.textarea, focusInput, scrollToBottom });
+// autoResize 也暴露出去：父组件把"润色后的长文本"程序化写回输入框时，
+// 高度得重新量一次，否则新文本会被旧行高裁掉（用户自己打字时 @input 已经量过）
+defineExpose({ scrollEl, textareaEl: () => inputComp.value?.textarea, focusInput, scrollToBottom, autoResize });
 </script>
 
 <style scoped>
@@ -453,6 +468,40 @@ defineExpose({ scrollEl, textareaEl: () => inputComp.value?.textarea, focusInput
 }
 /* 输入胶囊内两个按钮紧邻：去掉 EP 默认的 12px 间隔，只保留容器 gap */
 .chat-input .input-wrap .max-btn { margin-left: 0; }
+/* 润色按钮：与发送按钮同尺寸，透明底，hover 时染主题色 */
+.polish-btn {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  padding: 0;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-2);
+  border-color: transparent;
+  background: transparent;
+  transition: color 0.15s, background-color 0.15s, transform 0.1s;
+}
+.polish-btn:not(:disabled):hover {
+  color: var(--primary-strong);
+  background: rgba(31, 111, 235, .08);
+}
+.polish-btn:not(:disabled):active {
+  transform: scale(0.95);
+}
+.polish-btn:disabled {
+  color: var(--text-3);
+  opacity: 0.6;
+}
+/* 星星图标：居中，字号固定，避免按钮抖动 */
+.polish-icon {
+  font-size: 16px;
+  line-height: 1;
+}
+/* 输入胶囊内按钮紧邻：去掉 EP 默认的 12px 间隔，只保留容器 gap */
+.chat-input .input-wrap .polish-btn { margin-left: 0; }
 
 /* "打字中"动画（waitingHtml/streamCaretHtml 生成的 DOM 用） */
 .typing {

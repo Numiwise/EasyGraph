@@ -2127,6 +2127,113 @@ public class Neo4jClient {
     }
 
     /**
+     * entityKeysByTopicSubLabel —— 取某子主题（sub_label）下的实体名白名单。
+     *
+     * 用途（子主题维度检索过滤）：topic_binding 里只记了"哪篇文档产出哪些实体"，
+     * 但一个实体可能被多篇文档共享；而 Neo4j 上的 sub_ label 是**文档归属级**切片，
+     * 同一节点可能同时挂多个 sub_ label。用 label 直接取实体名，
+     * 得到的就是"该子主题视角下应保留的实体集合"。
+     *
+     * @param topicId    主题 id（生成 topic_<id> label，限定在该主题内）
+     * @param subTopicId 子主题 id（生成 sub_<id> label）
+     * @return 实体名列表（已去重）；查不到返回空列表
+     */
+    public List<String> entityKeysByTopicSubLabel(String topicId, String subTopicId) {
+        // 结果容器
+        List<String> out = new ArrayList<>();
+        // 参数缺失：主题与子主题都必须有，才能定位到唯一的 label 组合
+        if (topicId == null || topicId.isBlank() || subTopicId == null || subTopicId.isBlank()) return out;
+        // 主题 label：topic_ + 清洗后的 id（清洗规则与写侧完全一致）
+        String topicLabel = ("topic_" + topicId).replaceAll("[^a-zA-Z0-9_\\-]", "_");
+        // 超过 63 字符会报语法错，先截断
+        if (topicLabel.length() > 63) topicLabel = topicLabel.substring(0, 63);
+        // 子主题 label：sub_ + 清洗后的 id
+        String subLabel = ("sub_" + subTopicId).replaceAll("[^a-zA-Z0-9_\\-]", "_");
+        // 子 label 同样截断
+        if (subLabel.length() > 63) subLabel = subLabel.substring(0, 63);
+        // 打开 Session 查询
+        try (Session s = driver.session()) {
+            // 先走 topic_ label 的索引，再用 sub_ label 收窄；entity_id 非空才算实体
+            var res = s.run("MATCH (n:`" + topicLabel + "`) WHERE n:`" + subLabel + "` AND n.entity_id IS NOT NULL "
+                    + "RETURN DISTINCT n.entity_id AS name");
+            // 逐行消费
+            while (res.hasNext()) {
+                // 实体名
+                out.add(res.next().get("name").asString());
+            // while 结束：实体名已全部收集
+            }
+        // try 块结束：Session 关闭
+        } catch (Exception ex) {
+            // 查询失败只记 warn：调用方拿到空集合，按"严格模式全裁"处理，绝不放行越界内容
+            log.warn("[Neo4jClient] entityKeysByTopicSubLabel 出错：{}", ex.getMessage());
+        // catch 块结束
+        }
+        // 返回实体名列表
+        return out;
+    // entityKeysByTopicSubLabel 结束
+    }
+
+    /**
+     * relationKeysByTopicSubLabel —— 取某子主题（sub_label）下的关系 key 白名单。
+     *
+     * 口径与 TopicBindingService.normRelation 一致：两端实体名小写后按字典序排序、
+     * 用 U+0001 连接（方向无关）。两端都必须带 sub_ label，才算子主题内部的关系。
+     *
+     * @param topicId    主题 id
+     * @param subTopicId 子主题 id
+     * @return 关系 key 列表；查不到返回空列表
+     */
+    public List<String> relationKeysByTopicSubLabel(String topicId, String subTopicId) {
+        // 结果容器
+        List<String> out = new ArrayList<>();
+        // 参数缺失：同上
+        if (topicId == null || topicId.isBlank() || subTopicId == null || subTopicId.isBlank()) return out;
+        // 主题 label：topic_ + 清洗后的 id
+        String topicLabel = ("topic_" + topicId).replaceAll("[^a-zA-Z0-9_\\-]", "_");
+        // 超过 63 字符先截断
+        if (topicLabel.length() > 63) topicLabel = topicLabel.substring(0, 63);
+        // 子主题 label：sub_ + 清洗后的 id
+        String subLabel = ("sub_" + subTopicId).replaceAll("[^a-zA-Z0-9_\\-]", "_");
+        // 子 label 同样截断
+        if (subLabel.length() > 63) subLabel = subLabel.substring(0, 63);
+        // 关系 key 的连接符：必须与 Java 侧 TopicBindingService.REL_JOIN 完全一致
+        String relJoin = "\u0001";
+        // 打开 Session 查询
+        try (Session s = driver.session()) {
+            // 两端都带 sub_ label 的边才算子主题内部的关系
+            var res = s.run("MATCH (a:`" + topicLabel + "`)-[r]->(b:`" + topicLabel + "`) "
+                    + "WHERE a:`" + subLabel + "` AND b:`" + subLabel + "` "
+                    + "RETURN DISTINCT a.entity_id AS s, b.entity_id AS t");
+            // 逐行消费
+            while (res.hasNext()) {
+                // 取一行
+                var rec = res.next();
+                // 源端实体名
+                String a = rec.get("s").asString();
+                // 目标端实体名
+                String b = rec.get("t").asString();
+                // 两端归一化（小写去空白）
+                String x = a == null ? "" : a.trim().toLowerCase(java.util.Locale.ROOT);
+                // 目标端同样归一化
+                String y = b == null ? "" : b.trim().toLowerCase(java.util.Locale.ROOT);
+                // 空端点无法构造 key，跳过
+                if (x.isEmpty() || y.isEmpty()) continue;
+                // 按字典序固定顺序拼接，保证与写入侧算出同一个 key
+                out.add(x.compareTo(y) <= 0 ? (x + relJoin + y) : (y + relJoin + x));
+            // while 结束：关系 key 已全部收集
+            }
+        // try 块结束：Session 关闭
+        } catch (Exception ex) {
+            // 查询失败只记 warn：调用方按"严格模式全裁"处理
+            log.warn("[Neo4jClient] relationKeysByTopicSubLabel 出错：{}", ex.getMessage());
+        // catch 块结束
+        }
+        // 返回关系 key 列表
+        return out;
+    // relationKeysByTopicSubLabel 结束
+    }
+
+    /**
      * samplePrunedByTopic —— 单 workspace（=topicId）按 sub_topic_id 属性切子图（视图层）。
      *
      * 与 sampleGraphPruned 的关键差别：

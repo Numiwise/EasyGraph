@@ -315,6 +315,87 @@ public class LightRagPgClient {
     }
 
     /**
+     * getFullDocMarkdown —— 取这篇文档"转换后的 Markdown 正文"。
+     *
+     * <p>为什么读 PG 而不是 LightRAG 的 sidecar 目录？
+     *   LightRAG 解析后的产物分两处：
+     *   - sidecar 目录（{@code *.parsed/} 下的 blocks.jsonl / meta）——
+     *     在 LightRAG 容器自己的文件系统里，壳（backend 容器）没有挂载它，读不到；
+     *   - full_docs（PG 的 lightrag_doc_full 表）——
+     *     存的是 sidecar writer 合并出来的同一份正文（merged_text），
+     *     带 {@code {{LRdoc}}} 标记前缀，是块切分的实际来源。
+     *   所以壳这一侧能拿到的、且与 sidecar 等价的"转换后 Markdown"就是 full_docs.content。
+     *
+     * @param docId LightRAG 文档 id（形如 doc-{md5}）
+     * @return {content, parseFormat, sidecarLocation}；查不到时 content 为 null
+     */
+    public Map<String, String> getFullDocMarkdown(String docId) {
+        // 结果容器：查不到就返回 content=null，调用方据此展示"暂不可用"
+        Map<String, String> out = new LinkedHashMap<>();
+        // 池不可用或 docId 为空：直接返回空结果，避免为一次无效查询去等连接超时
+        if (ds == null || docId == null || docId.isBlank()) return out;
+        // 只取三列：正文、解析格式、sidecar 位置
+        String sql = "SELECT content, parse_format, sidecar_location FROM lightrag_doc_full WHERE id = ? LIMIT 1";
+        // try-with-resources：连接与语句用完自动归还/关闭，异常路径也不会漏还连接
+        try (Connection conn = ds.getConnection();
+             // 预编译一次 SQL，参数走占位符，天然防注入
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            // 绑定参数（docId 来自台账，仍不信任）
+            ps.setString(1, docId.trim());
+            // 执行查询，至多一行
+            try (ResultSet rs = ps.executeQuery()) {
+                // 有结果行才继续
+                if (rs.next()) {
+                    // 取出原始正文（可能是 null）
+                    String raw = rs.getString("content");
+                    // 取出解析格式（raw / lightrag）
+                    String fmt = rs.getString("parse_format");
+                    // 取出 sidecar 位置（供前端展示溯源信息）
+                    String sidecar = rs.getString("sidecar_location");
+                    // 剥掉 lightrag 格式的 {{LRdoc}} 标记前缀，还原成裸正文
+                    out.put("content", stripLightragPrefix(raw, fmt));
+                    // 解析格式
+                    out.put("parseFormat", fmt == null ? "" : fmt);
+                    // sidecar 位置
+                    out.put("sidecarLocation", sidecar == null ? "" : sidecar);
+                // if 结束：查不到就保持空结果
+                }
+            // 内层 try 结束：ResultSet 自动关闭，释放服务端游标
+            }
+        // 表不存在/连接断等统一走这里
+        } catch (Exception e) {
+            // 只 warn，返回空结果：详情页据此降级展示"暂不可用"，不影响其它区块
+            log.warn("[LightRagPgClient] getFullDocMarkdown 失败 docId={}：{}", docId, e.getMessage());
+        // catch 结束
+        }
+        // 返回读到的正文（可能只有 content 一项为空）
+        return out;
+    // 方法结束
+    }
+
+    /**
+     * stripLightragPrefix —— 剥掉 lightrag 格式的 {@code {{LRdoc}}} 标记前缀。
+     *
+     * <p>与 LightRAG 侧 {@code strip_lightrag_doc_prefix} 的语义一致：
+     * 只有 parse_format 明确是 "lightrag" 时才剥，其它格式原样返回，
+     * 避免一份恰好以 "{{LRdoc}}" 开头的 raw 文档被误截断。
+     */
+    // 私有静态方法：剥标记前缀
+    private static String stripLightragPrefix(String content, String parseFormat) {
+        // 空正文
+        if (content == null) return null;
+        // 不是 lightrag 格式：原样返回
+        if (!"lightrag".equals(parseFormat)) return content;
+        // 标记前缀常量（与 LightRAG constants.LIGHTRAG_DOC_CONTENT_PREFIX 一致）
+        String prefix = "{{LRdoc}}";
+        // 以标记开头才剥
+        if (content.startsWith(prefix)) return content.substring(prefix.length());
+        // 不以标记开头：原样返回
+        return content;
+    // 方法结束
+    }
+
+    /**
      * docIdByFilePath —— 按"原始文件名"反查 LightRAG 的 doc_id。
      *
      * 用途（重抽取前置删除）：

@@ -52,10 +52,11 @@
       </el-select>
       <label class="lbl">图谱</label>
       <!-- EasyGraph 图谱下拉：总图固定值 + 当前主题下的所有子图（主题与子图是一对多）。
-           跨主题（勾了多个主题）时禁选子图：子图从属于单个主题，跨主题没有意义。 -->
+           跨主题（勾了多个主题）时禁选子图：子图从属于单个主题，跨主题没有意义。
+           选中某个子图 = 本次提问按「该主题 ∩ 该子主题」收窄检索范围（后端 subTopicId 过滤）。 -->
       <el-select v-model="graphSel" size="small" style="width:160px"
                  :disabled="topicSel.length > 1"
-                 :title="topicSel.length > 1 ? '跨主题提问不区分子图' : ''"
+                 :title="graphSelTitle"
                  placeholder="选择图谱" @change="onGraphChange">
         <el-option :value="MASTER_LABEL" label="总图"></el-option>
         <el-option v-for="s in subs" :key="s.id" :value="s.neo4jLabel" :label="s.name"></el-option>
@@ -161,8 +162,11 @@
             <!-- 聊天气泡 + 底部输入区（子组件 ChatPane；鼠标/滚动事件转给父组件） -->
             <ChatPane ref="chatPaneRef" v-model="query"
               :messages="messages" :loading="loading"
+              :rewriting="rewriting"
               placeholder="输入问题，回车发送（Shift+Enter 换行）"
               @send="runQuery()"
+              @rewrite="onRewriteQuestion()"
+              @trace="openTraceGraph"
               @chat-click="onChatClick"
               @chat-over="onChatOver"
               @chat-move="onChatMove"
@@ -185,11 +189,14 @@
               <!-- 聊天气泡 + 底部输入区（子组件 ChatPane；v-if/v-else 与初始态互斥，复用同一 ref） -->
               <ChatPane ref="chatPaneRef" v-model="query"
                 :messages="messages" :loading="loading"
+                :rewriting="rewriting"
                 placeholder="继续提问，回车发送（Shift+Enter 换行）"
                 :allow-max="true"
                 :maximized="maximizedPane === 'chat'"
                 @toggle-max="toggleMax('chat')"
                 @send="runQuery()"
+                @rewrite="onRewriteQuestion()"
+                @trace="openTraceGraph"
                 @chat-click="onChatClick"
                 @chat-over="onChatOver"
                 @chat-move="onChatMove"
@@ -289,7 +296,38 @@
       :visible="hover.visible"
       :x="hover.x" :y="hover.y"
       :title="hover.title" :content="hover.content"
+      :sources="hover.sources"
       @enter="onBubbleEnter" @move="onBubbleMove" @leave="onBubbleLeave" />
+
+    <!--
+      提问润色确认弹窗：把"原问题"与"改写后的问题"并排摆出来，由用户拍板。
+      为什么不直接替换输入框：润色后的措辞会进入检索链路，措辞不当会拉低召回质量，
+      所以必须让用户看见改写结果、并保留"保留原问题"这条退路。
+    -->
+    <el-dialog v-model="rewriteDlgOpen" title="✨ 提问润色结果" width="760px"
+               :close-on-click-modal="false">
+      <!-- 保守文案：明确"仅供参考"与"可保留原问题"，避免用户误以为润色一定更好 -->
+      <el-alert type="info" :closable="false" class="rw-tip">
+        润色结果仅供参考：它只调整措辞、不改变你的问题，也不代表检索结果一定更好。
+        请自行判断是否采用；也可以直接保留原问题提问。
+      </el-alert>
+      <div class="rw-compare">
+        <!-- 左栏：用户原话 -->
+        <div class="rw-col">
+          <div class="rw-col-title rw-old">原问题</div>
+          <div class="rw-text">{{ rewriteOriginal }}</div>
+        </div>
+        <!-- 右栏：AI 改写结果 -->
+        <div class="rw-col">
+          <div class="rw-col-title rw-new">改写后的问题</div>
+          <div class="rw-text rw-rewritten">{{ rewriteResult }}</div>
+        </div>
+      </div>
+      <template #footer>
+        <el-button size="small" @click="keepOriginal">保留原问题</el-button>
+        <el-button size="small" type="primary" @click="applyRewritten">用改写后的提问</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -302,13 +340,15 @@
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 // useRoute 用来读地址栏参数（?ws= / ?topicId= / ?conversationId=），useRouter 用来做页内跳转
 import { useRoute, useRouter } from 'vue-router';
+// Element Plus 命令式消息（提问润色成功/失败的即时反馈）
+import { ElMessage } from 'element-plus';
 // vis-network 由 utils/vis-loader.js 提供（本地依赖，非 CDN）
 import { wsMeta, api } from '../../composables/useNeo4j.js';
 // 问答链路的四个主力函数：streamRag 负责流式回答（打字机效果），queryData 一次性拉实体+关系给右侧子图，
 // splitSep 把后端用 <SEP> 拼接的多值字段拆成数组，openOriginal 打开原文（优先原始网页）
 import {
-  // 分别是：一次性检索、流式问答、拆多值字段、打开原始文件
-  queryData, streamRag, splitSep, openOriginal
+  // 分别是：一次性检索、流式问答、拆多值字段、打开原始文件、提问润色
+  queryData, streamRag, splitSep, openOriginal, rewriteQuestion
 // 从问答接口模块导出（具体实现见 composables/useLightragApi.js）
 } from '../../composables/useLightragApi.js';
 // EasyGraph 主题/子图选择器要用的主题 API（列主题 + 列子图）
@@ -541,6 +581,31 @@ function openTab(path) {
   // 拼出 hash 路由的完整地址（origin + pathname + '#/xxx'）并新开页签打开；用户明确要求所有页面跳转都开新页签
   window.open(window.location.origin + window.location.pathname + '#' + path, '_blank');
 }
+
+/**
+ * openTraceGraph —— "看 AI 走过的图"按钮的处理函数。
+ *
+ * 作用：把本轮问答的 qa_trace 主键带进图谱页，让 GraphView 进入问答路径图模式
+ * （后端 GET /api/topics/{id}/graph?qaTraceId=xxx 只返回这次问答走过的实体/关系）。
+ *
+ * @param {string} qaId 本轮问答的 qa_trace 主键（ChatPane 从消息对象里取）
+ */
+function openTraceGraph(qaId) {
+  // 没有 qaId 就没法定位问答路径图：直接返回，不做无效跳转
+  if (!qaId) return;
+  // 用 URLSearchParams 攒参数，自带编码
+  const params = new URLSearchParams();
+  // 主题 id：带上它，图谱页才能定位到这张大图
+  const tid = primaryTopicId.value || (topicSel.value || [])[0] || '';
+  // 有主题才写：空值写进去会让后端反查失败
+  if (tid) params.set('topicId', tid);
+  // 问答 trace id：图谱页据此切到"问答路径图"模式
+  params.set('qaTraceId', String(qaId));
+  // 序列化成查询串
+  const qs = params.toString();
+  // 新开页签跳到图谱页（页面级跳转统一走 openTab）
+  openTab('/graph' + (qs ? '?' + qs : ''));
+}
 // 当前查询模式
 const mode = ref('mix');
 // 生成参数（历史轮数 / 温度 / Top-K）：从 localStorage 读取，没存过则用行业默认值
@@ -563,6 +628,21 @@ const currentModeText = computed(() => {
 const currentTopicObj = computed(() => (topics.value || []).find(t => t.id === primaryTopicId.value) || null);
 // 按当前图谱值反查子图对象；选的是"总图"时查不到，这里就是 null（模板靠这个 null 判断显示总图徽章）
 const currentSubObj = computed(() => (subs.value || []).find(s => s.neo4jLabel === ws.value) || null);
+
+/**
+ * graphSelTitle —— 图谱下拉的悬浮提示。
+ * 告诉用户"选子图 = 按子图检索"这个语义（后端会据此按 subTopicId 收窄召回范围）。
+ */
+const graphSelTitle = computed(() => {
+  // 跨主题提问：子图从属于单个主题，跨主题没有意义
+  if (topicSel.value.length > 1) return '跨主题提问不区分子图';
+  // 选了某个子图：说明本次会按该子图收窄检索范围
+  const sub = (subs.value || []).find(s => s.neo4jLabel === graphSel.value);
+  // 命中子图：提示"按子图检索"
+  if (sub) return `按子图「${sub.name}」检索：只保留该子主题下的内容`;
+  // 总图：按整个主题检索
+  return '总图：按整个主题检索';
+});
 
 // 已开始过对话的标志（用来切换初始布局 vs 提问后布局）
 const started = ref(false);
@@ -618,9 +698,9 @@ const STAGE_STATUS_TEXT = {
   merging: '正在整理资料要点…',
   // 挑选依据
   reranking: '正在挑选重要依据…',
-  // 组织并生成回答
+  // 组织并生成回答（推理模型会先静默思考，正文随后逐字出现）
   building_prompt: '正在组织回答…',
-  generating: '正在生成回答…',
+  generating: '模型正在思考并生成回答…',
   persisting: '正在生成回答…'
 };
 // 本次问答已等待秒数：等待时每秒 +1，让用户知道系统还活着
@@ -654,8 +734,9 @@ const descrOpen = ref(true);
 const attrsOpen = ref(true);
 // 当前回答的引用列表（来自最后一次 streamRag 的 references）
 const lastRefs = ref([]);
-// 引用悬浮气泡的状态
-const hover = reactive({ visible: false, ref: '', x: 0, y: 0, title: '', content: '' });
+// 引用悬浮气泡的状态：sources 记录这段证据被哪几路召回（关键词/向量/图实体/图关系）
+const hover = reactive({ visible: false, ref: '', x: 0, y: 0, title: '', content: '',
+                         sources: { recallLabels: [], sourceType: '' } });
 
 // 会话存档
 // 左侧列表
@@ -1318,7 +1399,14 @@ function onChatOver(ev) {
     // 标题显示"来源 N · 文件名"，文件名从路径最后一段截出来
     title: '来源 ' + n + (ref.file_path ? ' · ' + String(ref.file_path).split('/').pop() : ''),
     // content 是上面算好的原文正文，模板直接渲染
-    content });
+    content,
+    // 来源追踪：这段证据是被哪几路召回的（关键词 / 向量 / 图实体 / 图关系）
+    sources: {
+      // 召回路：bm25 / lightrag（多路共同命中时都有）
+      recallLabels: Array.isArray(ref.recall_labels) ? ref.recall_labels : [],
+      // 内核给出的细粒度来源：vector / entity / relationship
+      sourceType: ref.source_type || ''
+    } });
   // 阻止冒泡：不让外层再次处理同一次移动
   ev.stopPropagation();
 }
@@ -1345,6 +1433,104 @@ function onBubbleEnter() { cancelHoverHide(); }
 function onBubbleMove() { cancelHoverHide(); }
 // 鼠标离开气泡 → 立即隐藏
 function onBubbleLeave() { hideHover(); }
+
+/* ============================================================
+ * 提问润色（输入框旁的 ✦ 按钮）
+ * ------------------------------------------------------------
+ * 把用户写的口语化提问交给 LLM 改写成更适合检索的问句。
+ *
+ * 关键设计：**不直接替换输入框**，而是弹一个对比框让用户拍板。
+ * 原因：润色后的措辞会进入检索链路，措辞不当反而拉低召回质量；
+ * 自动替换等于替用户做了提问决策，且没有退路。
+ * 所以流程是：润色 → 展示"原问题 / 改写后问题" → 用户选
+ *   ·「用改写后的提问」→ 填回输入框并聚焦（不自动发送，用户自己点发送）
+ *   ·「保留原问题」    → 输入框原样不动，直接关弹窗
+ * 全程只改措辞，不发起检索、不消耗检索预算。
+ * ============================================================ */
+// 润色进行中标志：按钮转圈并禁用，防止连点重复调 LLM
+const rewriting = ref(false);
+// 对比弹窗显隐：润色成功后置 true，等用户拍板
+const rewriteDlgOpen = ref(false);
+// 弹窗左栏：用户原话（润色发起时的快照）
+const rewriteOriginal = ref('');
+// 弹窗右栏：AI 改写结果
+const rewriteResult = ref('');
+
+/**
+ * onRewriteQuestion —— 点击"润色优化提问"按钮。
+ * 调后端润色接口；成功后弹对比框让用户确认，失败给 ElMessage 提示。
+ */
+async function onRewriteQuestion() {
+  // 已在润色中直接返回：避免连点打多发 LLM
+  if (rewriting.value) return;
+  // 取输入框内容；空内容没得润色
+  const q = query.value.trim();
+  if (!q) return;
+  // 置标志：按钮进入 loading，同时禁止再次触发
+  rewriting.value = true;
+  try {
+    // 调后端润色接口（Java → llm-service → LLM）；composable 里已封装好 fetch
+    const r = await rewriteQuestion(q);
+    // 后端业务失败返回 ok=false；网络异常会抛到下面的 catch
+    if (!r || !r.ok) {
+      // 失败用全局 toast 提示（比状态条更醒目），输入框内容保持不动
+      ElMessage.error((r && (r.error || r.message)) || '提问润色失败');
+      return;
+    }
+    // 润色结果为空：保持原输入不动，不让输入框被清空
+    const rewritten = (r.rewritten || '').trim();
+    if (!rewritten) {
+      ElMessage.warning('AI 未返回润色结果，请稍后再试');
+      return;
+    }
+    // 记录对比框两侧文本：左边用户原话，右边改写结果
+    rewriteOriginal.value = q;
+    rewriteResult.value = rewritten;
+    // 打开对比弹窗，让用户先看清再决定
+    rewriteDlgOpen.value = true;
+  } catch (e) {
+    // 网络/后端异常：toast 提示，不动输入框内容
+    ElMessage.error('提问润色失败：' + (e && e.message ? e.message : e));
+  } finally {
+    // 无论成败都恢复按钮可用
+    rewriting.value = false;
+  }
+}
+
+/**
+ * applyRewritten —— 用户点「用改写后的提问」。
+ * 把改写文本填回输入框并聚焦；**不自动发送**，避免误操作直接发起检索。
+ */
+async function applyRewritten() {
+  // 改写结果为空（理论上不会发生，防御一下）：不覆盖输入框
+  if (!rewriteResult.value) {
+    rewriteDlgOpen.value = false;
+    return;
+  }
+  // 回填输入框
+  query.value = rewriteResult.value;
+  // 关掉对比弹窗
+  rewriteDlgOpen.value = false;
+  // 让输入框重新量高（内容变长后行数可能变了）
+  await nextTick();
+  // 取聊天面板实例：重新量高 + 把光标移到输入框末尾，用户可以接着改
+  const pane = chatPaneRef.value;
+  // autoResize：程序化写回长文本时高度得重新量一次（用户打字时 @input 已量过）
+  if (pane && pane.autoResize) pane.autoResize();
+  // 把焦点还给输入框
+  if (pane && pane.focusInput) pane.focusInput();
+  // 提示：改写已填入，用户自己决定何时发送
+  ElMessage.success('已填入改写后的问题，确认无误后点击发送');
+}
+
+/**
+ * keepOriginal —— 用户点「保留原问题」。
+ * 输入框原样不动（用户可以改完原问题再发），直接关弹窗。
+ */
+function keepOriginal() {
+  // 关弹窗即可；query 从未被改写过，不用回滚
+  rewriteDlgOpen.value = false;
+}
 
 /* ============================================================
  * 主查询入口
@@ -1404,6 +1590,9 @@ async function runQuery(preset) {
                   }
                   // 状态栏只用用户语言，不显示后端 label/note 里的内部术语
                   setStatus(true, STAGE_STATUS_TEXT[f.stage] || '正在处理…');
+                  // 进入生成阶段：推理模型会先静默思考一段时间才吐正文，
+                  //   这里先打开"思考中"提示，避免看起来像卡死。
+                  if (f.stage === 'generating') aiMsg.thinking = true;
                 },
                 // 证据帧：右侧子图只画"过滤后真正进 LLM"的实体/关系
                 //   gotEvidence 标记后，稍后不再用 sync 接口的结果覆盖它
@@ -1471,8 +1660,15 @@ async function runQuery(preset) {
     role: 'ai', text: '', html: '',
     // streaming 控制"思考中/光标"动画；refs 预留给这次回答的引用列表
     streaming: true, ts: Date.now(), refs: [],
+    // thinking：已进入生成阶段但还没收到任何正文（推理模型在静默思考）。
+    //   为 true 时气泡显示"模型正在深入思考"，避免用户误以为卡死。
+    thinking: false,
     // 本轮使用的检索模式：气泡下方展示模式标签，随消息一起存档
-    mode: mode.value
+    mode: mode.value,
+    // 本轮问答的 qa_trace 主键：流结束后由后端 stream_end 帧回带。
+    // ChatPane 的"看 AI 走过的图"按钮靠它显示（v-if="m.qaId"），
+    // 没有它这个按钮就永远不出现。
+    qaId: ''
   });
   // 占位气泡推进消息数组：用户马上能看到"AI 正在回答"的空壳
   messages.value.push(aiMsg);
@@ -1502,6 +1698,8 @@ async function runQuery(preset) {
     const ans = await streamRag(ws.value, q, opt, (delta, full) => {
       // 把累积全文写回响应式字段：Vue 检测到变化就重渲染这一段 markdown
       aiMsg.text = full;
+      // 已经收到正文 → 退出"思考中"提示，切回正常打字机动画
+      if (full) aiMsg.thinking = false;
       // 每来一批 token 重新渲染 markdown（含 [n] 引用角标），实现打字机效果
       aiMsg.html = mdToHtml(full);
       // html 已非空 → 模板自动从 waitingHtml 切到真实 markdown + 闪烁 caret
@@ -1511,6 +1709,16 @@ async function runQuery(preset) {
     // 流结束：去掉闪烁光标，显示最终内容
     // streaming=false 后模板撤掉光标和"思考中"动画，只留干净的 markdown
     aiMsg.streaming = false;
+    // 思考提示必须一并关掉，否则空回答会永远停在"思考中"
+    aiMsg.thinking = false;
+    // 空回答兜底：推理模型可能把输出预算吃光（finish_reason=length），
+    //   此时一个 delta 都没有，气泡会永远停在等待动画上看起来像卡死。
+    //   这里明确告诉用户发生了什么，并提示重试，而不是留一个无尽转圈。
+    if (!String(aiMsg.text || '').trim()) {
+      aiMsg.text = '⚠️ 模型这次没有返回任何内容：推理过程占满了输出长度上限，正文被截断了。请重试一次；若反复出现，请把「参数 → Top-K」调小或联系管理员调大输出上限。';
+      aiMsg.html = mdToHtml(aiMsg.text);
+      status.ok = false;
+    }
 
     // 这时才等实体/关系那次请求：流式回答通常更慢，等它结束 dataP 基本已经完成
     const data = await dataP;
@@ -1519,6 +1727,9 @@ async function runQuery(preset) {
     lastRefs.value = ans.references || [];
     // 同一条引用也挂到消息对象上：从 localStorage 恢复的历史消息仍能点引用
     aiMsg.refs = lastRefs.value;
+    // 把本轮 qa_trace 主键挂到消息上：ChatPane 的"看 AI 走过的图"按钮靠它显示，
+    // 点击时 emit('trace', m.qaId) 交回本页处理（跳转图谱页）
+    aiMsg.qaId = ans.qaId || '';
     // 用最终全文再渲染一次 md：某些收尾标记（如代码块闭合）只有完整文本才能正确解析
     aiMsg.html = mdToHtml(aiMsg.text);
 
@@ -1557,6 +1768,8 @@ async function runQuery(preset) {
     aiMsg.html = mdToHtml(aiMsg.text);
     // 关掉 streaming：否则光标会一直闪，看起来像还在生成
     aiMsg.streaming = false;
+    // 失败同样要关掉思考提示，否则气泡永远显示"模型正在深入思考"
+    aiMsg.thinking = false;
     // 顶栏转红：这次问答失败
     status.ok = false;
     // 状态栏只放一句短提示，详细信息在气泡里
@@ -2802,6 +3015,57 @@ watch(() => route.query.conversationId, (id) => {
   margin-left: 2px;
 }
 /* 历史会话抽屉样式已迁移到 components/chat/HistoryDrawer.vue */
+
+/* ============================================================
+ * 提问润色对比弹窗
+ * ------------------------------------------------------------
+ * el-dialog 默认就 teleport 到 body 下，但它的内容仍由本页模板渲染、
+ * 仍带本页的 scopeId，所以 scoped 样式规则依然生效。
+ * ============================================================ */
+/* 顶部保守提示条：告诉用户"仅供参考、可以保留原问题" */
+.rw-tip { margin-bottom: 14px; }
+.rw-tip :deep(.el-alert__content) { font-size: 13px; line-height: 1.7; }
+/* 左右两栏并排；窄屏退化为上下堆叠 */
+.rw-compare {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+@media (max-width: 720px) {
+  .rw-compare { grid-template-columns: 1fr; }
+}
+/* 单栏容器 */
+.rw-col {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  min-width: 0;
+}
+/* 栏标题：左侧色条 + 名称 */
+.rw-col-title {
+  font-size: 13px; font-weight: 700; color: var(--text-1);
+  padding-left: 8px; position: relative; margin-bottom: 8px;
+}
+.rw-col-title::before {
+  content: ''; position: absolute; left: 0; top: 2px; bottom: 2px;
+  width: 3px; border-radius: 2px;
+}
+/* 原问题：中性灰蓝；改写结果：主色蓝 —— 视觉上区分"你的话"和"AI 的话" */
+.rw-old::before { background: var(--border-2); }
+.rw-new::before { background: var(--primary); }
+/* 问题正文：保留换行 */
+.rw-text {
+  font-size: 14px; line-height: 1.8; color: var(--text-1);
+  white-space: pre-wrap; word-break: break-word;
+}
+/* 改写结果给一层浅蓝底，读起来像"建议稿"而不是"已生效" */
+.rw-rewritten {
+  background: var(--primary-soft);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin: -8px -10px;
+}
 </style>
 
 <!--

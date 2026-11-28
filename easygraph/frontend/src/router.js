@@ -14,6 +14,7 @@
  *     /query/chat        → 重定向到 /query （旧地址兼容）
  *     /doc               → DocView         文档管理
  *     /doc/:id           → DocDetailView   单文档详情
+ *     /parser/capability → ParserCapabilityView 解析引擎能力矩阵（后缀白名单 + 引擎矩阵）
  *     /topic/new         → TopicNewView    专门页面式"新建主题"（表单 + prompt 预览）
  *     /topic/:id         → TopicView       主题详情（紫色总图谱 + 子图网格 + 底部 tabs）
  *     /topic/:id/insights→ TopicInsightsView 主题洞察（实体/关系/文档/块）
@@ -61,6 +62,8 @@ import QueryView from './views/query/QueryView.vue';
 import DocView from './views/doc/DocView.vue';
 // 单文档详情页：展示该文档切出的块、实体、关系
 import DocDetailView from './views/doc/DocDetailView.vue';
+// 解析引擎能力矩阵页：后缀白名单 + 各引擎支持的后缀（数据后端从 LightRAG 实时拉）
+import ParserCapabilityView from './views/doc/ParserCapabilityView.vue';
 // 主题详情页：紫色总图谱 + 子图网格 + 底部 tabs
 import TopicView from './views/topic/TopicView.vue';
 // 新建主题页：表单 + prompt 预览，单独成页便于填长内容
@@ -178,6 +181,13 @@ const router = createRouter({
         //   注意放 /doc 之后注册不影响匹配（vue-router 按 path 精确度优先）。
         // props: true 把路径参数直接注入组件的 props，组件里不用再读 $route
         { path: '/doc/:id', name: 'doc-detail', component: DocDetailView, props: true },
+
+        // /parser/capability —— 解析引擎能力矩阵页。
+        //   回答"当前部署到底能上传哪些格式、这些格式走哪条解析链路"。
+        //   数据来自 GET /api/docs/supported-formats（后端从 LightRAG 解析注册表实时推导），
+        //   所以它跟着 LIGHTRAG_PARSER 路由规则与已配置的在线解析服务一起变。
+        //   路径是静态两段，不会与 /doc 或 /doc/:id 冲突。
+        { path: '/parser/capability', name: 'parser-capability', component: ParserCapabilityView },
 
         /* ----------------------------------------------------------
          * 特有路由（多主题架构）

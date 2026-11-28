@@ -5670,6 +5670,24 @@ async def _merge_all_chunks(
     max_len = max(len(vector_chunks), len(entity_chunks), len(relation_chunks))
     origin_len = len(vector_chunks) + len(entity_chunks) + len(relation_chunks)
 
+    # 来源标记：同一个 chunk 可能被多路命中（向量 / 实体 / 关系）。
+    # 轮转合并是"先到者胜"，只保留第一条会丢掉"被多路共同命中"这个信号，
+    # 所以先扫一遍三路收集每个 chunk_id 的全部来源，再进合并循环。
+    # source 语义：vector=向量直查, entity=图实体关联, relationship=图关系关联。
+    chunk_sources: dict[str, list[str]] = {}
+    for group, src in (
+        (vector_chunks, "vector"),
+        (entity_chunks, "entity"),
+        (relation_chunks, "relationship"),
+    ):
+        for chunk in group:
+            cid = chunk.get("chunk_id") or chunk.get("id")
+            if not cid:
+                continue
+            # 同一路内部可能重复命中同一 chunk（如多个实体指向同一块），只记一次
+            if src not in chunk_sources.setdefault(cid, []):
+                chunk_sources[cid].append(src)
+
     for i in range(max_len):
         # Add from vector chunks first (Naive mode)
         if i < len(vector_chunks):
@@ -5682,6 +5700,10 @@ async def _merge_all_chunks(
                         "content": chunk["content"],
                         "file_path": chunk.get("file_path", "unknown_source"),
                         "chunk_id": chunk_id,
+                        # 来源标记随 chunk 一起下传，不再在合并时丢弃
+                        "source_type": chunk.get("source_type", "vector"),
+                        # 全部命中路（可能多路共同命中同一块）
+                        "sources": chunk_sources.get(chunk_id, ["vector"]),
                     }
                 )
 
@@ -5696,6 +5718,10 @@ async def _merge_all_chunks(
                         "content": chunk["content"],
                         "file_path": chunk.get("file_path", "unknown_source"),
                         "chunk_id": chunk_id,
+                        # 实体侧来源标记
+                        "source_type": chunk.get("source_type", "entity"),
+                        # 全部命中路
+                        "sources": chunk_sources.get(chunk_id, ["entity"]),
                     }
                 )
 
@@ -5710,6 +5736,10 @@ async def _merge_all_chunks(
                         "content": chunk["content"],
                         "file_path": chunk.get("file_path", "unknown_source"),
                         "chunk_id": chunk_id,
+                        # 关系侧来源标记
+                        "source_type": chunk.get("source_type", "relationship"),
+                        # 全部命中路
+                        "sources": chunk_sources.get(chunk_id, ["relationship"]),
                     }
                 )
 

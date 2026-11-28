@@ -6944,6 +6944,14 @@ def convert_to_user_format(
             "file_path": chunk.get("file_path", "unknown_source"),
             "chunk_id": chunk.get("chunk_id", ""),
         }
+        # 来源追踪：把"这段是被哪几路召回的"一起带出去，供壳侧做可视化展示。
+        # sources 是完整命中路列表，source_type 是主来源（先到的那一路）。
+        sources = chunk.get("sources")
+        if sources:
+            chunk_data["sources"] = list(sources)
+        source_type = chunk.get("source_type")
+        if source_type:
+            chunk_data["source_type"] = source_type
         formatted_chunks.append(chunk_data)
 
     logger.debug(

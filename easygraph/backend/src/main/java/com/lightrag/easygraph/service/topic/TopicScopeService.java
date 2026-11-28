@@ -22,6 +22,8 @@ package com.lightrag.easygraph.service.topic;
 
 // TopicFile —— 主题文件台账实体，提供 share_key 作为 chunk 过滤的第二道保险
 import com.lightrag.easygraph.domain.TopicFile;
+// Neo4jClient —— 按 sub_<id> label 取图侧实体/关系 key（子主题收窄的第二路口径）
+import com.lightrag.easygraph.client.Neo4jClient;
 // TopicBindingMapper —— 查 topic_binding 里的 entity / relation key 与文档 md5
 import com.lightrag.easygraph.repository.mapper.TopicBindingMapper;
 // TopicFileMapper —— 查 topic_file 台账，补全允许的文档指纹
@@ -66,19 +68,26 @@ public class TopicScopeService {
     // 映射维护服务：历史主题没有映射时触发同步回填
     private final TopicBindingService bindingService;
 
-    // 构造器注入三个依赖；全部 final，保证过滤期间使用的映射来源一致
+    // Neo4j 客户端：子主题收窄时按 sub_<id> label 补齐图侧实体/关系 key
+    private final Neo4jClient neo4j;
+
+    // 构造器注入四个依赖；全部 final，保证过滤期间使用的映射来源一致
     public TopicScopeService(TopicBindingMapper bindingMapper,
                              // 参数 2：文件台账 Mapper
                              TopicFileMapper topicFileMapper,
                              // 参数 3：映射回填服务
-                             TopicBindingService bindingService) {
+                             TopicBindingService bindingService,
+                             // 参数 4：Neo4j 客户端（子主题 label 口径）
+                             Neo4jClient neo4j) {
         // 保存映射表 Mapper
         this.bindingMapper = bindingMapper;
         // 保存文件台账 Mapper
         this.topicFileMapper = topicFileMapper;
         // 保存映射回填服务
         this.bindingService = bindingService;
-    // 构造器结束：三个 final 依赖已全部绑定
+        // 保存 Neo4j 客户端
+        this.neo4j = neo4j;
+    // 构造器结束：四个 final 依赖已全部绑定
     }
 
     /**
@@ -95,7 +104,9 @@ public class TopicScopeService {
         public final Set<String> docMd5s = new LinkedHashSet<>();
         /** 所选主题的 id（回显/日志用）。 */
         public final List<String> topicIds = new ArrayList<>();
-    // 内部静态类 Scope 结束：四类白名单字段声明完毕
+        /** 所选子主题 id（空 = 未细分到子主题，不过滤子主题）。 */
+        public String subTopicId;
+    // 内部静态类 Scope 结束：五类字段声明完毕
     }
 
     /**
@@ -192,6 +203,150 @@ public class TopicScopeService {
         // catch 分支结束：异常已转成严格空范围
         }
     // resolve 方法结束
+    }
+
+    /**
+     * 解析所选主题 + 子主题的范围（在主题范围之上做**收窄**）。
+     *
+     * 语义（PROJECT_GUIDE §7.2「子主题视角的检索过滤」）：
+     *   - 选了子主题 = 在主题白名单之上再叠一层「属于该子主题」的条件；
+     *   - 结果必须同时满足「属于该主题」且「属于该子主题」，子主题过滤是**收窄**不是替代；
+     *   - 未选主题时不做任何过滤（与 resolve(topicIds) 行为一致）。
+     *
+     * 实体/关系用两路口径取交集（更稳）：
+     *   ① topic_binding 里 sub_topic_id = 该子主题的行（文档级归属，最准）；
+     *   ② Neo4j 上带 sub_<id> label 的节点（文档归属级切片，能覆盖"共享实体"）。
+     *   两者取并集，避免"某实体只出现在图上但映射表没记"时被误裁。
+     *
+     * 块（chunk）按该子主题下文档的 md5 白名单裁剪，与主题级过滤同一机制，只是粒度更细。
+     *
+     * @param topicIds   所选主题 id（可多选）
+     * @param subTopicId 子主题 id（空 = 只做主题级过滤）
+     * @return 收窄后的范围；异常时退化为"严格空范围"，绝不放行越界内容
+     */
+    // 子主题范围解析入口：选了子主题时在主题范围之上做收窄
+    public Scope resolve(List<String> topicIds, String subTopicId) {
+        // 先按主题级口径解析，拿到主题白名单（这一步的结果是收窄的基准）
+        Scope scope = resolve(topicIds);
+        // 没选主题：不细分，直接返回主题级范围（全图问答语义不变）
+        if (scope.unrestricted) return scope;
+        // 子主题为空：只做主题级过滤，不做子主题收窄
+        if (subTopicId == null || subTopicId.isBlank()) return scope;
+        // 记下本次的子主题，供日志与回显使用
+        scope.subTopicId = subTopicId.trim();
+
+        // 子主题收窄任何一步出错都退化为"严格空范围"：宁可答不出，也不能串子主题
+        try {
+            // ① 映射表口径：该子主题在这个主题下的实体 key（查询已按 topic_id 限定，天然在主题范围内）
+            Set<String> subEntities = normalizeAll(
+                    bindingMapper.selectKeysByTopicsAndSubTopic(scope.topicIds, scope.subTopicId, "entity"));
+            // ② 映射表口径：该子主题在这个主题下的关系 key
+            Set<String> subRelations = new LinkedHashSet<>(
+                    bindingMapper.selectKeysByTopicsAndSubTopic(scope.topicIds, scope.subTopicId, "relation"));
+            // ③ 映射表口径：该子主题在这个主题下的文档 md5（chunk 过滤依据）
+            Set<String> subDocs = new LinkedHashSet<>(
+                    bindingMapper.selectDocMd5ByTopicsAndSubTopic(scope.topicIds, scope.subTopicId));
+
+            // ④ 图侧口径：带 sub_<id> label 的实体/关系。
+            //   Neo4j 查询同时限定了 topic_ 与 sub_ 两个 label，结果天然落在「主题 ∩ 子主题」内，
+            //   所以它**不能**再与主题白名单求交集 —— 交集会把"映射表没记、但图上有"的实体误裁掉。
+            //   只在主主题上取（子主题从属于单个主题），跨主题提问时子图不适用。
+            Set<String> graphEntities = new LinkedHashSet<>();
+            // 图侧关系 key
+            Set<String> graphRelations = new LinkedHashSet<>();
+            if (scope.topicIds.size() == 1) {
+                // 主主题 id
+                String tid = scope.topicIds.get(0);
+                // 图侧实体名（归一化规则与写入侧一致）
+                graphEntities = normalizeAll(neo4j.entityKeysByTopicSubLabel(tid, scope.subTopicId));
+                // 图侧关系 key（编码规则与写入侧一致）
+                graphRelations = new LinkedHashSet<>(
+                        neo4j.relationKeysByTopicSubLabel(tid, scope.subTopicId));
+            // 跨主题：不做图侧补齐，只用映射表口径
+            }
+
+            // ⑤ 台账口径（双保险）：该子主题下的文档清单。
+            //   跨主题共享进来的文档没有自己的 topic_binding 行（不重复抽取），
+            //   只在 topic_file 里留了一条归属记录；靠它把这类文档补进 md5 白名单。
+            //   doc_id 形如 doc-<md5>，取掉前缀就是 chunk_id 里那段 md5。
+            for (String tid : scope.topicIds) {
+                // 取该主题 + 该子主题下的全部文件行
+                for (TopicFile tf : topicFileMapper.selectByTopicAndSubTopic(tid, scope.subTopicId)) {
+                    // doc_id 里的 md5
+                    String md5 = TopicBindingService.md5Of(tf.getDocId());
+                    // md5 非空才有效
+                    if (!md5.isEmpty()) subDocs.add(md5);
+                    // share_key 非空也一并记上（与主题级口径保持一致）
+                    if (tf.getShareKey() != null && !tf.getShareKey().isBlank()) {
+                        // 加进子主题 md5 白名单
+                        subDocs.add(tf.getShareKey().trim());
+                    // 单个文件行的 share_key 判断结束
+                    }
+                // 单个主题的台账遍历结束
+                }
+            // 全部所选主题的台账遍历结束
+            }
+
+            // ===== 收窄：主题白名单 → 「主题 ∩ 子主题」 =====
+            // 实体：主题白名单 ∩ 映射表子主题口径，再并上图侧口径。
+            //   图侧那部分已经是「主题 ∩ 子主题」，并进来是为了补上"映射表漏记"的实体。
+            Set<String> keptEntities = new LinkedHashSet<>(scope.entityKeys);
+            // 先与映射表子主题口径求交集
+            keptEntities.retainAll(subEntities);
+            // 再并上图侧口径（已在主题与子主题范围内）
+            keptEntities.addAll(graphEntities);
+            // 关系：同实体口径
+            Set<String> keptRelations = new LinkedHashSet<>(scope.relationKeys);
+            // 先与映射表子主题口径求交集
+            keptRelations.retainAll(subRelations);
+            // 再并上图侧口径
+            keptRelations.addAll(graphRelations);
+            // 文档：主题白名单 ∩ 子主题口径。
+            //   映射表口径与台账口径都已按 topic_id 限定，天然在主题范围内，
+            //   这里与主题白名单求交，保证"子主题过滤是主题过滤的收窄"这一条始终成立。
+            Set<String> keptDocs = new LinkedHashSet<>(scope.docMd5s);
+            // 与子主题文档口径求交集
+            keptDocs.retainAll(subDocs);
+
+            // 写回范围对象（三类白名单换成收窄后的集合）
+            scope.entityKeys.clear();
+            // 实体白名单换成收窄结果
+            scope.entityKeys.addAll(keptEntities);
+            scope.relationKeys.clear();
+            // 关系白名单换成收窄结果
+            scope.relationKeys.addAll(keptRelations);
+            scope.docMd5s.clear();
+            // 文档白名单换成收窄结果
+            scope.docMd5s.addAll(keptDocs);
+
+            // 打印收窄后的规模：与主题级日志对照就能看出"这次收窄掉了多少"
+            log.info("[TopicScope] 子主题收窄 topic={} sub={} entity={} relation={} docs={}",
+                    // 日志参数：主题、子主题与收窄后三类白名单的规模
+                    scope.topicIds, scope.subTopicId, scope.entityKeys.size(),
+                    scope.relationKeys.size(), scope.docMd5s.size());
+            // 收窄后全空：说明该子主题下没有可用映射，用 WARN 把原因钉在日志里
+            if (scope.entityKeys.isEmpty() && scope.relationKeys.isEmpty() && scope.docMd5s.isEmpty()) {
+                log.warn("[TopicScope] 子主题 {} 在主题 {} 下映射为空：本次严格过滤会丢弃全部召回内容",
+                        // 续行：主题与子主题
+                        scope.subTopicId, scope.topicIds);
+            }
+            // 返回收窄后的范围
+            return scope;
+        // 查库 / 图查询失败
+        } catch (Exception ex) {
+            // 收窄失败：清空三类白名单 = 严格空范围，宁可少答也不串子主题
+            log.error("[TopicScope] 子主题范围解析失败，按严格空范围处理: {}", ex.getMessage());
+            // 清空实体白名单
+            scope.entityKeys.clear();
+            // 清空关系白名单
+            scope.relationKeys.clear();
+            // 清空文档白名单
+            scope.docMd5s.clear();
+            // 返回严格空范围
+            return scope;
+        // catch 分支结束：异常已转成严格空范围
+        }
+    // resolve(topicIds, subTopicId) 方法结束
     }
 
     /**

@@ -40,6 +40,67 @@ DEFAULT_QDRANT_UPSERT_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024  # 16MB
 DEFAULT_QDRANT_UPSERT_MAX_POINTS_PER_BATCH = 128
 DEFAULT_QDRANT_DELETE_MAX_POINTS_PER_BATCH = 1000
 
+# ===== HNSW（小世界图）索引参数 =====
+# Qdrant 的向量检索用 HNSW：构建"小世界图"，查询时从入口点做贪心近邻搜索。
+#   m                  —— 每个节点的出边数：越大图越"密"，召回越高、内存与构建时间越大
+#   ef_construct       —— 建索引时的候选队列长度：越大图质量越好、建索引越慢
+#   full_scan_threshold—— 低于此规模的 collection 直接暴力扫描（精确但慢），0 = 永远不用
+# 这三个参数此前是写死的常量，改不了；现在改为可外部配置（环境变量优先）。
+DEFAULT_QDRANT_HNSW_M = 16
+DEFAULT_QDRANT_HNSW_EF_CONSTRUCT = 100
+DEFAULT_QDRANT_HNSW_FULL_SCAN_THRESHOLD = 10000
+
+
+def _hnsw_config_from_env() -> models.HnswConfigDiff:
+    """按环境变量构造 HNSW 索引配置。
+
+    优先级：环境变量 > 默认值。非法值回退默认值（不抛异常——
+    索引参数配错不该让整个服务起不来）。
+
+    可用变量：
+      QDRANT_HNSW_M                   出边数（默认 16）
+      QDRANT_HNSW_EF_CONSTRUCT        建索引候选队列长度（默认 100）
+      QDRANT_HNSW_FULL_SCAN_THRESHOLD 暴力扫描阈值（默认 10000，0 = 禁用）
+    """
+    # 逐项读环境变量并转 int；读不到或转不动都用默认值
+    try:
+        m = int(os.getenv("QDRANT_HNSW_M", str(DEFAULT_QDRANT_HNSW_M)))
+    except (TypeError, ValueError):
+        m = DEFAULT_QDRANT_HNSW_M
+    try:
+        ef_construct = int(
+            os.getenv(
+                "QDRANT_HNSW_EF_CONSTRUCT", str(DEFAULT_QDRANT_HNSW_EF_CONSTRUCT)
+            )
+        )
+    except (TypeError, ValueError):
+        ef_construct = DEFAULT_QDRANT_HNSW_EF_CONSTRUCT
+    try:
+        full_scan_threshold = int(
+            os.getenv(
+                "QDRANT_HNSW_FULL_SCAN_THRESHOLD",
+                str(DEFAULT_QDRANT_HNSW_FULL_SCAN_THRESHOLD),
+            )
+        )
+    except (TypeError, ValueError):
+        full_scan_threshold = DEFAULT_QDRANT_HNSW_FULL_SCAN_THRESHOLD
+    # m 至少为 1（0 会让图退化成单链）；ef_construct 至少为 m（HNSW 要求 ef >= m）
+    m = max(1, m)
+    ef_construct = max(m, ef_construct)
+    # 阈值不能为负：负数会让 Qdrant 客户端把它当"始终暴力扫描"
+    full_scan_threshold = max(0, full_scan_threshold)
+    logger.info(
+        f"Qdrant HNSW config: m={m}, ef_construct={ef_construct}, "
+        f"full_scan_threshold={full_scan_threshold}"
+    )
+    return models.HnswConfigDiff(
+        # payload_m 控制额外负载图的出边数（本项目按 workspace 分片，保持原值）
+        payload_m=16,
+        m=m,
+        ef_construct=ef_construct,
+        full_scan_threshold=full_scan_threshold,
+    )
+
 config = configparser.ConfigParser()
 config.read("config.ini", "utf-8")
 
@@ -684,10 +745,8 @@ class QdrantVectorDBStorage(BaseVectorStorage):
                         size=self.embedding_func.embedding_dim,
                         distance=models.Distance.COSINE,
                     ),
-                    hnsw_config=models.HnswConfigDiff(
-                        payload_m=16,
-                        m=0,
-                    ),
+                    # HNSW（小世界图）参数从环境变量读，改参数不需要改代码
+                    hnsw_config=_hnsw_config_from_env(),
                     model_suffix=self.model_suffix,
                 )
 

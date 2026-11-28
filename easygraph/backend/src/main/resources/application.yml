@@ -215,6 +215,14 @@ lightrag:
   # 单次图视图最多返回多少节点（防大图把浏览器卡死）
   # 1000 是渲染上限，超过就截断，前端 canvaskit/force 布局才不会卡住
   graph-max-nodes: ${LIGHTRAG_GRAPH_MAX_NODES:1000}
+  # ====== 上传格式白名单缓存（SupportedFormatsService）======
+  # 白名单来自 LightRAG 的 /documents/supported_file_types，缓存一小段时间，
+  # 避免每次上传都打一次 LightRAG（一个批次 N 个文件 = N 次调用）。
+  # 正常情况下的缓存秒数：60s（白名单变动不频繁，缓存久一点没负担）
+  supported-formats-cache-seconds: ${LIGHTRAG_SUPPORTED_FORMATS_CACHE_SECONDS:60}
+  # 兜底（LightRAG 不可用或返回空列表）时的缓存秒数：15s
+  # 必须有兜底 TTL：否则远端异常时每个上传请求都会重新打一次挂死的 LightRAG
+  supported-formats-fallback-cache-seconds: ${LIGHTRAG_SUPPORTED_FORMATS_FALLBACK_CACHE_SECONDS:15}
   # ====== 向量库：Qdrant（LightRAG 专用）======
   # qdrant：向量检索服务地址，壳做语义检索兜底时会访问
   qdrant:

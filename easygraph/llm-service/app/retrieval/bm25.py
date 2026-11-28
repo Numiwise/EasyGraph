@@ -53,6 +53,8 @@ CORPUS_LIMIT = 20000
 BM25_TOP_N = 40
 # 取回候选时多取几倍，便于按主题过滤后仍有足够候选
 RETRIEVE_FACTOR = 5
+# 候选池上限：白名单很窄时需要多取一些，但不能让单次检索把整个语料都算一遍
+MAX_CANDIDATE_POOL = 1000
 
 # 中文停用词（少量，只去掉高频无意义词）
 _STOPWORDS = [
@@ -203,7 +205,12 @@ def _md5_of_chunk(chunk_id: str) -> str:
 
 
 async def bm25_retrieve(question: str, md5s: list[str], top_n: int = BM25_TOP_N) -> list[dict[str, Any]]:
-    """按问题做 BM25 关键词召回，返回与 LightRAG chunk 同形的候选列表。"""
+    """按问题做 BM25 关键词召回，返回与 LightRAG chunk 同形的候选列表。
+
+    主题/子主题隔离：调用方传入的 md5s 已经是收窄后的白名单
+    （主题级 = 该主题全部文档；选了子主题时 = 「主题 ∩ 子主题」的文档集合），
+    这里按白名单过滤命中块。索引仍是全局一份，不用为每个主题/子主题各建一份。
+    """
     # 没构建过索引（新部署 / 卷被清空）：先同步建一次，保证首个 BM25 请求可用
     if not _ensure_loaded():
         await rebuild_index()
@@ -213,8 +220,18 @@ async def bm25_retrieve(question: str, md5s: list[str], top_n: int = BM25_TOP_N)
     docs: list[dict[str, Any]] = _STATE["docs"]
     # 查询分词：与建索引时同一套 jieba 规则，保证 token 对齐
     q_tokens = [_splitter(question)]
-    # 多取一些候选，给主题过滤留余量
-    k = min(len(docs), max(top_n * RETRIEVE_FACTOR, top_n))
+    # 主题/子主题白名单：空集合表示不过滤（未选主题）
+    allowed = {str(x).strip() for x in (md5s or []) if str(x).strip()}
+    # 多取一些候选，给主题过滤留余量。
+    # 白名单越窄（选了子主题时）被裁掉的候选越多，所以按白名单规模放大候选池，
+    # 但不超过 MAX_CANDIDATE_POOL，避免单次检索把整个语料都算一遍。
+    if allowed:
+        # 白名单越小，需要越大的候选池才能捞够 top_n 条
+        need = max(top_n * RETRIEVE_FACTOR, top_n * len(allowed))
+    else:
+        # 未选主题：按常规倍数取
+        need = top_n * RETRIEVE_FACTOR
+    k = min(len(docs), min(need, MAX_CANDIDATE_POOL))
     try:
         results, scores = retriever.retrieve(q_tokens, k=k)
     except Exception as e:
@@ -223,8 +240,6 @@ async def bm25_retrieve(question: str, md5s: list[str], top_n: int = BM25_TOP_N)
     # 兼容两种返回：直接返回文档对象 / 返回文档下标
     row_docs = results[0] if len(results) else []
     row_scores = scores[0] if len(scores) else []
-    # 主题白名单：空集合表示不过滤（未选主题）
-    allowed = {str(x).strip() for x in (md5s or []) if str(x).strip()}
     out: list[dict[str, Any]] = []
     for item, score in zip(row_docs, row_scores):
         # bm25s 可能返回 corpus 里的对象，也可能返回整数下标
@@ -232,7 +247,8 @@ async def bm25_retrieve(question: str, md5s: list[str], top_n: int = BM25_TOP_N)
         chunk_id = str(d.get("chunkId") or "")
         if not chunk_id:
             continue
-        # 主题过滤：不在白名单里的文档直接跳过
+        # 主题/子主题过滤：不在白名单里的文档直接跳过
+        # （白名单已按调用方口径收窄，选了子主题时这里自然只剩该子主题的文档）
         if allowed and _md5_of_chunk(chunk_id) not in allowed:
             continue
         out.append({

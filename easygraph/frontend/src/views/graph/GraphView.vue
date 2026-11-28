@@ -514,7 +514,12 @@ async function initTopicGraphSelection() {
   if (q.qaTraceId) {
     // trace id 统一转字符串存进下拉绑定值
     traceSel.value = String(q.qaTraceId);
-    // 强制走 trace 图（sub_topic/master 不动）
+    // 图谱类型切到问答路径图：必须用常量 GRAPH_KIND_TRACE（值是 'qa_trace'），
+    // 此前这里只赋了 traceSel 却没改 graphKind，导致 loadGraphChat() 走 master 分支，
+    // qaTraceId 恒为 null —— "看 AI 走过的图"功能实际已失效。
+    graphKind.value = GRAPH_KIND_TRACE;
+    // ws 里存 trace id：loadGraphChat() 靠它作为 qaTraceId 传给后端
+    ws.value = traceSel.value;
   // URL 带 subTopicId → 定位到该主题下的某个子图
   } else if (q.subTopicId) {
     // 在当前主题的子图列表里精确找这条记录
@@ -999,7 +1004,9 @@ async function loadGraphChat() {
     // ws.value 当前是子主题的 id（前端约定：subTopicId 是 sub_topic.id 而不是 neo4j label）
     subTopicId = ws.value;
   // trace 模式且 ws 有值 → 把 trace id 作为 qaTraceId 传下去
-  } else if (graphKind.value === 'trace' && ws.value) {
+  // 注意：这里必须用常量 GRAPH_KIND_TRACE（值 'qa_trace'），
+  // 此前写的是字面量 'trace'，与常量永远不相等 → 该分支永不成立，qaTraceId 恒为 null。
+  } else if (graphKind.value === GRAPH_KIND_TRACE && ws.value) {
     // ws 里存的是选中那条问答的 trace id
     qaTraceId = ws.value;
   }

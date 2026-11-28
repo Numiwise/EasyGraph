@@ -34,16 +34,24 @@ from lightrag.constants import (
     FULL_DOCS_FORMAT_LIGHTRAG,
     KG_PURGE_METADATA_KEY,
     KG_WRITE_STATE_METADATA_KEY,
+    FAILURE_DIAGNOSTIC_METADATA_KEY,
     LIGHTRAG_DOC_CONTENT_PREFIX,
     PARSED_DIR_NAME,
     PARSER_ENGINE_LEGACY,
     PARSER_ENGINE_NATIVE,
+    PARSER_FALLBACK_METADATA_KEY,
+    VALIDATION_REPORTS_METADATA_KEY,
 )
 from lightrag import pipeline_metrics
 from lightrag.exceptions import StorageCapabilityError, StorageRecordNotFoundError
 from lightrag.parser.routing import (
     canonicalize_parser_hinted_basename,
     default_chunker_config,
+)
+from lightrag.parser.validate.failure import (
+    FailureStage,
+    build_failure_diagnostic,
+    classify_parse_failure,
 )
 from lightrag.utils import (
     compute_mdhash_id,
@@ -381,6 +389,35 @@ _DOC_STATUS_METADATA_CARRY_OVER_KEYS: tuple[str, ...] = (
     "parse_stage_skipped",
     "parse_format",
     "parse_engine",
+    # Validation reports produced by the admission / fidelity gates.  They
+    # are the ONLY way a user can see WHY a document was flagged, so they
+    # must survive every transition (PARSING → ANALYZING → PROCESSING →
+    # PROCESSED/FAILED).  A document that failed its fidelity gate never
+    # reaches PROCESSED — the report would be lost exactly when it matters
+    # most.  The key is per-attempt (a re-parse writes a fresh report), so
+    # it is deliberately NOT in the directive whitelist.
+    VALIDATION_REPORTS_METADATA_KEY,
+    # The structured failure diagnosis (F7).  It must survive every
+    # transition — most of all the FAILED one, which is exactly when the
+    # user needs to know "which layer failed, why, and what to do".  The
+    # value is a nested dict carried as ONE value; the key is therefore
+    # absent from the flat per-attempt whitelist below (a retry drops it
+    # as a whole, see ``doc_status_reset_metadata``).
+    FAILURE_DIAGNOSTIC_METADATA_KEY,
+    # The flat failure fields travel with the diagnosis above: they are two
+    # views of the SAME fact (which layer failed / why), so they must share
+    # its lifetime.  Carried over so a FAILED document keeps them readable;
+    # dropped as a whole by the retry reset (neither is a directive).
+    "failure_stage",
+    "failure_reason",
+    "failure_codes",
+    # The parser-engine fallback record (F9): "百度解析失败，已自动改用本地
+    # docling 引擎".  A document that succeeded through the degraded path must
+    # keep saying so — the fact is the whole point of the feature, and it is
+    # exactly what the user needs to know when the layout quality differs from
+    # what they would have got from the online engine.  Carried over like the
+    # failure diagnosis (one nested dict, one value, one lifetime).
+    PARSER_FALLBACK_METADATA_KEY,
     # Parse-stage LLM cache keys (docx smart_heading); must survive
     # PARSING → ANALYZING → PROCESSING → PROCESSED/FAILED so document
     # deletion can purge them (delete_llm_cache=True).
@@ -645,6 +682,21 @@ _DOC_STATUS_METADATA_ATTEMPT_KEYS: frozenset[str] = frozenset(
         "hard_fallback_split",
         "error_type",
         "error_stage",
+        # F7：结构化失败诊断（阶段 / 可读原因 / 机器可读原因码）与完整诊断包。
+        # 与 error_type / error_stage 同属"本次尝试的失败原因"，
+        # 因此重试时必须被清除——否则上一次失败的保真原因会盖住这一次。
+        # 它们的键同时在 carry-over 白名单里（失败后要能查到），
+        # 但**不在** directive 白名单里，所以 FAILED→PENDING 重置时整体消失。
+        "failure_stage",
+        "failure_reason",
+        "failure_codes",
+        FAILURE_DIAGNOSTIC_METADATA_KEY,
+        # F9：解析引擎降级记录。它是**本次尝试**的事实 —— 重试时必须清除，
+        # 否则上一次"百度降级到 docling"的记录会盖住这一次（这次可能根本没
+        # 降级，或降级到了别的引擎）。它的键同时在 carry-over 白名单里
+        # （成功之后要能查到），但**不在** directive 白名单里，所以
+        # FAILED→PENDING 重置时整体消失。
+        PARSER_FALLBACK_METADATA_KEY,
         # Token-limit truncation summary for THIS attempt. Deliberately absent
         # from the carry-over and directive whitelists: a re-run with a larger
         # output budget must start from a clean slate, and the terminal
@@ -689,6 +741,7 @@ def doc_status_parse_failure_fields(
     *,
     status_doc: Any,
     engine_hint: str | None = None,
+    stage: "FailureStage | None" = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build the FAILED-upsert extras for a parse-stage failure.
 
@@ -703,11 +756,27 @@ def doc_status_parse_failure_fields(
     go stale next to the fresh ``error_msg``) plus ``metadata.error_type`` /
     ``metadata.error_stage`` for error classification.  ``error_type``
     keeps the legacy ``file_extraction_error`` value consumers may match
-    on; ``error_stage`` distinguishes the parse-worker failure from an
-    enqueue-time error document.  Both metadata keys ride
+    on; ``error_stage`` names the layer the failure happened in — one of
+    ``admission`` / ``conversion`` / ``fidelity`` / ``parse`` / ``analyze`` /
+    ``extract`` / ``merge`` — so a user can tell "the converter broke" from
+    "the conversion lost information" from "the engine was unreachable".
+    It carries the same value as ``metadata.failure_stage`` (both come out
+    of one :func:`classify_parse_failure` call).  Both metadata keys ride
     ``metadata_extra`` and are deliberately NOT in the carry-over /
     directive whitelists, so the next transition (retry reset, PARSING)
     drops them automatically — mirroring how ``error_msg`` is cleared.
+
+    F7 additionally writes the **structured** diagnosis:
+
+    - ``metadata.failure_stage`` —— 失败发生在哪一层
+      （admission / conversion / fidelity / parse / extract / merge）；
+    - ``metadata.failure_reason`` —— 一句可读的中文说明；
+    - ``metadata.failure_codes`` —— 机器可读的原因码列表
+      （如 ``["TABLE_DEGRADATION"]``）。
+
+    这三个字段与 ``error_type`` / ``error_stage`` 同属"本次尝试"的产物，
+    因此同样不在 carry-over / directive 白名单里：重试时自动清除，
+    不会让上一次失败的原因盖住这一次。
 
     The generated summary is budgeted so that prefix + description +
     ellipsis never exceeds ``DOC_STATUS_CONTENT_SUMMARY_MAX_LENGTH``.
@@ -721,6 +790,10 @@ def doc_status_parse_failure_fields(
     failure happened before the post-parse stamp put one on
     ``status_doc.metadata``; an existing value always wins via carry-over.
     """
+    # 分类失败：结构化异常直接采信，普通异常按消息前缀尽力归类。
+    failure_stage, failure_reason, failure_codes = classify_parse_failure(
+        error, stage=stage
+    )
     error_text = str(error)
     if not error_text.strip():
         # Some exceptions (e.g. certain httpx transport errors) stringify to
@@ -741,7 +814,22 @@ def doc_status_parse_failure_fields(
         )
     metadata_extra: dict[str, Any] = {
         "error_type": "file_extraction_error",
-        "error_stage": "parse",
+        # 失败发生在哪一层：admission / conversion / fidelity / parse /
+        # analyze / extract / merge 之一。分类结果与 ``failure_stage`` 同源
+        # （同一个 classify_parse_failure 的输出），两者是同一事实的两个视图。
+        # 之前这里恒为 "parse"，转换失败与保真未过都退化成同一个值，用户
+        # 分不清该换文件还是该换引擎。
+        "error_stage": failure_stage.value,
+        # F7：结构化失败诊断（阶段 / 可读原因 / 机器可读原因码）
+        "failure_stage": failure_stage.value,
+        "failure_reason": failure_reason,
+        "failure_codes": list(failure_codes),
+        # 完整诊断包（含修复建议与证据），跨状态跃迁存活
+        FAILURE_DIAGNOSTIC_METADATA_KEY: build_failure_diagnostic(
+            error,
+            stage=stage,
+            engine=engine_hint,
+        ),
     }
     raw_metadata = doc_status_field(status_doc, "metadata", {})
     has_engine = isinstance(raw_metadata, dict) and raw_metadata.get("parse_engine")

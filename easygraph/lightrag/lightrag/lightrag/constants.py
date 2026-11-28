@@ -399,6 +399,38 @@ CUSTOM_CHUNK_PATCH_METADATA_KEY = "custom_chunk_patch"
 KG_WRITE_STATE_METADATA_KEY = "kg_write_state"
 KG_WRITE_STATE_PRE_GRAPH = "pre_graph"
 KG_WRITE_STATE_GRAPH_MUTATION_STARTED = "graph_mutation_started"
+# Reserved doc_status.metadata key holding the validation reports produced by
+# the admission gate (``admission``) and the fidelity gate (``fidelity``).
+# The reports are the only explanation a user can get for WHY a document was
+# flagged or refused, so they must outlive every status transition — including
+# the FAILED one, which is exactly when the report matters most.  Per-attempt
+# (a re-parse writes a fresh report), therefore NOT in the directive whitelist.
+VALIDATION_REPORTS_METADATA_KEY = "validation_reports"
+# Reserved doc_status.metadata key holding the **structured failure diagnosis**
+# (F7).  Unlike ``error_msg`` — a single free-text sentence — the diagnosis is
+# machine-readable: which layer the failure happened in (``stage``), why
+# (``reason`` / ``codes``), what the operator should do (``hint``) and the
+# supporting evidence (``details``).  It is the only way to tell a
+# "conversion failed" apart from a "fidelity gate refused" apart from a
+# "extraction stage blew up" after the fact.
+#
+# The value is a nested dict (``{stage, reason, message, hint, details}``),
+# so the key is deliberately NOT in the flat per-attempt whitelist: it is
+# carried over as one value (see ``_DOC_STATUS_METADATA_CARRY_OVER_KEYS``)
+# and dropped as one value on a retry reset.
+FAILURE_DIAGNOSTIC_METADATA_KEY = "failure_diagnostic"
+# Reserved doc_status.metadata key holding the **parser engine fallback record**
+# (F9).  When an online parser engine fails for an engine-side reason (quota
+# exhausted / rate limited / timeout / 5xx / connection failure), the parse
+# stage retries the same document once with a local engine (docling).  This key
+# records that event so the user can see "百度解析失败，已自动改用本地 docling
+# 引擎" — a document that succeeded through a degraded path must not look
+# identical to one that succeeded on the first try.
+#
+# The value is a nested dict (``{from, to, category, reason, at}``), so it is
+# carried over as one value and dropped as one value on a retry reset, exactly
+# like ``failure_diagnostic`` above.
+PARSER_FALLBACK_METADATA_KEY = "parser_fallback"
 # Reserved doc_status.metadata key holding the whole-document purge journal
 # (issue #3400 fail-closed purge). Required BY fail-closed, not merely nice to
 # have: purge's last step deletes the recovery anchors, so without a journal a

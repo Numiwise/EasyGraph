@@ -78,17 +78,20 @@ from lightrag.exceptions import (
 )
 from lightrag.constants import (
     DEFAULT_SCAN_ENQUEUE_BATCH_SIZE,
+    FAILURE_DIAGNOSTIC_METADATA_KEY,
     FILE_EXTRACTION_SUMMARY_PREFIX,
     FULL_DOCS_FORMAT_PENDING_PARSE,
     MAX_R_SEPARATOR_CHARS,
     MAX_R_SEPARATORS,
     PARSED_ARTIFACT_DIR_SUFFIXES,
     PARSED_DIR_NAME,
+    PARSER_FALLBACK_METADATA_KEY,
     PROCESS_OPTION_CHUNK_CUSTOM,
     PROCESS_OPTION_CHUNK_FIXED,
     PROCESS_OPTION_CHUNK_PARAGRAH,
     PROCESS_OPTION_CHUNK_RECURSIVE,
     PROCESS_OPTION_CHUNK_VECTOR,
+    VALIDATION_REPORTS_METADATA_KEY,
 )
 from lightrag.tools.source_conflict_repair import (
     refuse_an_unusable_primary,
@@ -119,10 +122,15 @@ from lightrag.utils import (
     validate_file_path_security,
 )
 from lightrag.kg.shared_storage import append_pipeline_history
-from lightrag.utils_pipeline import count_active_documents, read_source_file_basename
+from lightrag.utils_pipeline import (
+    count_active_documents,
+    doc_status_field,
+    read_source_file_basename,
+)
 from lightrag.api.admission import adopt_admission_ticket
 from lightrag.api.utils_api import get_combined_auth_dependency
 from lightrag.parser.validate import check_admissibility
+from lightrag.parser.validate.failure import repair_suggestions, stage_label
 from ..config import global_args
 
 
@@ -1384,6 +1392,209 @@ class StatusCountsResponse(BaseModel):
     )
 
 
+class DocumentValidationResponse(BaseModel):
+    """Response model for a document's validation (admission / fidelity) reports.
+
+    The reports are produced by the two validation gates and persisted on
+    ``doc_status.metadata["validation_reports"]``.  They are the ONLY
+    explanation a user can get for why a document was flagged, so this
+    endpoint exists to make them readable.
+
+    Attributes:
+        doc_id: The document identifier (``doc-<md5>``)
+        status: The document's current processing status
+        parse_engine: The parser engine that handled the document (may be None)
+        parse_format: The parse format the document was stored in (may be None)
+        error_msg: The document's error message, for failure diagnosis (may be None)
+        has_reports: Whether ANY validation report exists for this document
+        admission: The admission gate report (may be None)
+        fidelity: The fidelity gate report (may be None)
+        diagnostic: The structured failure diagnosis (may be None)
+        updated_at: The document's last update timestamp (ISO format string)
+    """
+
+    doc_id: str = Field(description="Document identifier (doc-<md5>)")
+    status: str = Field(description="Current processing status")
+    parse_engine: Optional[str] = Field(
+        default=None, description="Parser engine that handled the document"
+    )
+    parse_format: Optional[str] = Field(
+        default=None, description="Parse format the document was stored in"
+    )
+    error_msg: Optional[str] = Field(
+        default=None, description="Error message if processing failed"
+    )
+    has_reports: bool = Field(
+        description="Whether any validation report exists for this document"
+    )
+    admission: Optional[dict[str, Any]] = Field(
+        default=None, description="Admission gate report"
+    )
+    fidelity: Optional[dict[str, Any]] = Field(
+        default=None, description="Fidelity gate report"
+    )
+    diagnostic: Optional[dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Structured failure diagnosis (F7): which layer failed (stage), "
+            "why (reason / codes), what to do (hint) and the supporting "
+            "evidence (details). Null when the document has no recorded failure."
+        ),
+    )
+    fallback: Optional[dict[str, Any]] = Field(
+        default=None,
+        description=(
+            "Parser-engine fallback record (F9): the online engine failed for "
+            "an engine-side reason (quota / rate limit / timeout / 5xx / "
+            "connection) and the document was retried once with a local engine. "
+            "Null when the document parsed on the first attempt."
+        ),
+    )
+    updated_at: Optional[str] = Field(
+        default=None, description="Last update timestamp (ISO format string)"
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "doc_id": "doc-4f2b1c8d9e0a1b2c3d4e5f60718293a4",
+                "status": "processed",
+                "parse_engine": "native",
+                "parse_format": "lightrag",
+                "error_msg": None,
+                "has_reports": True,
+                "admission": {
+                    "verdict": "accept",
+                    "ok": True,
+                    "needs_ocr": False,
+                    "detected_suffix": "pdf",
+                    "findings": [],
+                    "metrics": {"size_bytes": 1024},
+                },
+                "fidelity": {
+                    "ok": True,
+                    "verdict": "accept",
+                    "metrics": {"coverage_ratio": 0.98},
+                    "findings": [],
+                },
+                "updated_at": "2026-01-01T00:00:00",
+            }
+        }
+    )
+
+
+class DocumentDiagnosisResponse(BaseModel):
+    """Response model for a document's failure diagnosis.
+
+    ``GET /documents/{doc_id}/validation`` answers "what did the two gates
+    find?"; this endpoint answers "why did it fail, and what do I do about
+    it?".  It is the read-side counterpart of the structured diagnosis the
+    pipeline writes onto ``doc_status.metadata`` at the FAILED transition.
+
+    ``available`` is the "is there anything to show" flag: a document that
+    never failed (or failed before the diagnosis existed) has no diagnosis,
+    and the caller renders an empty state instead of a blank section.
+
+    Attributes:
+        doc_id: The document identifier (``doc-<md5>``)
+        status: The document's current processing status
+        file_path: The document's canonical basename
+        parse_engine: The parser engine that handled the document (may be None)
+        parse_format: The parse format the document was stored in (may be None)
+        error_msg: The document's error message (may be None)
+        created_at: The document's creation timestamp (ISO format string)
+        updated_at: The document's last update timestamp (ISO format string)
+        stage: The layer the failure happened in (machine-readable)
+        stage_label: The same layer, in Chinese (for display)
+        reason: The primary machine-readable reason code
+        message: One readable Chinese sentence describing the failure
+        codes: All machine-readable reason codes
+        suggestions: Actionable Chinese repair suggestions, most specific first
+        admission: The admission gate report (may be None)
+        fidelity: The fidelity gate report (may be None)
+        available: Whether a diagnosis exists for this document
+    """
+
+    doc_id: str = Field(description="Document identifier (doc-<md5>)")
+    status: str = Field(description="Current processing status")
+    file_path: Optional[str] = Field(
+        default=None, description="The document's canonical file name"
+    )
+    parse_engine: Optional[str] = Field(
+        default=None, description="Parser engine that handled the document"
+    )
+    parse_format: Optional[str] = Field(
+        default=None, description="Parse format the document was stored in"
+    )
+    error_msg: Optional[str] = Field(
+        default=None, description="Error message if processing failed"
+    )
+    created_at: Optional[str] = Field(
+        default=None, description="Creation timestamp (ISO format string)"
+    )
+    updated_at: Optional[str] = Field(
+        default=None, description="Last update timestamp (ISO format string)"
+    )
+    stage: Optional[str] = Field(
+        default=None,
+        description=(
+            "Which layer failed: admission / conversion / fidelity / parse / "
+            "analyze / extract / merge"
+        ),
+    )
+    stage_label: Optional[str] = Field(
+        default=None, description="The failing layer, in Chinese"
+    )
+    reason: Optional[str] = Field(
+        default=None, description="Primary machine-readable reason code"
+    )
+    message: Optional[str] = Field(
+        default=None, description="One readable sentence describing the failure"
+    )
+    codes: List[str] = Field(
+        default_factory=list, description="All machine-readable reason codes"
+    )
+    suggestions: List[str] = Field(
+        default_factory=list,
+        description="Actionable Chinese repair suggestions, most specific first",
+    )
+    admission: Optional[dict[str, Any]] = Field(
+        default=None, description="Admission gate report"
+    )
+    fidelity: Optional[dict[str, Any]] = Field(
+        default=None, description="Fidelity gate report"
+    )
+    available: bool = Field(
+        description="Whether a failure diagnosis exists for this document"
+    )
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "doc_id": "doc-4f2b1c8d9e0a1b2c3d4e5f60718293a4",
+                "status": "failed",
+                "file_path": "2024春季学期教材.pdf",
+                "parse_engine": "mdconv",
+                "parse_format": "lightrag",
+                "error_msg": "mdconv 保真校验未通过：转换后仅剩原文 21% 的字符量",
+                "created_at": "2026-01-01T00:00:00",
+                "updated_at": "2026-01-01T00:03:00",
+                "stage": "fidelity",
+                "stage_label": "保真校验",
+                "reason": "ZERO_OUTPUT",
+                "message": "转换后仅剩原文 21% 的字符量，判定为严重缺失",
+                "codes": ["ZERO_OUTPUT"],
+                "suggestions": [
+                    "转换后仅剩原文 21% 的字符量，建议更换文件版本或改用其它解析引擎。"
+                ],
+                "admission": None,
+                "fidelity": {"ok": False, "verdict": "reject"},
+                "available": True,
+            }
+        }
+    )
+
+
 class SupportedFileTypesResponse(BaseModel):
     """Response model for the upload allowlist and parser capability matrix
 
@@ -1412,6 +1623,39 @@ class SupportedFileTypesResponse(BaseModel):
                 },
             }
         }
+    )
+
+
+class DocumentPreviewResponse(BaseModel):
+    """Response model for the F4 "convert only, do not extract" preview.
+
+    The endpoint runs the SAME two gates and the SAME converters the
+    ingestion pipeline runs, but stops before extraction: no LLM call, no
+    graph write, no ``doc_status`` row, no sidecar directory.  What comes
+    back is the Markdown a teacher can proofread (and fix OCR mistakes in)
+    plus the evidence about whether the document may enter the graph at all.
+
+    Attributes:
+        filename: The sanitized filename the preview was computed for
+        markdown: The converted Markdown (what the user proofreads)
+        engine: Which converter produced it (native / mdconv / baidu / …)
+        admission: The admission gate report (verdict / findings / metrics)
+        fidelity: The fidelity gate report (ok / verdict / metrics / findings)
+        metrics: Conversion metrics (char counts, table/formula/heading counts,
+            coverage ratio, …)
+    """
+
+    filename: str = Field(description="Sanitized filename the preview was computed for")
+    markdown: str = Field(description="Converted Markdown, ready for proofreading")
+    engine: str = Field(default="", description="Converter engine that produced the Markdown")
+    admission: dict[str, Any] = Field(
+        default_factory=dict, description="Admission gate report"
+    )
+    fidelity: dict[str, Any] = Field(
+        default_factory=dict, description="Fidelity gate report"
+    )
+    metrics: dict[str, Any] = Field(
+        default_factory=dict, description="Conversion metrics"
     )
 
 
@@ -2318,6 +2562,7 @@ async def pipeline_enqueue_file(
     from_scan: bool = False,
     admission_token: str | None = None,
     known_file_size: int | None = None,
+    validation_reports: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
     """Add a file to the queue for processing
 
@@ -2337,6 +2582,11 @@ async def pipeline_enqueue_file(
             candidate spool recorded at discovery time; it feeds error reports
             only, so a size that went stale between discovery and enqueue costs
             nothing.
+        validation_reports: the admission / fidelity reports produced by the
+            validation gates, keyed by gate name (``"admission"``).  They ride
+            the enqueue so they land on ``doc_status.metadata`` and can be
+            served to the user — a report nobody can read is a report that
+            never happened.  ``None`` means "no gate ran" (e.g. the scan path).
     Returns:
         tuple: (success: bool, track_id: str)
     """
@@ -2455,6 +2705,8 @@ async def pipeline_enqueue_file(
                 enqueue_kwargs["admission_token"] = admission_token
             if hint_chunk_options is not None:
                 enqueue_kwargs["chunk_options"] = hint_chunk_options
+            if validation_reports:
+                enqueue_kwargs["validation_reports"] = validation_reports
             enqueue_result = await rag.apipeline_enqueue_documents("", **enqueue_kwargs)
             if enqueue_result is None:
                 try:
@@ -2516,6 +2768,7 @@ async def pipeline_index_file(
     file_path: Path,
     track_id: str = None,
     admission_token: str | None = None,
+    validation_reports: dict[str, Any] | None = None,
 ):
     """Index a file with track_id
 
@@ -2526,10 +2779,18 @@ async def pipeline_index_file(
         admission_token: the endpoint's pending-enqueue reservation, forwarded
             so the admission guard re-weights THAT token to the deduped count
             instead of counting this request twice (LR2 §9.2)
+        validation_reports: the admission / fidelity reports produced by the
+            validation gates, keyed by gate name (``"admission"``).  Forwarded
+            to the enqueue so they land on ``doc_status.metadata`` and can be
+            served to the user.  ``None`` means "no gate ran".
     """
     try:
         success, _ = await pipeline_enqueue_file(
-            rag, file_path, track_id, admission_token=admission_token
+            rag,
+            file_path,
+            track_id,
+            admission_token=admission_token,
+            validation_reports=validation_reports,
         )
         if success:
             await rag.apipeline_process_enqueue_documents()
@@ -5156,6 +5417,97 @@ def create_document_routes(
         )
 
     @router.post(
+        "/preview",
+        response_model=DocumentPreviewResponse,
+        dependencies=[Depends(combined_auth)],
+    )
+    async def preview_document(file: UploadFile = File(...)):
+        """Convert a file to Markdown WITHOUT extracting it (F4).
+
+        Runs the same admission gate, the same converter and the same
+        fidelity gate the ingestion pipeline runs — but stops right there.
+        No LLM call, no graph write, no ``doc_status`` row, no sidecar
+        directory: the preview is a read-only probe of the conversion
+        stage, so a teacher can see (and fix) the OCR output *before*
+        the extraction quota is spent.
+
+        The user is expected to proofread ``markdown`` and, if they fixed
+        anything, hand the corrected text back to the shell, which submits
+        it as a ``.md`` document (the native markdown engine keeps
+        headings, tables and formulas intact).
+
+        Args:
+            file: The candidate document (multipart field name ``file``).
+
+        Returns:
+            DocumentPreviewResponse: the converted Markdown plus both gate
+            reports and the conversion metrics.
+
+        Raises:
+            HTTPException: 400 when the file is malformed, unsupported or
+                the conversion failed; 413 when the file exceeds the
+                upload-size limit; 503 when the converter this deployment
+                would use is not available (e.g. PDF needs the Baidu API
+                key, which is not configured).
+        """
+        from lightrag.parser.preview import (
+            PreviewUnavailableError,
+            build_preview,
+        )
+
+        # Filename sanitization mirrors the upload endpoint so the preview
+        # sees the SAME basename the ingestion would use (parser hints and
+        # path traversal behave identically).
+        safe_filename = sanitize_filename(file.filename, doc_manager.input_dir)
+
+        # Size limit: same ceiling as /upload. A preview converts the whole
+        # document in memory, so an oversized file must be refused here too.
+        if (
+            global_args.max_upload_size is not None
+            and global_args.max_upload_size > 0
+        ):
+            file_size = getattr(file, "size", None)
+            if file_size is not None and file_size > global_args.max_upload_size:
+                raise HTTPException(
+                    status_code=413,
+                    detail=(
+                        f"File too large. Maximum size: "
+                        f"{global_args.max_upload_size / 1024 / 1024:.1f}MB, "
+                        f"uploaded: {file_size / 1024 / 1024:.1f}MB"
+                    ),
+                )
+
+        try:
+            data = await file.read()
+        except Exception as e:
+            logger.error(f"Error reading preview upload {file.filename}: {e}")
+            raise HTTPException(status_code=400, detail=f"读取上传文件失败：{e}")
+
+        try:
+            result = await build_preview(data, safe_filename)
+        except PreviewUnavailableError as exc:
+            # The deployment lacks the capability this document needs (e.g.
+            # the Baidu API key for PDF). That is a 503, not a 400: the file
+            # is fine, the deployment is not ready.
+            raise HTTPException(status_code=503, detail=str(exc))
+        except ValueError as exc:
+            # Conversion failed: the file itself is the problem.
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as e:
+            logger.error(f"Error previewing {file.filename}: {e}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+
+        return DocumentPreviewResponse(
+            filename=safe_filename,
+            markdown=result.markdown,
+            engine=result.engine,
+            admission=result.admission,
+            fidelity=result.fidelity,
+            metrics=result.metrics,
+        )
+
+    @router.post(
         "/upload", response_model=InsertResponse, dependencies=[Depends(combined_auth)]
     )
     async def upload_to_input_dir(
@@ -5459,6 +5811,14 @@ def create_document_routes(
                         admission_report.summary(),
                     )
 
+            # The admission report rides the enqueue so it lands on
+            # ``doc_status.metadata["validation_reports"]["admission"]`` and
+            # can be served by ``GET /documents/{doc_id}/validation``.  A
+            # report nobody can read is a report that never happened.
+            validation_reports = None
+            if admission_report is not None:
+                validation_reports = {"admission": admission_report.to_dict()}
+
             track_id = generate_track_id("upload")
 
             # Bg task: enqueue + trigger processing, then release the slot.
@@ -5480,6 +5840,7 @@ def create_document_routes(
                         file_path,
                         track_id,
                         admission_token=enqueue_token,
+                        validation_reports=validation_reports,
                     )
                 finally:
                     await _release_enqueue_slot(rag, enqueue_token)
@@ -6688,6 +7049,258 @@ def create_document_routes(
 
         except Exception as e:
             logger.error(f"Error getting document status counts: {str(e)}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+
+    @router.get(
+        "/{doc_id}/validation",
+        response_model=DocumentValidationResponse,
+        dependencies=[Depends(combined_auth)],
+    )
+    async def get_document_validation(doc_id: str) -> DocumentValidationResponse:
+        """
+        获取文档的校验报告（准入校验 / 保真校验）。
+
+        文档在入库前会经过两道校验关卡：
+
+        - **准入校验（admission）** —— 在 ``POST /documents/upload`` 写盘之后、
+          入队之前执行，判断文件是否允许进入流水线（格式是否支持、是否为空、
+          是否加密、是否需要 OCR 分支等）。被拒的文件不会入队，因此不会产生
+          doc_status 记录，也就没有报告可读。
+        - **保真校验（fidelity）** —— 在文档转换为 Markdown 之后执行，判断
+          转换过程是否丢失了信息（覆盖率、乱码比例、表格/公式/标题结构差异、
+          缺页等）。
+
+        两份报告都保存在 ``doc_status.metadata["validation_reports"]`` 下，
+        分别以 ``"admission"`` / ``"fidelity"`` 为键。本端点把它们原样返回，
+        免得「算出来却没人看得到」。
+
+        **doc_id 形态**：``doc-<md5>``，由
+        ``compute_mdhash_id(file_path_canonical, prefix="doc-")`` 生成
+        （见 ``lightrag/pipeline.py`` 的 ``_add_content``）。调用方可以从
+        ``GET /documents/paginated`` 或 ``GET /documents/track_status/{track_id}``
+        拿到该 ID。
+
+        **路由顺序**：本端点注册在 ``GET /documents/track_status/{track_id}``
+        之后 —— FastAPI 按注册顺序匹配路由，若本端点先注册，
+        ``{doc_id}`` 通配段会抢先吃掉 ``/documents/track_status/xxx``。
+
+        Args:
+            doc_id (str): 文档 ID，形态为 ``doc-<md5>``
+
+        Returns:
+            DocumentValidationResponse: 包含文档状态与两份校验报告；没有报告时
+            ``has_reports`` 为 ``false``，``admission`` / ``fidelity`` 为 ``null``。
+
+        Raises:
+            HTTPException: 文档不存在时 404；内部错误时 500。
+        """
+        try:
+            doc_status = await rag.doc_status.get_by_id(doc_id)
+            if not doc_status:
+                raise HTTPException(
+                    status_code=404, detail=f"Document {doc_id} not found"
+                )
+
+            metadata = doc_status_field(doc_status, "metadata", {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+            reports = metadata.get(VALIDATION_REPORTS_METADATA_KEY)
+            if not isinstance(reports, dict):
+                reports = {}
+
+            admission = reports.get("admission")
+            fidelity = reports.get("fidelity")
+            if not isinstance(admission, dict):
+                admission = None
+            if not isinstance(fidelity, dict):
+                fidelity = None
+
+            parse_engine = metadata.get("parse_engine")
+            parse_format = metadata.get("parse_format")
+
+            # F7：结构化失败诊断（阶段 / 原因 / 说明 / 修复建议 / 证据）。
+            # 报告说"哪两道闸门发现了什么"，诊断说"这次为什么失败、怎么办"——
+            # 两者一起返回，调用方一次请求就能拿到完整结论。
+            diagnostic = metadata.get(FAILURE_DIAGNOSTIC_METADATA_KEY)
+            if not isinstance(diagnostic, dict):
+                diagnostic = None
+
+            # F9：解析引擎降级记录（"百度解析失败，已自动改用本地 docling 引擎"）。
+            fallback = metadata.get(PARSER_FALLBACK_METADATA_KEY)
+            if not isinstance(fallback, dict):
+                fallback = None
+
+            return DocumentValidationResponse(
+                doc_id=doc_id,
+                status=get_doc_status_value(doc_status),
+                parse_engine=(
+                    str(parse_engine) if parse_engine is not None else None
+                ),
+                parse_format=(
+                    str(parse_format) if parse_format is not None else None
+                ),
+                error_msg=doc_status_field(doc_status, "error_msg", None),
+                has_reports=admission is not None or fidelity is not None,
+                admission=admission,
+                fidelity=fidelity,
+                diagnostic=diagnostic,
+                fallback=fallback,
+                updated_at=format_datetime(
+                    doc_status_field(doc_status, "updated_at", None)
+                ),
+            )
+
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Error getting validation reports for {doc_id}: {str(e)}")
+            logger.error(traceback.format_exc())
+            raise internal_server_error(e)
+
+    @router.get(
+        "/{doc_id}/diagnosis",
+        response_model=DocumentDiagnosisResponse,
+        dependencies=[Depends(combined_auth)],
+    )
+    async def get_document_diagnosis(doc_id: str) -> DocumentDiagnosisResponse:
+        """
+        获取文档的失败诊断包（失败在哪一层 / 为什么 / 怎么修）。
+
+        与 ``GET /documents/{doc_id}/validation`` 的分工：
+
+        - validation 端点回答"两道闸门**发现了什么**"（准入 / 保真报告）；
+        - 本端点回答"这次**为什么失败、该怎么办**"——失败阶段、原因、
+          可读说明、修复建议。
+
+        诊断包由流水线在 FAILED 跃迁时写进
+        ``doc_status.metadata["failure_diagnostic"]``，跨状态跃迁存活。
+        本端点把它读出来，并把阶段名、原因码、报告内容汇总成一份
+        **可执行的中文建议**（"该换文件"还是"该换引擎"）。
+
+        **阶段取值**：``admission`` / ``conversion`` / ``fidelity`` /
+        ``parse`` / ``analyze`` / ``extract`` / ``merge``。
+
+        **路由顺序**：本端点注册在 ``GET /documents/{doc_id}/validation``
+        之后 —— FastAPI 按注册顺序匹配路由，``{doc_id}`` 通配段会吃掉
+        两段路径（如 ``/documents/track_status/xxx``），因此两个 ``{doc_id}``
+        端点都必须排在 ``/documents/track_status/{track_id}`` 之后。
+
+        Args:
+            doc_id (str): 文档 ID，形态为 ``doc-<md5>``
+
+        Returns:
+            DocumentDiagnosisResponse: 诊断结论；没有诊断信息时
+            ``available`` 为 ``false``，其余字段为 ``null`` / 空列表。
+
+        Raises:
+            HTTPException: 文档不存在时 404；内部错误时 500。
+        """
+        try:
+            doc_status = await rag.doc_status.get_by_id(doc_id)
+            if not doc_status:
+                raise HTTPException(
+                    status_code=404, detail=f"Document {doc_id} not found"
+                )
+
+            metadata = doc_status_field(doc_status, "metadata", {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+            reports = metadata.get(VALIDATION_REPORTS_METADATA_KEY)
+            if not isinstance(reports, dict):
+                reports = {}
+            admission = reports.get("admission")
+            fidelity = reports.get("fidelity")
+            if not isinstance(admission, dict):
+                admission = None
+            if not isinstance(fidelity, dict):
+                fidelity = None
+
+            # 诊断包本体（流水线在 FAILED 跃迁时写的结构化诊断）
+            diagnostic = metadata.get(FAILURE_DIAGNOSTIC_METADATA_KEY)
+            if not isinstance(diagnostic, dict):
+                diagnostic = None
+
+            parse_engine = metadata.get("parse_engine")
+            parse_format = metadata.get("parse_format")
+            error_msg = doc_status_field(doc_status, "error_msg", None)
+
+            # 阶段：诊断包优先（它带权威的阶段判定），退化到平铺的
+            # ``failure_stage``，再退化到 ``error_stage``。三者同源，
+            # 但旧数据可能只有其中一个。
+            stage: Optional[str] = None
+            stage_label: Optional[str] = None
+            reason: Optional[str] = None
+            message: Optional[str] = None
+            codes: list[str] = []
+            hint: Optional[str] = None
+            if diagnostic is not None:
+                stage = diagnostic.get("stage")
+                stage_label = diagnostic.get("stageLabel")
+                reason = diagnostic.get("reason")
+                message = diagnostic.get("message")
+                hint = diagnostic.get("hint")
+                raw_codes = diagnostic.get("codes")
+                if isinstance(raw_codes, list):
+                    codes = [str(c) for c in raw_codes]
+            if not stage:
+                stage = metadata.get("failure_stage") or metadata.get("error_stage")
+            if not stage_label and stage:
+                stage_label = stage_label(stage)
+            if not message:
+                message = metadata.get("failure_reason")
+            if not codes:
+                raw_codes = metadata.get("failure_codes")
+                if isinstance(raw_codes, list):
+                    codes = [str(c) for c in raw_codes]
+            if not reason:
+                reason = codes[0] if codes else None
+
+            # 修复建议：按阶段 + 两份报告 + 报错内容生成，越具体越靠前
+            suggestions = repair_suggestions(
+                stage,
+                reason=reason,
+                codes=codes,
+                message=message or error_msg,
+                hint=hint,
+                admission=admission,
+                fidelity=fidelity,
+                engine=str(parse_engine) if parse_engine is not None else None,
+            )
+
+            return DocumentDiagnosisResponse(
+                doc_id=doc_id,
+                status=get_doc_status_value(doc_status),
+                file_path=doc_status_field(doc_status, "file_path", None),
+                parse_engine=(
+                    str(parse_engine) if parse_engine is not None else None
+                ),
+                parse_format=(
+                    str(parse_format) if parse_format is not None else None
+                ),
+                error_msg=error_msg,
+                created_at=format_datetime(
+                    doc_status_field(doc_status, "created_at", None)
+                ),
+                updated_at=format_datetime(
+                    doc_status_field(doc_status, "updated_at", None)
+                ),
+                stage=stage,
+                stage_label=stage_label,
+                reason=reason,
+                message=message,
+                codes=codes,
+                suggestions=suggestions,
+                admission=admission,
+                fidelity=fidelity,
+                # 有诊断包、有阶段或有建议中的任意一项，才算"有东西可看"
+                available=bool(diagnostic is not None or stage or suggestions),
+            )
+
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"Error getting diagnosis for {doc_id}: {str(e)}")
             logger.error(traceback.format_exc())
             raise internal_server_error(e)
 
