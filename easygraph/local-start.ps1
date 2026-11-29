@@ -1,4 +1,4 @@
-# ============================================================================
+﻿# ============================================================================
 # EasyGraph 部署脚本（一键：构建镜像 + 起栈 + 自检）
 # ============================================================================
 # 用法（PowerShell）：
@@ -62,14 +62,14 @@ Write-Host "✓ 前置就绪" -ForegroundColor Green
 
 # 打印空行做视觉分隔
 Write-Host ""
-# 第 2 步标题：接下来要依次构建 4 个镜像
-Write-Host "==[2/5] 构建 4 个镜像（首次 30-60 分钟）==" -ForegroundColor Cyan
+# 第 2 步标题：接下来要依次构建 5 个镜像
+Write-Host "==[2/5] 构建 5 个镜像（首次 30-60 分钟）==" -ForegroundColor Cyan
 
 # LightRAG
 # 空行分隔
 Write-Host ""
-# 子步骤 [2.1/4]：LightRAG 镜像
-Write-Host "[2.1/4] easygraph-lightrag:latest" -ForegroundColor Yellow
+# 子步骤 [2.1/5]：LightRAG 镜像
+Write-Host "[2.1/5] easygraph-lightrag:latest" -ForegroundColor Yellow
 # 进入 lightrag 源码目录，作为 docker build 的构建上下文
 Set-Location ".\lightrag\lightrag"
 # 调用外部命令 docker build；2>&1 合并错误流，管道交给 Select-Object -Last 3 只显示最后 3 行
@@ -84,8 +84,8 @@ Write-Host "✓ easygraph-lightrag:latest" -ForegroundColor Green
 # LLM
 # 空行分隔
 Write-Host ""
-# 子步骤 [2.2/4]：LLM 服务镜像
-Write-Host "[2.2/4] easygraph-llm-service:latest" -ForegroundColor Yellow
+# 子步骤 [2.2/5]：LLM 服务镜像
+Write-Host "[2.2/5] easygraph-llm-service:latest" -ForegroundColor Yellow
 # 进入 llm-service 目录
 Set-Location ".\llm-service"
 # 构建 llm-service 镜像，只显示最后 3 行输出
@@ -100,8 +100,8 @@ Write-Host "✓ easygraph-llm-service:latest" -ForegroundColor Green
 # 后端
 # 空行分隔
 Write-Host ""
-# 子步骤 [2.3/4]：Spring Boot 后端镜像
-Write-Host "[2.3/4] easygraph-backend:latest" -ForegroundColor Yellow
+# 子步骤 [2.3/5]：Spring Boot 后端镜像
+Write-Host "[2.3/5] easygraph-backend:latest" -ForegroundColor Yellow
 # 进入后端工程目录
 Set-Location ".\backend"
 # 调用 vendored Gradle 打包可执行 jar；本仓库没有 gradlew 包装脚本，
@@ -120,8 +120,8 @@ Write-Host "✓ easygraph-backend:latest" -ForegroundColor Green
 # 前端
 # 空行分隔
 Write-Host ""
-# 子步骤 [2.4/4]：前端（Vue/React SPA）镜像
-Write-Host "[2.4/4] easygraph-frontend:latest" -ForegroundColor Yellow
+# 子步骤 [2.4/5]：前端（Vue/React SPA）镜像
+Write-Host "[2.4/5] easygraph-frontend:latest" -ForegroundColor Yellow
 # 进入前端工程目录
 Set-Location ".\frontend"
 # npm install 安装依赖，只显示最后 3 行日志
@@ -136,6 +136,39 @@ if ($LASTEXITCODE -ne 0) { Write-Host "❌ 前端失败" -ForegroundColor Red; e
 Set-Location ".."
 # 前端镜像构建成功
 Write-Host "✓ easygraph-frontend:latest" -ForegroundColor Green
+
+# MinIO
+# 空行分隔
+Write-Host ""
+# 子步骤 [2.5/5]：MinIO 对象存储镜像
+# MinIO 源码不在仓库里（上游已归档、官方镜像已撤下），所以这里先检查本地有没有；
+# 没有就现场拉源码 + 编译 + 构建镜像，让"一键启动"在全新机器上也能跑通。
+Write-Host "[2.5/5] easygraph-minio:latest" -ForegroundColor Yellow
+Set-Location ".\minio"
+# 已有源码就直接用；没有则执行 fetch-minio-src.ps1 拉取上游（幂等：脚本会检测已存在）
+if (-not (Test-Path ".\minio-master\go.mod")) {
+    Write-Host "  MinIO 源码缺失，拉取上游…" -ForegroundColor Cyan
+    & ".\fetch-minio-src.ps1" 2>&1 | Select-Object -Last 3
+    if (-not (Test-Path ".\minio-master\go.mod")) {
+        Write-Host "❌ MinIO 源码拉取失败，见 easygraph\minio\README.md" -ForegroundColor Red
+        Set-Location ".."
+        exit 1
+    }
+}
+# 已有编译好的二进制就跳过编译，否则用本机 Go 编译
+if (-not (Test-Path ".\minio-master\minio-linux")) {
+    Write-Host "  编译 MinIO linux/amd64 静态二进制…" -ForegroundColor Cyan
+    & ".\build-linux.ps1" 2>&1 | Select-Object -Last 5
+    if (-not (Test-Path ".\minio-master\minio-linux")) {
+        Write-Host "❌ MinIO 编译失败（需 Go 1.24+），见 easygraph\minio\README.md" -ForegroundColor Red
+        Set-Location ".."
+        exit 1
+    }
+}
+docker build -t easygraph-minio:latest . 2>&1 | Select-Object -Last 3
+if ($LASTEXITCODE -ne 0) { Write-Host "❌ MinIO 镜像失败" -ForegroundColor Red; Set-Location ".."; exit 1 }
+Set-Location ".."
+Write-Host "✓ easygraph-minio:latest" -ForegroundColor Green
 
 
 # 空行分隔

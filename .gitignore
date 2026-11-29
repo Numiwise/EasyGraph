@@ -79,10 +79,10 @@ backend-bootrun.log
 !/docs/assets/**
 
 # ---- 嵌套第三方源码 ----
-# minio 与 lightrag 都随仓库提交：
-#   - minio 上游源码虽未修改，但本项目的 compose 直接用 easygraph-minio 镜像，
-#     为了让 clone 下来就能构建、不依赖外网拉取，源码一并入库（许可证见 THIRD_PARTY_NOTICES.md）
+# lightrag 随仓库提交，minio 不入库：
 #   - lightrag 做过本项目定制改造（prompt 热加载），必须入库
-# 注：若后续只想保留构建产物，可把下面两行取消注释并 git rm -r --cached 对应目录
-# easygraph/minio/minio-master/
-# easygraph/lightrag/lightrag/
+#   - minio 上游源码本项目从未修改，且上游已归档、官方镜像已从公共仓库撤下，
+#     固定走「自行拉源码 + 本地编译」路线（见 easygraph/minio/README.md）。
+#     该目录约 36MB / 1300+ 文件，入库只撑大 clone 体积。
+#     实际生效的忽略规则在 easygraph/.gitignore（相对该目录的路径基准）。
+easygraph/lightrag/lightrag/

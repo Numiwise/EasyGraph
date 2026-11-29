@@ -16,9 +16,19 @@ MIT 允许商用、修改、再分发，但要求保留版权声明与许可声�
 | 组件 | 位置 | 许可证 | 许可证全文 |
 |---|---|---|---|
 | LightRAG（本项目做过 prompt 热加载改造） | `easygraph/lightrag/lightrag/` | **MIT** | 同目录 `LICENSE` |
-| MinIO（未修改，仅用于本地构建镜像） | `easygraph/minio/minio-master/` | **AGPL-3.0** | 同目录 `LICENSE`（另见 `NOTICE`、`CREDITS`） |
 
-> 这两个目录的许可证与版权声明**随源码保留**，请勿在打包/分发时删除。
+> 该目录的许可证与版权声明**随源码保留**，请勿在打包/分发时删除。
+
+## 1.1 不入库、由使用者自行获取的第三方项目
+
+| 组件 | 获取方式 | 许可证 | 许可证全文 |
+|---|---|---|---|
+| MinIO（未修改，仅用于本地构建镜像） | `easygraph/minio/fetch-minio-src.ps1` 拉取上游源码（master，commit `7aac2a2c`，2026-02-12） | **AGPL-3.0** | 拉下来的 `minio-master/` 目录内 `LICENSE`（另见 `NOTICE`、`CREDITS`） |
+
+> MinIO 上游开源项目已归档，官方镜像也已从 Docker Hub / GHCR 撤下，因此本项目固定走
+> 「自行拉源码 + 本地编译」路线。该源码本项目从未修改，约 36MB / 1300+ 文件，
+> 故不入仓库（见 `easygraph/minio/README.md`）。**分发本项目时不附带该源码**，
+> 但 AGPL 第 13 条的源码提供义务仍适用，见 §6 第 1 条。
 
 ## 2. Docker 镜像（compose 直接拉取或本地构建）
 
@@ -87,6 +97,8 @@ MIT 允许商用、修改、再分发，但要求保留版权声明与许可声�
    AGPL 第 13 条：如果用户通过网络与本软件交互，你有义务向他们提供**对应源码**
    （含你对 MinIO 的修改）。当前项目**未修改** MinIO，因此提供上游源码地址
    （<https://github.com/minio/minio>，版本对应 `minio-master`）即可满足。
+   MinIO 源码现已不在本仓库内，需由使用者通过 `easygraph/minio/fetch-minio-src.ps1`
+   自行获取；该脚本拉取的即为上述上游源码。
    若未来把系统作为公网 SaaS 对外提供服务，建议让法务确认这一条；纯内网/教学演示通常不受影响。
 
 2. **Elasticsearch 是 SSPL / Elastic License 2.0**
@@ -110,7 +122,8 @@ MIT 允许商用、修改、再分发，但要求保留版权声明与许可声�
 - 新增任何第三方依赖/镜像时，**同步更新本文件对应表格**（组件名、版本、许可证）。
 - 升级镜像 tag 时留意许可证是否变化（Redis、Elasticsearch 都发生过协议变更）。
 - 各组件许可证全文：
-  - 随源码入库的（LightRAG、MinIO）：见其目录内 `LICENSE`
+  - 随源码入库的（LightRAG）：见其目录内 `LICENSE`
+  - 自行获取的（MinIO）：`easygraph/minio/fetch-minio-src.ps1` 拉下来后见其目录内 `LICENSE`
   - 镜像类：`docker run --rm <image> cat /licenses/*` 或对应项目仓库
   - Maven / npm / pip 类：构建工具自带（`gradle dependencies`、`npm ls`、`pip show`）
 - 需要自动化扫描时可接入：`license-checker`（npm）、`gradle-license-plugin`、

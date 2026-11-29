@@ -130,7 +130,10 @@ lightrag-deploy/
 │   │   └── Dockerfile
 │   ├── lightrag/lightrag/            # upstream LightRAG fork（随仓库提交）
 │   │   └── lightrag/parser/          # 解析层：validate（两道闸门）/ mdconv / external / docx
-│   ├── minio/minio-master/           # MinIO 源码（离线构建，AGPL-3.0）
+│   ├── minio/                        # MinIO 本地构建（源码不入库，见 minio/README.md）
+│   │   ├── fetch-minio-src.ps1       # 拉取上游 MinIO 源码
+│   │   ├── build-linux.ps1           # 编译 linux/amd64 静态二进制
+│   │   └── minio-master/             # ← 由上面的脚本生成，AGPL-3.0，不入库
 │   ├── scripts/                      # 离线脚本（闸门阈值校准 / 解析引擎对照 / 演示数据 / 导入导出）
 │   └── data/demo/                    # 演示语料（大学物理 4 篇 Markdown）
 ├── docs/PROJECT_GUIDE.md             # 本文件
@@ -222,7 +225,7 @@ src/
 | 8 | `neo4j` | neo4j:5.26 | **17476 / 17689** | 7474 / 7687 | 图谱 |
 | 9 | `redis` | redis:7-alpine | **6391** | 6379 | 图缓存 + LightRAG 占用锁 |
 | 10 | `rabbitmq` | rabbitmq:3.13-management | **5673 / 15673** | 5672 / 15672 | 抽取任务队列 |
-| 11 | `s3` | easygraph-minio | **19000 / 19001** | 9000 / 9001 | 原始文件，bucket `easygraph` |
+| 11 | `s3` | easygraph-minio（本地构建，源码不入库） | **19000 / 19001** | 9000 / 9001 | 原始文件，bucket `easygraph` |
 | 12 | `elasticsearch` | elasticsearch:8.15.0 | **19200** | 9200 | 文档全文检索 `lightrag-doc-files` |
 | — | `docling` | docling-serve:latest | 15001（启用时） | 5001 | **按需**：本地版面解析兜底，`--profile docling` 才启动 |
 
@@ -1242,6 +1245,7 @@ Java 壳侧的上传失败诊断包（`service/ingest/UploadDiagnosticService.ja
 - Docker Desktop（WSL2 引擎），建议 4C/8G 以上，磁盘 ≥ 20GB；
 - JDK 23（仅本地改后端时需要）；
 - Node.js 18+（仅本地改前端时需要）；
+- Go 1.24+（仅构建 MinIO 镜像时需要，见下方「关于 MinIO」）；
 - 一个 OpenAI 兼容的模型服务（对话 + Embedding + Rerank）。
 
 **关于 Gradle**：`backend/gradle-8.10.2/` 是约 145MB 的本地发行版，**不入仓库**（`.gitignore` 已排除）。新 clone 后有两种做法：
@@ -1251,13 +1255,30 @@ Java 壳侧的上传失败诊断包（`service/ingest/UploadDiagnosticService.ja
 
 `Dockerfile.fast` 需要宿主机先产出 `build/libs/*.jar`，同样依赖本地 Gradle。
 
+**关于 MinIO**：`s3` 服务用的是本地构建的 `easygraph-minio:latest`，其源码**不入仓库**——上游 MinIO 开源项目已归档，官方镜像也一并从 Docker Hub / GHCR 撤下（`dl.min.io` 返回 `410 Gone`），没有现成镜像可拉。因此固定走「自行拉源码 + 本地编译」：
+
+```powershell
+cd easygraph/minio
+.\fetch-minio-src.ps1      # 拉上游源码（约 36MB，浅克隆）
+.\build-linux.ps1          # 编译 linux/amd64 静态二进制（需 Go 1.24+）
+docker build -t easygraph-minio:latest .
+```
+
+没有 Go 时可用容器编译：`docker run --rm -v "${PWD}:/src" -w /src golang:1.24-alpine go build -o minio-master/minio-linux -tags=kqueue,dev .`
+细节见 `easygraph/minio/README.md`。
+
 ### 12.2 首次部署
 
 ```powershell
 copy .env.example .env
 notepad .env          # 填 LLM/Embedding/Rerank Key 与各数据库密码
 
-cd easygraph
+cd easygraph/minio
+.\fetch-minio-src.ps1                              # 拉 MinIO 源码（不入仓库）
+.\build-linux.ps1                                  # 编译 linux/amd64 静态二进制
+docker build -t easygraph-minio:latest .           # 构建 s3 镜像
+
+cd ..
 docker compose -f docker-compose.yml up -d
 docker compose -f docker-compose.yml ps      # 应为 12 个容器
 ```

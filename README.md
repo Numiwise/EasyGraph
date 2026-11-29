@@ -108,6 +108,7 @@
 - Docker Desktop（Windows / Mac / Linux，WSL2 后端）
 - JDK 23
 - Node.js 18+
+- Go 1.24+（仅构建 MinIO 镜像时需要）
 
 ### 全部容器化（推荐）
 
@@ -121,6 +122,20 @@ cd easygraph
 
 首次启动要等各服务健康检查通过（1~2 分钟），然后访问
 <http://localhost:12800>。
+
+> **MinIO 需先自行准备**：`s3` 服务用的 `easygraph-minio:latest` 是本地构建的镜像，
+> 其源码不入仓库（上游 MinIO 已归档、官方镜像已撤下，没有现成镜像可拉）。
+> 新机器上先跑一次：
+>
+> ```powershell
+> cd easygraph\minio
+> .\fetch-minio-src.ps1                        # 拉上游源码（约 36MB）
+> .\build-linux.ps1                            # 编译 linux/amd64 静态二进制
+> docker build -t easygraph-minio:latest .
+> ```
+>
+> 没有 Go 1.24+ 时可用容器编译：`docker run --rm -v "${PWD}:/src" -w /src golang:1.24-alpine go build -o minio-master/minio-linux -tags=kqueue,dev .`
+> 细节见 [`easygraph/minio/README.md`](easygraph/minio/README.md)。
 
 > 为什么 backend 要单独构建？因为它的 `build:` 段没有写进 compose（镜像里已经
 > 是编译好的 jar），`docker compose --build` 不会替你编译 Java。想手动分步：
@@ -174,7 +189,7 @@ lightrag-deploy/
 │   ├── frontend/                  # Vue3 + Element Plus + Vite + nginx
 │   ├── llm-service/               # FastAPI + langgraph LLM 网关
 │   ├── lightrag/                  # upstream LightRAG fork（prompt 热加载改造，随仓库提交）
-│   ├── minio/                     # MinIO 源码 + 构建脚本（随仓库提交，许可证 AGPL-3.0）
+│   ├── minio/                     # MinIO 本地构建（源码不入库，fetch-minio-src.ps1 自行获取，AGPL-3.0）
 │   ├── scripts/                   # demo 数据构建脚本
 │   ├── data/demo/                 # 演示语料（大学物理 4 篇 Markdown）
 │   └── README.md                  # 子项目速览
