@@ -1308,7 +1308,9 @@ cd easygraph
 
 | 变量 | 作用 |
 |---|---|
-| `LLM_BINDING_HOST` / `LLM_BINDING_API_KEY` / `LLM_MODEL` | LightRAG 抽取用模型 |
+| `LLM_BINDING_HOST` / `LLM_BINDING_API_KEY` / `LLM_MODEL` | 生成用模型（llm-service 侧，Compose 覆盖为指向 llm-service 的内网地址） |
+| `EXTRACT_LLM_MODEL` / `EXTRACT_LLM_TIMEOUT` | 建库抽取用模型与超时（lightrag 容器读）；**建库用大模型**：离线任务不敏感于延迟，用大模型换准确率 |
+| `KEYWORD_LLM_MODEL` | 提问抽词用模型（lightrag 容器读）；**抽词用小模型**：在问答主链路上要快，且大模型反而丢检索锚点词 |
 | `EMBEDDING_BINDING_HOST` / `EMBEDDING_MODEL` / `EMBEDDING_DIM` | 向量模型（默认 `BAAI/bge-m3`，1024 维） |
 | `RERANK_MODEL` / `RERANK_BINDING_HOST` | 重排模型 |
 | `WORKSPACE=all_topics` | 唯一 workspace |
