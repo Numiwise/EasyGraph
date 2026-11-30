@@ -93,6 +93,17 @@ class Settings(BaseSettings):
     llm_max_tokens: int = 4096
     # 单次 LLM 请求超时（秒）：超时抛 httpx 超时异常，上层按失败降级处理
     llm_request_timeout: int = 60
+    # 推理强度：决定模型在给出答案前先"想"多久。
+    # 为什么需要它：DeepSeek-V4 系列与 R1 都是推理模型，思考过程会占掉首字延迟
+    # （实测 V4.1-Flash 开思考首字 1.55s、关思考 0.41s），而问答生成是
+    # "依据给定证据改写"，思考并不会提高质量，反而拖慢用户等待。
+    # 取值 none / low / medium / high，与 OpenAI 兼容协议一致；
+    # 留空表示不传该字段，由厂商按模型默认行为决定（推理模型默认会思考）。
+    llm_reasoning_effort: str = Field(
+        default="",
+        validation_alias=AliasChoices("LLM_REASONING_EFFORT"),
+        description="推理强度（none/low/medium/high）；留空则用厂商默认",
+    )
 
     # ===== Embedding（OpenAI 兼容，供 /v1/embeddings 代理转发）=====
     # 背景：LightRAG 抽取时要把 chunk 向量化，但它不直连模型厂商，而是打到本服务的

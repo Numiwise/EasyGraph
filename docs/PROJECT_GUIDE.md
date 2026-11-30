@@ -1308,9 +1308,12 @@ cd easygraph
 
 | 变量 | 作用 |
 |---|---|
-| `LLM_BINDING_HOST` / `LLM_BINDING_API_KEY` / `LLM_MODEL` | 生成用模型（llm-service 侧，Compose 覆盖为指向 llm-service 的内网地址） |
+| `LLM_BINDING_HOST` / `LLM_BINDING_API_KEY` / `LLM_MODEL` | 生成用模型（llm-service 侧，Compose 覆盖为指向 llm-service 的内网地址）；**生成侧用大模型**：小模型会漏引用，大模型关思考后首字仍可接受 |
+| `LLM_REASONING_EFFORT` | 生成侧推理强度（`none` 关闭思考）。用纯字符串而非 `extra_body`：Compose 的 env_file 会剥掉 JSON 双引号，`extra_body` 变字符串后 SDK 报错 |
 | `EXTRACT_LLM_MODEL` / `EXTRACT_LLM_TIMEOUT` | 建库抽取用模型与超时（lightrag 容器读）；**建库用大模型**：离线任务不敏感于延迟，用大模型换准确率 |
-| `KEYWORD_LLM_MODEL` | 提问抽词用模型（lightrag 容器读）；**抽词用小模型**：在问答主链路上要快，且大模型反而丢检索锚点词 |
+| `EXTRACT_OPENAI_LLM_REASONING_EFFORT` / `EXTRACT_OPENAI_LLM_MAX_TOKENS` | 抽取角色关思考与输出上限；开思考会让单块从 15s 变 90s 且吃光 token 预算导致 JSON 截断 |
+| `KEYWORD_LLM_MODEL` | 提问抽词用模型（lightrag 容器读）；**低层词是实体检索锚点**，选抽得全的那个（实测 V4.1-Flash 抽 4 个，V3 只抽 2 个） |
+| `KEYWORD_OPENAI_LLM_REASONING_EFFORT` / `KEYWORD_OPENAI_LLM_MAX_TOKENS` | 抽词角色关思考与输出上限 |
 | `EMBEDDING_BINDING_HOST` / `EMBEDDING_MODEL` / `EMBEDDING_DIM` | 向量模型（默认 `BAAI/bge-m3`，1024 维） |
 | `RERANK_MODEL` / `RERANK_BINDING_HOST` | 重排模型 |
 | `WORKSPACE=all_topics` | 唯一 workspace |
